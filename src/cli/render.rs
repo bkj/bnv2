@@ -1542,7 +1542,7 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
     }
 
     let line_width = layout_width();
-    const STATUS_W: usize = 9; // e.g. `● active `, `◐ reading`, `◇ note   `
+    const STATUS_W: usize = 10; // fits `◌ archived` (10 cells) without truncation
 
     // Measure kind column across all entries so Doc and Source titles align vertically.
     let kind_w = entries
@@ -2194,7 +2194,7 @@ mod tests {
         assert!(tree_txt.contains("Research"));
         assert!(tree_txt.contains("├─") || tree_txt.contains("└─"));
         // IDs are hidden by default and shown when `show_ids = true`
-        let sample_id = &snap.items()[0].id;
+        let sample_id = &snap.items().iter().find(|i| snap.is_live(i)).unwrap().id;
         assert!(!tree_txt.contains(sample_id));
         let tree_with_ids = render_tree(&snap, None, false, None, true, &st);
         assert!(tree_with_ids.contains(sample_id));
