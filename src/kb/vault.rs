@@ -2327,22 +2327,15 @@ fn entry_to_candidate(entry: &KbEntry) -> Candidate {
 
 fn entry_sort_group(entry: &KbEntry) -> u8 {
     match entry {
-        KbEntry::Doc(d) => {
-            let is_scope_index = d.slug == "index"
-                || (!d.scope.is_empty()
-                    && d.scope
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|seg| seg == d.slug));
-            if is_scope_index {
-                0
-            } else if d.status.is_some_and(DocStatus::is_live) {
-                1
-            } else {
-                2
-            }
-        }
-        KbEntry::Source(_) => 3,
+        KbEntry::Doc(d) => match d.status {
+            Some(DocStatus::Active) => 0,
+            Some(DocStatus::Pending) => 1,
+            Some(DocStatus::Planned) => 2,
+            None => 3,
+            Some(DocStatus::Done) => 4,
+            Some(DocStatus::Parked) => 5,
+        },
+        KbEntry::Source(_) => 6,
     }
 }
 

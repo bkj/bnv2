@@ -568,10 +568,13 @@ pub fn render_calendar_agenda(
         spans.push(Span::styled(" ".repeat(pad_clock), base_bg));
         left_w += time_col_w;
 
-        // Mark
-        let mark = format!("{} ", snap.mark(item));
-        left_w += mark.width();
-        spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+        // Mark (omitted cleanly on non-terminal containers)
+        let mark_raw = snap.mark(item);
+        if !mark_raw.is_empty() {
+            let mark = format!("{mark_raw} ");
+            left_w += mark.width();
+            spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+        }
 
         // Right badges
         let mut badges: Vec<Span<'static>> = Vec::new();

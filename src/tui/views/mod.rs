@@ -243,6 +243,11 @@ pub(crate) fn mark_style(snap: &Snapshot, item: &Item, theme: &Theme) -> Style {
                     .unwrap_or(theme.accent);
                 return Style::default().fg(color).add_modifier(Modifier::BOLD);
             }
+            if snap.is_blocked(item) {
+                return Style::default()
+                    .fg(theme.alarm)
+                    .add_modifier(Modifier::BOLD);
+            }
             match state {
                 State::Active => Style::default()
                     .fg(theme.accent)

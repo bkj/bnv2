@@ -46,11 +46,11 @@ impl State {
 
     pub fn mark(self) -> &'static str {
         match self {
-            State::Open => "-",
-            State::Active => "=",
-            State::Waiting => "x",
-            State::Done => "+",
-            State::Dropped => "·",
+            State::Open => "○",
+            State::Active => "◐",
+            State::Waiting => "◌",
+            State::Done => "✓",
+            State::Dropped => "×",
         }
     }
 

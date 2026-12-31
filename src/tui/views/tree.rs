@@ -317,7 +317,7 @@ pub fn render_tree(
         spans.push(Span::styled(bar_glyph, bar_style));
         left_w += 1;
 
-        // 2. Fixed far-left signal gutter (Option A: Focus ★, Priority !/↓, Blocked ⊘)
+        // 2. Fixed far-left signal gutter (Option A: Focus ★, Priority !/↓)
         let wide_gutter = width >= 76;
         if width >= 26 {
             let focus_span = if item.focus {
@@ -342,22 +342,13 @@ pub fn render_tree(
                 Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
                 Priority::Normal => Span::styled(" ", base_bg),
             };
-            let blk_span = if snap.is_blocked(item) {
-                Span::styled("⊘", Style::default().fg(theme.alarm).patch(base_bg))
-            } else {
-                Span::styled(" ", base_bg)
-            };
             spans.push(focus_span);
             if wide_gutter {
                 spans.push(Span::styled(" ", base_bg));
             }
             spans.push(prio_span);
-            if wide_gutter {
-                spans.push(Span::styled(" ", base_bg));
-            }
-            spans.push(blk_span);
             spans.push(Span::styled(" ", base_bg));
-            left_w += if wide_gutter { 6 } else { 4 };
+            left_w += if wide_gutter { 4 } else { 3 };
         }
 
         // 3. Tree box-drawing guides
@@ -412,16 +403,18 @@ pub fn render_tree(
         ));
         left_w += 2;
 
-        // 5. Mark glyph
+        // 5. Mark glyph (omitted cleanly on non-terminal containers like area/project)
         let mark = snap.mark(item);
-        let m_style = if is_selected {
-            mark_style(snap, item, theme).bg(row_bg)
-        } else {
-            mark_style(snap, item, theme)
-        };
-        let mark_text = format!("{mark} ");
-        left_w += mark_text.width();
-        spans.push(Span::styled(mark_text, m_style));
+        if !mark.is_empty() {
+            let m_style = if is_selected {
+                mark_style(snap, item, theme).bg(row_bg)
+            } else {
+                mark_style(snap, item, theme)
+            };
+            let mark_text = format!("{mark} ");
+            left_w += mark_text.width();
+            spans.push(Span::styled(mark_text, m_style));
+        }
 
         // 6. Right-aligned tabular metadata (indicators `≡`/`↻` + progress/date column)
         let mut right_spans: Vec<Span<'static>> = Vec::new();
@@ -507,6 +500,15 @@ pub fn render_tree(
                 .dim()
                 .add_modifier(Modifier::CROSSED_OUT)
                 .patch(base_bg)
+        } else if matches!(role, Role::Group | Role::Track) && mark.is_empty() {
+            if let Some(c) = snap.color(item) {
+                Style::default()
+                    .fg(theme.area_color(&c))
+                    .add_modifier(Modifier::BOLD)
+                    .patch(base_bg)
+            } else {
+                theme.bold().patch(base_bg)
+            }
         } else if is_selected {
             theme.bold().patch(base_bg)
         } else if matches!(role, Role::Group | Role::Track) {

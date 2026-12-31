@@ -281,9 +281,15 @@ pub fn render_board(
             };
             l1_spans.push(Span::styled(bar, bar_style));
 
-            let mark = format!("{} ", snap.mark(item));
-            let mark_w = mark.width();
-            l1_spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+            let mark_raw = snap.mark(item);
+            let mark_w = if mark_raw.is_empty() {
+                0
+            } else {
+                let mark = format!("{mark_raw} ");
+                let w = mark.width();
+                l1_spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+                w
+            };
 
             let mut l1_right: Vec<Span<'static>> = Vec::new();
             let mut l1_right_w = 0usize;

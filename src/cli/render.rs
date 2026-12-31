@@ -121,6 +121,9 @@ impl Style {
     }
 
     pub fn state_mark(&self, state: State, mark: &str) -> String {
+        if mark == "⊘" {
+            return self.bold_red(mark);
+        }
         match state {
             State::Open => self.dim(mark),
             State::Active => self.bold_cyan(mark),
@@ -265,8 +268,8 @@ fn left_pad_display(s: &str, width: usize) -> String {
     }
 }
 
-/// Fixed 6-column far-left signal gutter: `★ ! ⊘ ` (focus, priority, blocked).
-fn format_signal_gutter(snap: &Snapshot, item: &Item, style: &Style) -> String {
+/// Fixed 4-column far-left signal gutter: `★ ! ` (focus, priority).
+fn format_signal_gutter(item: &Item, style: &Style) -> String {
     let focus_ch = if item.focus {
         style.bold_yellow("★")
     } else {
@@ -277,12 +280,26 @@ fn format_signal_gutter(snap: &Snapshot, item: &Item, style: &Style) -> String {
         Priority::Low => style.dim("↓"),
         Priority::Normal => " ".to_string(),
     };
-    let blocked_ch = if snap.is_blocked(item) {
-        style.yellow("⊘")
-    } else {
-        " ".to_string()
-    };
-    format!("{focus_ch} {prio_ch} {blocked_ch} ")
+    format!("{focus_ch} {prio_ch} ")
+}
+
+/// Crisp 1-line dim footer legend explaining every symbol shown in Plane 1 CLI views.
+fn format_tasks_footer(config: &Config, style: &Style) -> String {
+    let mut type_parts: Vec<String> = Vec::new();
+    for t in &config.types {
+        if !t.mark.is_empty() {
+            type_parts.push(format!("{} {}", t.mark, t.label.to_lowercase()));
+        }
+    }
+    let mut right_group = type_parts;
+    right_group.push("≡ kb".to_string());
+    right_group.push("↻ repeats".to_string());
+
+    let line = format!(
+        "★ focus  ! high  │  ○ todo  ◐ doing  ◌ waiting  ⊘ blocked  ✓ done  │  {}",
+        right_group.join("  ")
+    );
+    style.dim(&line)
 }
 
 /// Fixed column widths computed across all visible rows in a table-like list or tree.
@@ -378,15 +395,19 @@ impl RowColumns {
         prefix_styled: &str,
         style: &Style,
     ) -> String {
-        let gutter = format_signal_gutter(snap, item, style);
-        const GUTTER_W: usize = 6;
+        let gutter = format_signal_gutter(item, style);
+        const GUTTER_W: usize = 4;
 
         let state = snap.state(item);
         let mark_raw = snap.mark(item);
-        let mark_styled = style.state_mark(state, &mark_raw);
-        let mark_w = mark_raw.width();
+        let (mark_prefix, mark_w) = if mark_raw.is_empty() {
+            (String::new(), 0usize)
+        } else {
+            let styled = style.state_mark(state, &mark_raw);
+            (format!("{styled} "), mark_raw.width() + 1)
+        };
 
-        let left_overhead = GUTTER_W + prefix_plain_w + mark_w + 1;
+        let left_overhead = GUTTER_W + prefix_plain_w + mark_w;
         let right_w = self.right_total_width();
 
         // Ensure at least 2 spaces between title and right-aligned columns.
@@ -406,7 +427,7 @@ impl RowColumns {
             title_plain
         };
 
-        let left_str = format!("{gutter}{prefix_styled}{mark_styled} {title_styled}");
+        let left_str = format!("{gutter}{prefix_styled}{mark_prefix}{title_styled}");
         if right_w == 0 {
             return left_str;
         }
@@ -600,6 +621,8 @@ pub fn render_agenda(
                 style.dim("Nothing here yet. Start with: bn add \"Projects /area\"")
             );
         }
+    } else {
+        let _ = writeln!(out, "\n{}", format_tasks_footer(snap.config(), style));
     }
 
     out
@@ -674,6 +697,10 @@ pub fn render_tree(
         );
     }
 
+    if !out.is_empty() {
+        let _ = writeln!(out, "\n{}", format_tasks_footer(snap.config(), style));
+    }
+
     out
 }
 
@@ -739,6 +766,7 @@ pub fn render_list(snap: &Snapshot, items: &[&Item], show_ids: bool, style: &Sty
     for item in items {
         let _ = writeln!(out, "{}", cols.render_row(snap, item, 0, "", style));
     }
+    let _ = writeln!(out, "\n{}", format_tasks_footer(snap.config(), style));
     out
 }
 
@@ -1004,11 +1032,16 @@ pub fn render_calendar(
             let Some(item) = snap.get(&entry.id) else {
                 continue;
             };
-            let gutter = format_signal_gutter(snap, item, style);
-            const GUTTER_W: usize = 6;
+            let gutter = format_signal_gutter(item, style);
+            const GUTTER_W: usize = 4;
             let mark_raw = snap.mark(item);
-            let mark_styled = style.state_mark(snap.state(item), &mark_raw);
-            let left_overhead = GUTTER_W + mark_raw.width() + 1;
+            let (mark_prefix, mark_w) = if mark_raw.is_empty() {
+                (String::new(), 0usize)
+            } else {
+                let styled = style.state_mark(snap.state(item), &mark_raw);
+                (format!("{styled} "), mark_raw.width() + 1)
+            };
+            let left_overhead = GUTTER_W + mark_w;
 
             let min_gap = if right_w > 0 { 2 } else { 0 };
             let title_budget = line_width
@@ -1023,7 +1056,7 @@ pub fn render_calendar(
             };
 
             if right_w == 0 {
-                let _ = writeln!(out, "{gutter}{mark_styled} {title_styled}");
+                let _ = writeln!(out, "{gutter}{mark_prefix}{title_styled}");
                 continue;
             }
 
@@ -1076,13 +1109,15 @@ pub fn render_calendar(
             }
 
             let line = format!(
-                "{gutter}{mark_styled} {title_styled}{}{}",
+                "{gutter}{mark_prefix}{title_styled}{}{}",
                 " ".repeat(gap),
                 parts.join("  ")
             );
             let _ = writeln!(out, "{}", line.trim_end());
         }
     }
+
+    let _ = writeln!(out, "\n{}", format_tasks_footer(snap.config(), style));
 
     out
 }
@@ -1570,17 +1605,31 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
 
     let left_prefix_w = STATUS_W + 1 + kind_w + 2;
 
+    let doc_count = entries
+        .iter()
+        .filter(|e| matches!(e, KbEntry::Doc(_)))
+        .count();
+    let src_count = entries.len() - doc_count;
+    let show_headers = doc_count > 0 && src_count > 0;
+
     let mut out = String::new();
     let mut prev_was_doc: Option<bool> = None;
 
     for entry in entries {
         let is_doc = matches!(entry, KbEntry::Doc(_));
-        if let Some(prev) = prev_was_doc {
-            if prev != is_doc {
+        if prev_was_doc != Some(is_doc) {
+            if prev_was_doc.is_some() {
                 out.push('\n');
             }
+            if show_headers {
+                if is_doc {
+                    let _ = writeln!(out, "{}", style.bold(&format!("Notes & Docs ({doc_count})")));
+                } else {
+                    let _ = writeln!(out, "{}", style.bold(&format!("Sources ({src_count})")));
+                }
+            }
+            prev_was_doc = Some(is_doc);
         }
-        prev_was_doc = Some(is_doc);
 
         match entry {
             KbEntry::Doc(d) => {

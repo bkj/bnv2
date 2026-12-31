@@ -69,7 +69,7 @@ types:
   area:
     label: Area
     role: group
-    mark: "▪"
+    mark: ""
     statuses:
       active: active
       archived: dropped
@@ -231,11 +231,12 @@ impl Config {
 
     pub fn legend(&self) -> Vec<(String, String)> {
         let mut out = vec![
-            ("-".into(), "not started".into()),
-            ("=".into(), "in progress".into()),
-            ("x".into(), "blocked or waiting".into()),
-            ("+".into(), "done".into()),
-            ("·".into(), "dropped".into()),
+            ("○".into(), "todo".into()),
+            ("◐".into(), "doing".into()),
+            ("◌".into(), "waiting".into()),
+            ("⊘".into(), "blocked".into()),
+            ("✓".into(), "done".into()),
+            ("×".into(), "dropped".into()),
         ];
         let mut by_mark: Vec<(String, Vec<String>)> = Vec::new();
         for t in &self.types {
@@ -446,7 +447,7 @@ mod tests {
         assert_eq!(cfg.default_type, "task");
         assert_eq!(cfg.types.len(), 5);
         assert_eq!(cfg.get_type("area").unwrap().role, Role::Group);
-        assert_eq!(cfg.get_type("area").unwrap().mark, "▪");
+        assert_eq!(cfg.get_type("area").unwrap().mark, "");
         assert_eq!(cfg.get_type("milestone").unwrap().mark, "◆");
         assert_eq!(cfg.state("task", "doing"), State::Active);
     }

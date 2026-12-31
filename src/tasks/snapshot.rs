@@ -735,18 +735,29 @@ impl Snapshot {
         }
     }
 
-    /// Display glyph: type mark when open and configured, else state glyph.
+    /// Display glyph:
+    /// - Closed items show their closed state glyph (`✓` done, `×` dropped).
+    /// - Non-terminal containers (`area`, `project`) without an explicit custom mark return `""`
+    ///   so branches read cleanly without redundant leading symbols.
+    /// - Live items with an explicit type mark (`◆` milestone, `◷` event) show that mark.
+    /// - Live blocked items show `⊘`.
+    /// - Other live items show their state glyph (`○` todo, `◐` doing, `◌` waiting).
     pub fn mark(&self, item: &Item) -> String {
         let state = self.state(item);
         if state.is_closed() {
             return state.mark().to_string();
         }
-        let type_mark = &self.effective_type(item).mark;
-        if !type_mark.is_empty() {
-            type_mark.clone()
-        } else {
-            state.mark().to_string()
+        let spec = self.effective_type(item);
+        if !spec.mark.is_empty() {
+            return spec.mark.clone();
         }
+        if matches!(spec.role, Role::Group | Role::Track) {
+            return String::new();
+        }
+        if self.is_blocked(item) {
+            return "⊘".to_string();
+        }
+        state.mark().to_string()
     }
 
     /// Humanized date or span label (e.g. `"today 2pm–3pm"`, `"tomorrow"`, `"Jan 15"`).

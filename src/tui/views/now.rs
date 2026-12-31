@@ -216,7 +216,7 @@ pub fn render_now(
                 spans.push(Span::styled(bar, bar_style));
                 left_w += 1;
 
-                // Fixed far-left signal gutter (Option A: ★, !/↓, ⊘)
+                // Fixed far-left signal gutter (Option A: ★, !/↓)
                 let wide_gutter = width >= 76;
                 if width >= 26 {
                     let focus_span = if item.focus {
@@ -241,27 +241,21 @@ pub fn render_now(
                         Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
                         Priority::Normal => Span::styled(" ", base_bg),
                     };
-                    let blk_span = if snap.is_blocked(item) {
-                        Span::styled("⊘", Style::default().fg(theme.alarm).patch(base_bg))
-                    } else {
-                        Span::styled(" ", base_bg)
-                    };
                     spans.push(focus_span);
                     if wide_gutter {
                         spans.push(Span::styled(" ", base_bg));
                     }
                     spans.push(prio_span);
-                    if wide_gutter {
-                        spans.push(Span::styled(" ", base_bg));
-                    }
-                    spans.push(blk_span);
                     spans.push(Span::styled(" ", base_bg));
-                    left_w += if wide_gutter { 6 } else { 4 };
+                    left_w += if wide_gutter { 4 } else { 3 };
                 }
 
-                let mark = format!("{} ", snap.mark(item));
-                left_w += mark.width();
-                spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+                let mark_raw = snap.mark(item);
+                if !mark_raw.is_empty() {
+                    let mark = format!("{mark_raw} ");
+                    left_w += mark.width();
+                    spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+                }
 
                 // Right-aligned tabular metadata: optional path + indicators (`≡`/`↻`) + date
                 let mut right_spans: Vec<Span<'static>> = Vec::new();
