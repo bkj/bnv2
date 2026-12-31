@@ -23,14 +23,15 @@ use crate::bridge::{Bridge, KbTarget};
 use crate::error::{BnError, Result};
 use crate::kb::fetch::UreqClient;
 use crate::kb::model::{
-    DocStatus, KbEntry, ReadingStatus, Source, SourceKind, normalize_topic, topic_matches_scope,
+    DocStatus, KbEntry, PLAIN_NOTE_MARK, ReadingStatus, Source, SourceKind, normalize_topic,
+    topic_matches_scope,
 };
 use crate::kb::vault::{DocMetaPatch, KbFilter, OpenTarget, SourceMetaPatch, Vault};
 use crate::tasks::capture;
 use crate::tasks::dates;
 use crate::tasks::history::Commit;
 use crate::tasks::model::{
-    AttachmentKind, COLORS, Item, Priority, check_url, clean_kb_ref, clean_line,
+    AttachmentKind, COLORS, Item, Priority, State, check_url, clean_kb_ref, clean_line,
     clean_tags_str, dedup_strings, fold, slugify,
 };
 use crate::tasks::notebook::{AddParams, PatchField, UpdatePatch};
@@ -40,10 +41,11 @@ use crate::tui::editor::{EditorAction, LinkCandidate, MarkdownEditor};
 use crate::tui::help;
 use crate::tui::state::{
     BgEvent, BgJob, CaptureKind, CaptureState, CompletionItem, ConfirmAction,
-    ConnectionTarget, Focus, HistoryPlaneFilter, HitTarget, InputMode, InspectorState,
-    KbLens, KbMetaField, KbScopeFilter, KbState, LayoutRegions, LayoutTier, NowRow,
-    PinnedPane, ScopeRow, SplitState, TaskField, TasksState, TasksView, Toast, ToastLevel,
-    Workspace,
+    ConnectionTarget, DropdownOption, DropdownTone, Focus, HistoryPlaneFilter, HitTarget,
+    InputMode, InspectorDraft, InspectorDropdown, InspectorState, KbInspectorDraft, KbLens,
+    KbMetaField, KbScopeFilter, KbState, LayoutRegions, LayoutTier, NowRow, PinnedPane,
+    ScopeRow, SplitState, TaskField, TaskInspectorDraft, TasksState, TasksView, Toast,
+    ToastLevel, Workspace,
 };
 use crate::tui::theme::Theme;
 use crate::tui::views;
@@ -893,6 +895,7 @@ impl App {
                     &self.kb,
                     &self.split,
                     self.focus,
+                    self.inspector.has_unsaved_edits(),
                     &self.snap,
                     self.toast.as_ref(),
                     &self.theme,
@@ -1075,7 +1078,7 @@ impl App {
                                 frame,
                                 area,
                                 &self.snap,
-                                &self.tasks,
+                                &mut self.tasks,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1096,7 +1099,7 @@ impl App {
                             frame,
                             cols[0],
                             &self.snap,
-                            &self.tasks,
+                            &mut self.tasks,
                             self.focus,
                             &self.theme,
                             &mut self.regions,
@@ -1709,7 +1712,11 @@ impl App {
             return;
         }
 
-        // Inline Inspector Field Edit & Field Select modes.
+        // Inline Inspector Dropdown, Field Edit & Field Select modes.
+        if self.focus == Focus::InspectorDropdown {
+            self.handle_inspector_dropdown_key(key);
+            return;
+        }
         if self.focus == Focus::InspectorFieldEdit {
             self.handle_inspector_field_edit_key(key);
             return;
@@ -1787,7 +1794,14 @@ impl App {
             return;
         }
 
-        // 4. In Inspector Field Edit: revert current field draft -> return to Field Select.
+        // 4. In Inspector Dropdown: close dropdown without saving -> return to Field Select.
+        if self.focus == Focus::InspectorDropdown {
+            self.inspector.dropdown = None;
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        }
+
+        // 5. In Inspector Field Edit: revert current field draft -> return to Field Select.
         if self.focus == Focus::InspectorFieldEdit {
             self.inspector.editor.clear();
             self.inspector.field_error = None;
@@ -1796,11 +1810,9 @@ impl App {
             return;
         }
 
-        // 5. In Inspector Field Select: exit Edit Mode -> return to main list.
+        // 6. In Inspector Field Select: exit Edit Mode (prompting if unsaved edits exist).
         if self.focus == Focus::InspectorFieldSelect {
-            self.inspector.field_error = None;
-            self.inspector.live_hint = None;
-            self.focus = self.primary_focus_for_current_view();
+            self.request_exit_inspector_edit();
             return;
         }
 
@@ -2203,12 +2215,8 @@ impl App {
                     return;
                 }
                 KeyCode::Enter => {
-                    if let Some(item) = self.current_task().cloned() {
-                        if item.kb_ref.is_some() {
-                            self.jump_to_task_kb_ref(&item);
-                        } else {
-                            self.enter_inspector_edit(0);
-                        }
+                    if self.current_task().is_some() {
+                        self.enter_inspector_edit(0);
                     }
                     return;
                 }
@@ -2265,15 +2273,11 @@ impl App {
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => {
+                // Left/Right strictly control folding on the LHS tree (up/down navigate rows).
                 if let Some(idx) = cur_idx {
                     let row = &rows[idx];
                     if row.has_children && !row.is_folded {
                         self.tasks.folded.insert(row.id.clone());
-                    } else if let Some(pid) = self.snap.parent_id(&row.id) {
-                        if rows.iter().any(|r| r.id == pid) {
-                            self.tasks.selected_id = Some(pid.to_string());
-                            self.inspector.scroll = 0;
-                        }
                     }
                 }
             }
@@ -2282,12 +2286,6 @@ impl App {
                     let row = &rows[idx];
                     if row.has_children && row.is_folded {
                         self.tasks.folded.remove(&row.id);
-                    } else if row.has_children && idx + 1 < rows.len() {
-                        self.tasks.selected_id = Some(rows[idx + 1].id.clone());
-                        self.inspector.scroll = 0;
-                    } else {
-                        self.inspector.visible = true;
-                        self.focus = Focus::InspectorView;
                     }
                 }
             }
@@ -2301,8 +2299,7 @@ impl App {
                     if self.snap.is_place(&item) {
                         self.zoom_into(&item.id);
                     } else {
-                        self.inspector.visible = true;
-                        self.focus = Focus::InspectorView;
+                        self.enter_inspector_edit(0);
                     }
                 }
             }
@@ -2415,12 +2412,9 @@ impl App {
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                if item_ids.is_empty() && self.tasks.undated_folded {
+                if self.tasks.undated_folded {
                     self.tasks.undated_folded = false;
                     self.ensure_valid_task_selection();
-                } else {
-                    self.inspector.visible = true;
-                    self.focus = Focus::InspectorView;
                 }
             }
             KeyCode::Enter => {
@@ -2428,8 +2422,7 @@ impl App {
                     self.tasks.undated_folded = false;
                     self.ensure_valid_task_selection();
                 } else if self.current_task().is_some() {
-                    self.inspector.visible = true;
-                    self.focus = Focus::InspectorView;
+                    self.enter_inspector_edit(0);
                 }
             }
             KeyCode::Char('z') => {
@@ -2493,7 +2486,10 @@ impl App {
                 return;
             }
             KeyCode::Char('t') => {
-                self.set_calendar_date(self.snap.today());
+                let today = self.snap.today();
+                self.tasks.cal_top_week =
+                    crate::tui::state::sunday_of_week(today) - TimeDelta::days(7);
+                self.set_calendar_date(today);
                 return;
             }
             KeyCode::Char('n') => {
@@ -2537,9 +2533,9 @@ impl App {
                 KeyCode::Char('h') | KeyCode::Left => {
                     self.focus = Focus::CalendarGrid;
                 }
-                KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+                KeyCode::Enter => {
                     if !entries.is_empty() {
-                        self.focus = Focus::InspectorView;
+                        self.enter_inspector_edit(0);
                     }
                 }
                 KeyCode::Char('N') => {
@@ -2602,6 +2598,7 @@ impl App {
         use chrono::Datelike;
         if (1900..=2999).contains(&date.year()) {
             self.tasks.cal_date = date;
+            self.tasks.ensure_cal_date_visible();
             self.tasks.cal_agenda_idx = 0;
             self.sync_calendar_selected_id();
         }
@@ -2674,7 +2671,7 @@ impl App {
             KeyCode::Enter => {
                 if self.current_task().is_some() {
                     self.board_inspector_open = true;
-                    self.focus = Focus::InspectorView;
+                    self.enter_inspector_edit(0);
                 }
             }
             KeyCode::Char('e') => {
@@ -2890,14 +2887,49 @@ impl App {
                     initial_content: item.body.clone(),
                 });
             }
-            KeyCode::Char('x') => match self.bridge.notebook().toggle(&item.id) {
-                Ok(updated) => {
-                    let st = updated.status.clone();
-                    let _ = self.refresh_all();
-                    self.set_toast(format!("“{}” → {st}", updated.title), ToastLevel::Ok);
+            KeyCode::Char('x') => {
+                // Guard containers that still have live subtasks so a single stray `x`
+                // cannot silently hide an entire project or area.
+                let is_live_container = self.snap.is_live(&item) && self.snap.is_place(&item);
+                let live_children = if is_live_container {
+                    self.snap
+                        .descendants(&item.id)
+                        .into_iter()
+                        .filter(|d| self.snap.is_live(d))
+                        .count()
+                } else {
+                    0
+                };
+                if live_children > 0 {
+                    self.input_mode = InputMode::Confirm(ConfirmAction::CloseContainer {
+                        id: item.id,
+                        title: item.title,
+                        live_children,
+                    });
+                } else {
+                    match self.bridge.notebook().toggle(&item.id) {
+                        Ok(updated) => {
+                            let st = updated.status.clone();
+                            let closed_now = self
+                                .snap
+                                .config()
+                                .state(&updated.item_type, &st)
+                                .is_closed();
+                            let _ = self.refresh_all();
+                            let hint = if closed_now && !self.tasks.show_closed {
+                                " (hidden — press a to view closed, u to undo)"
+                            } else {
+                                ""
+                            };
+                            self.set_toast(
+                                format!("“{}” → {st}{hint}", updated.title),
+                                ToastLevel::Ok,
+                            );
+                        }
+                        Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
+                    }
                 }
-                Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
-            },
+            }
             KeyCode::Char('*') => match self.bridge.notebook().focus(&item.id, None) {
                 Ok(updated) => {
                     let on = updated.focus;
@@ -2914,17 +2946,29 @@ impl App {
                 Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
             },
             KeyCode::Char('s') => {
+                // Quick-cycle only through LIVE statuses so tapping `s` never unexpectedly
+                // vanishes a task or hides a whole project. Use `x` or the Inspector dropdown
+                // to mark an item done/archived.
                 let spec = self.snap.effective_type(&item);
-                if spec.statuses.is_empty() {
+                let live_statuses: Vec<&str> = spec
+                    .statuses
+                    .iter()
+                    .filter(|(_, st)| !st.is_closed())
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if live_statuses.len() <= 1 {
+                    self.set_toast(
+                        "Use Inspector (e) or x to change this item's status",
+                        ToastLevel::Info,
+                    );
                     return;
                 }
                 let cur = self.snap.status(&item);
-                let pos = spec
-                    .statuses
+                let pos = live_statuses
                     .iter()
-                    .position(|(n, _)| *n == cur)
-                    .unwrap_or(0);
-                let next = spec.statuses[(pos + 1) % spec.statuses.len()].0.clone();
+                    .position(|n| *n == cur)
+                    .unwrap_or(live_statuses.len() - 1);
+                let next = live_statuses[(pos + 1) % live_statuses.len()].to_string();
                 match self.bridge.notebook().update(
                     &item.id,
                     UpdatePatch {
@@ -4212,11 +4256,11 @@ impl App {
             KbEntry::Doc(d) => {
                 let states: [Option<DocStatus>; 6] = [
                     None,
-                    Some(DocStatus::Planned),
+                    Some(DocStatus::Todo),
                     Some(DocStatus::Active),
-                    Some(DocStatus::Pending),
+                    Some(DocStatus::Waiting),
                     Some(DocStatus::Done),
-                    Some(DocStatus::Parked),
+                    Some(DocStatus::Archived),
                 ];
                 let cur = states.iter().position(|s| *s == d.status).unwrap_or(0);
                 let next_idx = (cur as isize + dir as isize).rem_euclid(states.len() as isize) as usize;
@@ -4251,7 +4295,7 @@ impl App {
                     ReadingStatus::Archived,
                 ];
                 let cur = match s.status {
-                    ReadingStatus::Inbox | ReadingStatus::Unread => 0,
+                    ReadingStatus::Unread => 0,
                     ReadingStatus::Reading => 1,
                     ReadingStatus::Read => 2,
                     ReadingStatus::Archived => 3,
@@ -4574,26 +4618,237 @@ impl App {
 
     fn enter_inspector_edit(&mut self, field_idx: usize) {
         if self.workspace == Workspace::Tasks {
-            if self.current_task().is_none() {
+            let Some(item_id) = self.current_task().map(|i| i.id.clone()) else {
                 return;
-            }
+            };
             self.inspector.visible = true;
             if self.tasks.view == TasksView::Board {
                 self.board_inspector_open = true;
             }
             let max_idx = TaskField::ALL.len() - 1;
             self.inspector.field_idx = field_idx.min(max_idx);
+            if self.inspector.task_draft_for(&item_id).is_none() {
+                self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(item_id)));
+            }
         } else {
-            let Some(ref entry) = self.kb.current_entry else {
+            let Some(entry_path) = self.kb.current_entry.as_ref().map(|e| e.path().to_string())
+            else {
                 return;
             };
-            let max_idx = kb_fields_for(entry).len() - 1;
+            let max_idx = kb_fields_for(self.kb.current_entry.as_ref().unwrap()).len() - 1;
             self.inspector.field_idx = field_idx.min(max_idx);
+            if self.inspector.kb_draft_for(&entry_path).is_none() {
+                self.inspector.draft = Some(InspectorDraft::Kb(KbInspectorDraft::new(entry_path)));
+            }
         }
+        self.inspector.dropdown = None;
         self.inspector.field_error = None;
         self.inspector.live_hint = None;
         self.inspector.editor.clear();
         self.focus = Focus::InspectorFieldSelect;
+    }
+
+    fn effective_task_for_inspector(&self) -> Option<Item> {
+        let base = self.current_task()?;
+        match self.inspector.task_draft_for(&base.id) {
+            Some(d) => Some(d.apply_to_item(base)),
+            None => Some(base.clone()),
+        }
+    }
+
+    fn effective_kb_for_inspector(&self) -> Option<KbEntry> {
+        let base = self.kb.current_entry.as_ref()?;
+        match self.inspector.kb_draft_for(base.path()) {
+            Some(d) => Some(d.apply_to_entry(base)),
+            None => Some(base.clone()),
+        }
+    }
+
+    fn ensure_task_draft(&mut self, item_id: &str) -> &mut TaskInspectorDraft {
+        let needs_new = self.inspector.task_draft_for(item_id).is_none();
+        if needs_new {
+            self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(item_id)));
+        }
+        match self.inspector.draft.as_mut() {
+            Some(InspectorDraft::Task(d)) => d,
+            _ => unreachable!("task draft was just initialized"),
+        }
+    }
+
+    fn ensure_kb_draft(&mut self, path: &str) -> &mut KbInspectorDraft {
+        let needs_new = self.inspector.kb_draft_for(path).is_none();
+        if needs_new {
+            self.inspector.draft = Some(InspectorDraft::Kb(KbInspectorDraft::new(path)));
+        }
+        match self.inspector.draft.as_mut() {
+            Some(InspectorDraft::Kb(d)) => d,
+            _ => unreachable!("kb draft was just initialized"),
+        }
+    }
+
+    fn request_exit_inspector_edit(&mut self) {
+        if self.inspector.has_unsaved_edits() {
+            let title = match self.workspace {
+                Workspace::Tasks => self
+                    .effective_task_for_inspector()
+                    .map(|i| i.title)
+                    .unwrap_or_else(|| "item".into()),
+                Workspace::Kb => self
+                    .effective_kb_for_inspector()
+                    .map(|e| e.title().to_string())
+                    .unwrap_or_else(|| "entry".into()),
+            };
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardInspectorChanges { title });
+            return;
+        }
+        self.inspector.draft = None;
+        self.inspector.dropdown = None;
+        self.inspector.editor.clear();
+        self.inspector.field_error = None;
+        self.inspector.live_hint = None;
+        self.focus = self.primary_focus_for_current_view();
+    }
+
+    fn save_inspector_draft(&mut self) -> bool {
+        let Some(draft) = self.inspector.draft.clone() else {
+            self.inspector.dropdown = None;
+            self.inspector.editor.clear();
+            self.focus = self.primary_focus_for_current_view();
+            return true;
+        };
+        if !draft.is_dirty() {
+            self.inspector.draft = None;
+            self.inspector.dropdown = None;
+            self.inspector.editor.clear();
+            self.inspector.field_error = None;
+            self.inspector.live_hint = None;
+            self.focus = self.primary_focus_for_current_view();
+            return true;
+        }
+
+        match draft {
+            InspectorDraft::Task(d) => {
+                let patch = UpdatePatch {
+                    title: d.title.clone(),
+                    item_type: d.item_type.clone(),
+                    status: match d.status.clone() {
+                        Some(s) => PatchField::Set(s),
+                        None => PatchField::Keep,
+                    },
+                    priority: d.priority,
+                    focus: d.focus,
+                    when: d.when.clone(),
+                    repeat: match d.repeat.clone() {
+                        Some(Some(r)) => PatchField::Set(r),
+                        Some(None) => PatchField::Clear,
+                        None => PatchField::Keep,
+                    },
+                    parent: match d.parent.clone() {
+                        Some(Some(p)) => PatchField::Set(p),
+                        Some(None) => PatchField::Clear,
+                        None => PatchField::Keep,
+                    },
+                    tags: d.tags.clone(),
+                    kb_ref: match d.kb_ref.clone() {
+                        Some(Some(r)) => PatchField::Set(r),
+                        Some(None) => PatchField::Clear,
+                        None => PatchField::Keep,
+                    },
+                    blocked_by: d.blocked_by.clone(),
+                    color: match d.color.clone() {
+                        Some(Some(c)) => PatchField::Set(c),
+                        Some(None) => PatchField::Clear,
+                        None => PatchField::Keep,
+                    },
+                    ..Default::default()
+                };
+
+                match self.bridge.notebook().update(&d.item_id, patch) {
+                    Ok(updated) => {
+                        self.inspector.draft = None;
+                        self.inspector.dropdown = None;
+                        self.inspector.editor.clear();
+                        self.inspector.field_error = None;
+                        self.inspector.live_hint = None;
+                        self.inspector.saved_flash = Some(Instant::now());
+                        let _ = self.refresh_all();
+                        self.focus = self.primary_focus_for_current_view();
+
+                        if self.tasks.selected_id.as_deref() != Some(d.item_id.as_str()) {
+                            self.set_toast(
+                                format!(
+                                    "Saved “{}” (hidden — press a to show closed, u to undo)",
+                                    updated.title
+                                ),
+                                ToastLevel::Ok,
+                            );
+                        } else {
+                            self.set_toast(format!("Saved “{}”", updated.title), ToastLevel::Ok);
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        self.inspector.field_error = Some(e.to_string());
+                        false
+                    }
+                }
+            }
+            InspectorDraft::Kb(d) => {
+                let res: Result<String> = match self.kb.current_entry.clone() {
+                    Some(KbEntry::Doc(doc)) if doc.path == d.path => {
+                        let patch = DocMetaPatch {
+                            title: d.title.clone(),
+                            status: d.doc_status,
+                            kind: d.kind.clone(),
+                            topics: d.topics.clone(),
+                            tags: d.tags.clone(),
+                            repo: d.repo.clone(),
+                            ..Default::default()
+                        };
+                        self.bridge
+                            .vault_mut()
+                            .update_doc_meta(&d.path, patch)
+                            .map(|u| u.title)
+                    }
+                    Some(KbEntry::Source(src)) if src.path == d.path => {
+                        let patch = SourceMetaPatch {
+                            title: d.title.clone(),
+                            reading_status: d.reading_status,
+                            topics: d.topics.clone(),
+                            tags: d.tags.clone(),
+                            authors: d.authors.clone(),
+                            year: d.year,
+                            venue: d.venue.clone(),
+                            url: d.url.clone(),
+                            ..Default::default()
+                        };
+                        self.bridge
+                            .vault_mut()
+                            .update_source_meta(&d.path, patch)
+                            .map(|u| u.title)
+                    }
+                    _ => Err(BnError::not_found("KB entry changed before saving")),
+                };
+                match res {
+                    Ok(title) => {
+                        self.inspector.draft = None;
+                        self.inspector.dropdown = None;
+                        self.inspector.editor.clear();
+                        self.inspector.field_error = None;
+                        self.inspector.live_hint = None;
+                        self.inspector.saved_flash = Some(Instant::now());
+                        let _ = self.refresh_kb();
+                        self.focus = self.primary_focus_for_current_view();
+                        self.set_toast(format!("Saved “{title}”"), ToastLevel::Ok);
+                        true
+                    }
+                    Err(e) => {
+                        self.inspector.field_error = Some(e.to_string());
+                        false
+                    }
+                }
+            }
+        }
     }
 
     fn handle_inspector_field_select_key(&mut self, key: KeyEvent) {
@@ -4608,10 +4863,11 @@ impl App {
             },
         };
 
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')))
+            || (key.modifiers.is_empty() && key.code == KeyCode::Char('s'))
         {
-            self.focus = self.primary_focus_for_current_view();
+            self.save_inspector_draft();
             return;
         }
 
@@ -4627,14 +4883,11 @@ impl App {
                 self.inspector.field_error = None;
                 self.inspector.live_hint = None;
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') | KeyCode::Right => {
                 self.activate_inspector_field();
             }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.cycle_or_open_inspector_field(1);
-            }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.cycle_or_open_inspector_field(-1);
+                self.request_exit_inspector_edit();
             }
             KeyCode::Char('o') if self.workspace == Workspace::Tasks => {
                 if let Some(item) = self.current_task().cloned() {
@@ -4662,20 +4915,22 @@ impl App {
         match self.workspace {
             Workspace::Tasks => {
                 let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
-                if field.is_enum_or_toggle() {
-                    self.cycle_task_enum_field(field, 1);
+                if field.is_dropdown() {
+                    self.open_task_field_dropdown(field);
+                } else if field.is_toggle() {
+                    self.toggle_task_focus_field();
                 } else {
                     self.start_task_field_text_edit(field);
                 }
             }
             Workspace::Kb => {
-                let Some(entry) = self.kb.current_entry.clone() else {
+                let Some(entry) = self.effective_kb_for_inspector() else {
                     return;
                 };
                 let fields = kb_fields_for(&entry);
                 let field = fields[self.inspector.field_idx.min(fields.len() - 1)];
-                if field.is_enum() {
-                    self.cycle_kb_status(&entry, 1);
+                if field.is_dropdown() {
+                    self.open_kb_status_dropdown(&entry);
                 } else {
                     self.start_kb_field_text_edit(&entry, field);
                 }
@@ -4683,136 +4938,477 @@ impl App {
         }
     }
 
-    fn cycle_or_open_inspector_field(&mut self, dir: i32) {
-        match self.workspace {
-            Workspace::Tasks => {
-                let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
-                if field.is_enum_or_toggle() {
-                    self.cycle_task_enum_field(field, dir);
-                } else if dir > 0 {
-                    self.start_task_field_text_edit(field);
-                }
-            }
-            Workspace::Kb => {
-                let Some(entry) = self.kb.current_entry.clone() else {
-                    return;
-                };
-                let fields = kb_fields_for(&entry);
-                let field = fields[self.inspector.field_idx.min(fields.len() - 1)];
-                if field.is_enum() {
-                    self.cycle_kb_status(&entry, dir);
-                } else if dir > 0 {
-                    self.start_kb_field_text_edit(&entry, field);
-                }
-            }
-        }
-    }
-
-    fn cycle_task_enum_field(&mut self, field: TaskField, dir: i32) {
-        let Some(item) = self.current_task().cloned() else {
+    fn toggle_task_focus_field(&mut self) {
+        let Some(base) = self.current_task().cloned() else {
             return;
         };
+        let cur_focus = self
+            .effective_task_for_inspector()
+            .map(|i| i.focus)
+            .unwrap_or(base.focus);
+        let next_focus = !cur_focus;
+        let draft = self.ensure_task_draft(&base.id);
+        draft.focus = if next_focus == base.focus {
+            None
+        } else {
+            Some(next_focus)
+        };
+        self.inspector.field_error = None;
+    }
 
-        let patch = match field {
+    fn open_task_field_dropdown(&mut self, field: TaskField) {
+        let Some(item) = self.effective_task_for_inspector() else {
+            return;
+        };
+        let mut options: Vec<DropdownOption> = Vec::new();
+        let title: String;
+
+        match field {
             TaskField::Status => {
-                let spec = self.snap.effective_type(&item);
-                if spec.statuses.is_empty() {
-                    return;
-                }
-                let cur = self.snap.status(&item);
-                let pos = spec
-                    .statuses
-                    .iter()
-                    .position(|(n, _)| *n == cur)
-                    .unwrap_or(0);
-                let next_idx =
-                    (pos as isize + dir as isize).rem_euclid(spec.statuses.len() as isize) as usize;
-                UpdatePatch {
-                    status: PatchField::Set(spec.statuses[next_idx].0.clone()),
-                    ..Default::default()
+                title = "Status".to_string();
+                let spec = self.snap.config().type_or_fallback(&item.item_type);
+                let cur = if item.status.is_empty() {
+                    spec.default_status().to_string()
+                } else {
+                    item.status.clone()
+                };
+                for (name, st) in &spec.statuses {
+                    let tone = match st {
+                        State::Active => DropdownTone::Accent,
+                        State::Waiting => DropdownTone::Warn,
+                        State::Done => DropdownTone::Ok,
+                        State::Open | State::Dropped => DropdownTone::Dim,
+                    };
+                    let detail = if st.is_closed() && !self.tasks.show_closed {
+                        "hides on save".to_string()
+                    } else {
+                        String::new()
+                    };
+                    options.push(DropdownOption {
+                        value: name.clone(),
+                        glyph: st.mark().to_string(),
+                        label: name.clone(),
+                        detail,
+                        tone,
+                        is_current: *name == cur,
+                    });
                 }
             }
             TaskField::Type => {
-                let types = &self.snap.config().types;
-                if types.is_empty() {
-                    return;
-                }
-                let pos = types
-                    .iter()
-                    .position(|t| t.name == item.item_type)
-                    .unwrap_or(0);
-                let next_idx =
-                    (pos as isize + dir as isize).rem_euclid(types.len() as isize) as usize;
-                UpdatePatch {
-                    item_type: Some(types[next_idx].name.clone()),
-                    ..Default::default()
+                title = "Type".to_string();
+                for spec in &self.snap.config().types {
+                    let glyph = if spec.mark.is_empty() {
+                        "—".to_string()
+                    } else {
+                        spec.mark.clone()
+                    };
+                    let detail = if spec.passes {
+                        format!("{} · auto-passes", spec.role.as_str())
+                    } else {
+                        spec.role.as_str().to_string()
+                    };
+                    options.push(DropdownOption {
+                        value: spec.name.clone(),
+                        glyph,
+                        label: spec.name.clone(),
+                        detail,
+                        tone: if spec.mark.is_empty() {
+                            DropdownTone::Dim
+                        } else {
+                            DropdownTone::Accent
+                        },
+                        is_current: spec.name == item.item_type,
+                    });
                 }
             }
             TaskField::Priority => {
-                let order = [Priority::Low, Priority::Normal, Priority::High];
-                let pos = order.iter().position(|p| *p == item.priority).unwrap_or(1);
-                let next_idx =
-                    (pos as isize + dir as isize).rem_euclid(order.len() as isize) as usize;
-                UpdatePatch {
-                    priority: Some(order[next_idx]),
-                    ..Default::default()
+                title = "Priority".to_string();
+                for (p, glyph, tone) in [
+                    (Priority::High, "!", DropdownTone::Alarm),
+                    (Priority::Normal, "·", DropdownTone::Normal),
+                    (Priority::Low, "↓", DropdownTone::Dim),
+                ] {
+                    options.push(DropdownOption {
+                        value: p.as_str().to_string(),
+                        glyph: glyph.to_string(),
+                        label: p.as_str().to_string(),
+                        detail: String::new(),
+                        tone,
+                        is_current: item.priority == p,
+                    });
                 }
             }
-            TaskField::Focus => UpdatePatch {
-                focus: Some(!item.focus),
-                ..Default::default()
-            },
             TaskField::Color => {
-                let mut opts: Vec<Option<&str>> = Vec::with_capacity(1 + COLORS.len());
-                opts.push(None);
-                opts.extend(COLORS.iter().copied().map(Some));
-                let pos = opts
-                    .iter()
-                    .position(|c| *c == item.color.as_deref())
-                    .unwrap_or(0);
-                let next_idx =
-                    (pos as isize + dir as isize).rem_euclid(opts.len() as isize) as usize;
-                UpdatePatch {
-                    color: match opts[next_idx] {
-                        Some(c) => PatchField::Set(c.to_string()),
-                        None => PatchField::Clear,
-                    },
-                    ..Default::default()
+                title = "Color".to_string();
+                let inherited = item
+                    .parent
+                    .as_deref()
+                    .and_then(|pid| self.snap.get(pid))
+                    .and_then(|p| self.snap.color(p))
+                    .map(|c| format!("currently {c}"))
+                    .unwrap_or_else(|| "none".to_string());
+                options.push(DropdownOption {
+                    value: String::new(),
+                    glyph: "·".to_string(),
+                    label: "(inherit)".to_string(),
+                    detail: inherited,
+                    tone: DropdownTone::Dim,
+                    is_current: item.color.is_none(),
+                });
+                for &c in &COLORS {
+                    options.push(DropdownOption {
+                        value: c.to_string(),
+                        glyph: "■".to_string(),
+                        label: c.to_string(),
+                        detail: String::new(),
+                        tone: DropdownTone::AreaColor(c),
+                        is_current: item.color.as_deref() == Some(c),
+                    });
+                }
+            }
+            TaskField::Parent => {
+                title = "Parent".to_string();
+                let cur_parent = item.parent.clone();
+                let forbidden: HashSet<String> = std::iter::once(item.id.clone())
+                    .chain(
+                        self.snap
+                            .descendants(&item.id)
+                            .into_iter()
+                            .map(|d| d.id.clone()),
+                    )
+                    .collect();
+                options.push(DropdownOption {
+                    value: String::new(),
+                    glyph: "·".to_string(),
+                    label: "(root)".to_string(),
+                    detail: "top-level".to_string(),
+                    tone: DropdownTone::Dim,
+                    is_current: cur_parent.is_none(),
+                });
+                for (cand, _) in self.snap.outline(None, false) {
+                    if !self.snap.is_place(cand) || forbidden.contains(&cand.id) {
+                        continue;
+                    }
+                    let anc = self.snap.path_titles(&cand.id);
+                    let detail = if anc.is_empty() {
+                        cand.item_type.clone()
+                    } else {
+                        anc.join(" › ")
+                    };
+                    options.push(DropdownOption {
+                        value: cand.id.clone(),
+                        glyph: if cand.item_type == "milestone" {
+                            "◆".to_string()
+                        } else {
+                            "›".to_string()
+                        },
+                        label: cand.title.clone(),
+                        detail,
+                        tone: DropdownTone::Normal,
+                        is_current: cur_parent.as_deref() == Some(cand.id.as_str()),
+                    });
                 }
             }
             _ => return,
+        }
+
+        if options.is_empty() {
+            return;
+        }
+        let selected = options.iter().position(|o| o.is_current).unwrap_or(0);
+        self.inspector.dropdown = Some(InspectorDropdown {
+            title,
+            options,
+            selected,
+        });
+        self.inspector.field_error = None;
+        self.focus = Focus::InspectorDropdown;
+    }
+
+    fn open_kb_status_dropdown(&mut self, entry: &KbEntry) {
+        let mut options = Vec::new();
+        let title: String;
+        match entry {
+            KbEntry::Doc(d) => {
+                title = "Doc Status".to_string();
+                options.push(DropdownOption {
+                    value: String::new(),
+                    glyph: PLAIN_NOTE_MARK.to_string(),
+                    label: "note".to_string(),
+                    detail: "no lifecycle status".to_string(),
+                    tone: DropdownTone::Dim,
+                    is_current: d.status.is_none(),
+                });
+                for st in DocStatus::ALL {
+                    let tone = match st {
+                        DocStatus::Active => DropdownTone::Accent,
+                        DocStatus::Waiting => DropdownTone::Warn,
+                        DocStatus::Done => DropdownTone::Ok,
+                        DocStatus::Todo | DocStatus::Archived => DropdownTone::Dim,
+                    };
+                    options.push(DropdownOption {
+                        value: st.as_str().to_string(),
+                        glyph: st.mark().to_string(),
+                        label: st.as_str().to_string(),
+                        detail: String::new(),
+                        tone,
+                        is_current: d.status == Some(st),
+                    });
+                }
+            }
+            KbEntry::Source(s) => {
+                title = "Reading Status".to_string();
+                for st in ReadingStatus::ALL {
+                    let tone = match st {
+                        ReadingStatus::Reading => DropdownTone::Accent,
+                        ReadingStatus::Read => DropdownTone::Ok,
+                        ReadingStatus::Unread | ReadingStatus::Archived => DropdownTone::Dim,
+                    };
+                    options.push(DropdownOption {
+                        value: st.as_str().to_string(),
+                        glyph: st.mark().to_string(),
+                        label: st.as_str().to_string(),
+                        detail: String::new(),
+                        tone,
+                        is_current: s.status == st,
+                    });
+                }
+            }
+        }
+        if options.is_empty() {
+            return;
+        }
+        let selected = options.iter().position(|o| o.is_current).unwrap_or(0);
+        self.inspector.dropdown = Some(InspectorDropdown {
+            title,
+            options,
+            selected,
+        });
+        self.inspector.field_error = None;
+        self.focus = Focus::InspectorDropdown;
+    }
+
+    fn handle_inspector_dropdown_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        {
+            self.commit_inspector_dropdown();
+            self.save_inspector_draft();
+            return;
+        }
+
+        let Some(ref mut dd) = self.inspector.dropdown else {
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        };
+        let len = dd.options.len();
+        if len == 0 {
+            self.inspector.dropdown = None;
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                dd.selected = (dd.selected + 1) % len;
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                dd.selected = (dd.selected + len - 1) % len;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                dd.selected = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                dd.selected = len - 1;
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.inspector.dropdown = None;
+                self.focus = Focus::InspectorFieldSelect;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.commit_inspector_dropdown();
+            }
+            KeyCode::Char(ch) if ch.is_alphanumeric() => {
+                let target = ch.to_ascii_lowercase();
+                for offset in 1..=len {
+                    let idx = (dd.selected + offset) % len;
+                    let first = dd.options[idx]
+                        .label
+                        .trim_start_matches('(')
+                        .chars()
+                        .next()
+                        .map(|c| c.to_ascii_lowercase());
+                    if first == Some(target) {
+                        dd.selected = idx;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Stage the chosen dropdown option into `self.inspector.draft` (no disk write until `Ctrl-S`).
+    fn commit_inspector_dropdown(&mut self) {
+        let Some(dd) = self.inspector.dropdown.take() else {
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        };
+        let Some(opt) = dd.options.get(dd.selected).cloned() else {
+            self.focus = Focus::InspectorFieldSelect;
+            return;
         };
 
-        match self.bridge.notebook().update(&item.id, patch) {
-            Ok(_) => {
-                self.inspector.saved_flash = Some(Instant::now());
+        if opt.is_current {
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        }
+
+        match self.workspace {
+            Workspace::Tasks => {
+                let Some(base) = self.current_task().cloned() else {
+                    self.focus = self.primary_focus_for_current_view();
+                    return;
+                };
+                let cur_eff = self.effective_task_for_inspector().unwrap_or_else(|| base.clone());
+                let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
+                let cfg = self.snap.config().clone();
+                let base_status = self.snap.status(&base);
+                let draft = self.ensure_task_draft(&base.id);
+
+                match field {
+                    TaskField::Status => {
+                        draft.status = if opt.value == base_status {
+                            None
+                        } else {
+                            Some(opt.value)
+                        };
+                    }
+                    TaskField::Type => {
+                        let new_type = opt.value;
+                        let new_spec = cfg.type_or_fallback(&new_type);
+                        draft.item_type = if new_type == base.item_type {
+                            None
+                        } else {
+                            Some(new_type)
+                        };
+                        // If current staged status isn't valid on the new type, preview the mapped status.
+                        let cur_st_name = draft.status.as_deref().unwrap_or(&base_status);
+                        if !new_spec.has_status(cur_st_name) {
+                            let cur_state = cfg.state(&cur_eff.item_type, cur_st_name);
+                            let mapped = new_spec
+                                .status_for(cur_state)
+                                .unwrap_or_else(|| new_spec.default_status())
+                                .to_string();
+                            draft.status = if mapped == base_status && draft.item_type.is_none() {
+                                None
+                            } else {
+                                Some(mapped)
+                            };
+                        }
+                    }
+                    TaskField::Priority => {
+                        if let Ok(p) = Priority::parse(&opt.value) {
+                            draft.priority = if p == base.priority { None } else { Some(p) };
+                        }
+                    }
+                    TaskField::Color => {
+                        let next_c = (!opt.value.is_empty()).then_some(opt.value);
+                        draft.color = if next_c == base.color {
+                            None
+                        } else {
+                            Some(next_c)
+                        };
+                    }
+                    TaskField::Parent => {
+                        let next_p = (!opt.value.is_empty()).then_some(opt.value);
+                        draft.parent = if next_p == base.parent {
+                            None
+                        } else {
+                            Some(next_p)
+                        };
+                    }
+                    _ => {}
+                }
                 self.inspector.field_error = None;
-                let _ = self.refresh_all();
+                self.focus = Focus::InspectorFieldSelect;
             }
-            Err(e) => {
-                self.inspector.field_error = Some(e.to_string());
+            Workspace::Kb => {
+                let Some(base) = self.kb.current_entry.clone() else {
+                    self.focus = Focus::KbEntries;
+                    return;
+                };
+                match base {
+                    KbEntry::Doc(d) => {
+                        let next_st = if opt.value.is_empty() {
+                            None
+                        } else {
+                            match DocStatus::parse(&opt.value) {
+                                Ok(s) => Some(s),
+                                Err(e) => {
+                                    self.inspector.field_error = Some(e.to_string());
+                                    self.focus = Focus::InspectorFieldSelect;
+                                    return;
+                                }
+                            }
+                        };
+                        let draft = self.ensure_kb_draft(&d.path);
+                        draft.doc_status = if next_st == d.status {
+                            None
+                        } else {
+                            Some(next_st)
+                        };
+                    }
+                    KbEntry::Source(s) => {
+                        let next_rs = match ReadingStatus::parse(&opt.value) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.inspector.field_error = Some(e.to_string());
+                                self.focus = Focus::InspectorFieldSelect;
+                                return;
+                            }
+                        };
+                        let draft = self.ensure_kb_draft(&s.path);
+                        draft.reading_status = if next_rs == s.status {
+                            None
+                        } else {
+                            Some(next_rs)
+                        };
+                    }
+                }
+                self.inspector.field_error = None;
+                self.focus = Focus::InspectorFieldSelect;
             }
         }
     }
 
     fn start_task_field_text_edit(&mut self, field: TaskField) {
-        let Some(item) = self.current_task() else {
+        let Some(item) = self.effective_task_for_inspector() else {
             return;
         };
+        let staged_when = self
+            .inspector
+            .task_draft_for(&item.id)
+            .and_then(|d| d.when.clone());
         let initial = match field {
             TaskField::Title => item.title.clone(),
             TaskField::When => {
-                let (s, e) = self.snap.current_span(item);
-                match (s, e) {
-                    (Some(st), Some(en)) => format!("{st} to {en}"),
-                    (Some(st), None) => st,
-                    _ => String::new(),
+                if let Some(w) = staged_when {
+                    w
+                } else {
+                    let (s, e) = self.snap.current_span(&item);
+                    match (s, e) {
+                        (Some(st), Some(en)) => format!("{st} to {en}"),
+                        (Some(st), None) => st,
+                        _ => String::new(),
+                    }
                 }
             }
             TaskField::Repeat => item.repeat.clone().unwrap_or_default(),
-            TaskField::Parent => self
-                .snap
-                .parent(item)
+            TaskField::Parent => item
+                .parent
+                .as_deref()
+                .and_then(|pid| self.snap.get(pid))
                 .map(|p| self.snap.mention(p).trim_start_matches('@').to_string())
                 .unwrap_or_default(),
             TaskField::Tags => item.tags.join(" "),
@@ -4870,7 +5466,7 @@ impl App {
             && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
         {
             if self.commit_inspector_field_edit() {
-                self.focus = self.primary_focus_for_current_view();
+                self.save_inspector_draft();
             }
             return;
         }
@@ -5085,255 +5681,296 @@ impl App {
         }
     }
 
+    /// Validate and stage the active text field into `self.inspector.draft` (no disk write until `Ctrl-S`).
     fn commit_inspector_field_edit(&mut self) -> bool {
-        let draft = self.inspector.editor.input.clone();
+        let draft_text = self.inspector.editor.input.clone();
         if self.workspace == Workspace::Tasks {
-            let Some(item) = self.current_task().cloned() else {
+            let Some(base) = self.current_task().cloned() else {
                 return false;
             };
             let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
-            let patch = match field {
+            let now_naive = self.snap.now().naive_local();
+            let today = self.snap.today();
+
+            match field {
                 TaskField::Title => {
-                    let cleaned = clean_line(&draft);
+                    let cleaned = clean_line(&draft_text);
                     if cleaned.is_empty() {
                         self.inspector.field_error = Some("Title cannot be empty".into());
                         return false;
                     }
-                    UpdatePatch {
-                        title: Some(cleaned),
-                        ..Default::default()
-                    }
+                    let d = self.ensure_task_draft(&base.id);
+                    d.title = if cleaned == base.title {
+                        None
+                    } else {
+                        Some(cleaned)
+                    };
                 }
                 TaskField::When => {
-                    let trimmed = draft.trim();
-                    if !trimmed.is_empty() {
-                        if let Err(e) =
-                            dates::parse_span(trimmed, self.snap.now().naive_local())
-                        {
-                            self.inspector.field_error = Some(e.to_string());
-                            return false;
+                    let trimmed = draft_text.trim().to_string();
+                    let display = if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        match dates::parse_span(&trimmed, now_naive) {
+                            Ok((s, None)) => dates::humanize(&s, today),
+                            Ok((s, Some(e))) => format!(
+                                "{} – {}",
+                                dates::humanize(&s, today),
+                                dates::humanize(&e, today)
+                            ),
+                            Err(e) => {
+                                self.inspector.field_error = Some(e.to_string());
+                                return false;
+                            }
                         }
-                    }
-                    UpdatePatch {
-                        when: Some(trimmed.to_string()),
-                        ..Default::default()
-                    }
+                    };
+                    let d = self.ensure_task_draft(&base.id);
+                    d.when = Some(trimmed);
+                    d.when_display = Some(display);
                 }
                 TaskField::Repeat => {
-                    let trimmed = draft.trim();
-                    if trimmed.is_empty() {
-                        UpdatePatch {
-                            repeat: PatchField::Clear,
-                            ..Default::default()
-                        }
-                    } else {
-                        if let Err(e) =
-                            repeat::parse(trimmed, self.snap.now().naive_local())
-                        {
+                    let trimmed = draft_text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Err(e) = repeat::parse(&trimmed, now_naive) {
                             self.inspector.field_error = Some(e.to_string());
                             return false;
                         }
-                        UpdatePatch {
-                            repeat: PatchField::Set(trimmed.to_string()),
-                            ..Default::default()
-                        }
                     }
+                    let next_r = (!trimmed.is_empty()).then_some(trimmed);
+                    let d = self.ensure_task_draft(&base.id);
+                    d.repeat = if next_r == base.repeat {
+                        None
+                    } else {
+                        Some(next_r)
+                    };
                 }
                 TaskField::Parent => {
-                    let q = draft.trim().trim_start_matches('@').trim();
-                    let parent = if q.is_empty()
+                    let q = draft_text.trim().trim_start_matches('@').trim();
+                    let next_p = if q.is_empty()
                         || q == "/"
                         || q.eq_ignore_ascii_case("root")
                         || q.eq_ignore_ascii_case("none")
                     {
-                        PatchField::Clear
+                        None
                     } else {
-                        PatchField::Set(q.to_string())
-                    };
-                    UpdatePatch {
-                        parent,
-                        ..Default::default()
-                    }
-                }
-                TaskField::Tags => UpdatePatch {
-                    tags: Some(clean_tags_str(&draft)),
-                    ..Default::default()
-                },
-                TaskField::KbRef => {
-                    let cleaned = clean_kb_ref(&draft);
-                    UpdatePatch {
-                        kb_ref: if cleaned.is_empty() {
-                            PatchField::Clear
-                        } else {
-                            PatchField::Set(cleaned)
-                        },
-                        ..Default::default()
-                    }
-                }
-                TaskField::BlockedBy => {
-                    match validate_blockers(&self.snap, &item.id, &draft) {
-                        Ok(ids) => UpdatePatch {
-                            blocked_by: Some(ids),
-                            ..Default::default()
-                        },
-                        Err(msg) => {
-                            self.inspector.field_error = Some(msg);
-                            return false;
+                        match self.snap.place(q) {
+                            Ok(place) => Some(place.id.clone()),
+                            Err(e) => {
+                                self.inspector.field_error = Some(e.to_string());
+                                return false;
+                            }
                         }
+                    };
+                    let d = self.ensure_task_draft(&base.id);
+                    d.parent = if next_p == base.parent {
+                        None
+                    } else {
+                        Some(next_p)
+                    };
+                }
+                TaskField::Tags => {
+                    let next_tags = clean_tags_str(&draft_text);
+                    let d = self.ensure_task_draft(&base.id);
+                    d.tags = if next_tags == base.tags {
+                        None
+                    } else {
+                        Some(next_tags)
+                    };
+                }
+                TaskField::KbRef => {
+                    let cleaned = clean_kb_ref(&draft_text);
+                    let next_ref = (!cleaned.is_empty()).then_some(cleaned);
+                    let d = self.ensure_task_draft(&base.id);
+                    d.kb_ref = if next_ref == base.kb_ref {
+                        None
+                    } else {
+                        Some(next_ref)
+                    };
+                }
+                TaskField::BlockedBy => match validate_blockers(&self.snap, &base.id, &draft_text) {
+                    Ok(ids) => {
+                        let d = self.ensure_task_draft(&base.id);
+                        d.blocked_by = if ids == base.blocked_by {
+                            None
+                        } else {
+                            Some(ids)
+                        };
                     }
-                }
+                    Err(msg) => {
+                        self.inspector.field_error = Some(msg);
+                        return false;
+                    }
+                },
                 _ => return true,
-            };
-
-            match self.bridge.notebook().update(&item.id, patch) {
-                Ok(_) => {
-                    self.inspector.saved_flash = Some(Instant::now());
-                    self.inspector.field_error = None;
-                    self.inspector.live_hint = None;
-                    self.inspector.editor.clear();
-                    let _ = self.refresh_all();
-                    true
-                }
-                Err(e) => {
-                    self.inspector.field_error = Some(e.to_string());
-                    false
-                }
             }
+
+            self.inspector.field_error = None;
+            self.inspector.live_hint = None;
+            self.inspector.editor.clear();
+            true
         } else {
-            let Some(entry) = self.kb.current_entry.clone() else {
+            let Some(base) = self.kb.current_entry.clone() else {
                 return false;
             };
-            let fields = kb_fields_for(&entry);
+            let fields = kb_fields_for(&base);
             let field = fields[self.inspector.field_idx.min(fields.len() - 1)];
 
-            let res: Result<()> = match entry {
-                KbEntry::Doc(d) => {
-                    let mut patch = DocMetaPatch::default();
-                    match field {
-                        KbMetaField::Title => {
-                            let cleaned = clean_line(&draft);
-                            if cleaned.is_empty() {
-                                self.inspector.field_error =
-                                    Some("Title cannot be empty".into());
-                                return false;
-                            }
-                            patch.title = Some(cleaned);
+            match base {
+                KbEntry::Doc(doc) => match field {
+                    KbMetaField::Title => {
+                        let cleaned = clean_line(&draft_text);
+                        if cleaned.is_empty() {
+                            self.inspector.field_error = Some("Title cannot be empty".into());
+                            return false;
                         }
-                        KbMetaField::Kind => {
-                            let cleaned = clean_line(&draft);
-                            patch.kind = Some((!cleaned.is_empty()).then_some(cleaned));
-                        }
-                        KbMetaField::Topics => {
-                            let topics: Vec<String> = draft
-                                .split([',', ' '])
-                                .map(normalize_topic)
-                                .filter(|t| !t.is_empty())
-                                .collect();
-                            patch.topics = Some(topics);
-                        }
-                        KbMetaField::Tags => {
-                            patch.tags = Some(clean_tags_str(&draft));
-                        }
-                        KbMetaField::Repo => {
-                            let cleaned = clean_line(&draft);
-                            patch.repo = Some((!cleaned.is_empty()).then_some(cleaned));
-                        }
-                        _ => {}
+                        let d = self.ensure_kb_draft(&doc.path);
+                        d.title = if cleaned == doc.title {
+                            None
+                        } else {
+                            Some(cleaned)
+                        };
                     }
-                    self.bridge
-                        .vault_mut()
-                        .update_doc_meta(&d.path, patch)
-                        .map(|_| ())
-                }
-                KbEntry::Source(s) => {
-                    let mut patch = SourceMetaPatch::default();
-                    match field {
-                        KbMetaField::Title => {
-                            let cleaned = clean_line(&draft);
-                            if cleaned.is_empty() {
-                                self.inspector.field_error =
-                                    Some("Title cannot be empty".into());
-                                return false;
-                            }
-                            patch.title = Some(cleaned);
+                    KbMetaField::Kind => {
+                        let cleaned = clean_line(&draft_text);
+                        let next_k = (!cleaned.is_empty()).then_some(cleaned);
+                        let d = self.ensure_kb_draft(&doc.path);
+                        d.kind = if next_k == doc.kind {
+                            None
+                        } else {
+                            Some(next_k)
+                        };
+                    }
+                    KbMetaField::Topics => {
+                        let topics: Vec<String> = draft_text
+                            .split([',', ' '])
+                            .map(normalize_topic)
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        let d = self.ensure_kb_draft(&doc.path);
+                        d.topics = Some(topics);
+                    }
+                    KbMetaField::Tags => {
+                        let tags = clean_tags_str(&draft_text);
+                        let d = self.ensure_kb_draft(&doc.path);
+                        d.tags = if tags == doc.tags { None } else { Some(tags) };
+                    }
+                    KbMetaField::Repo => {
+                        let cleaned = clean_line(&draft_text);
+                        let next_r = (!cleaned.is_empty()).then_some(cleaned);
+                        let d = self.ensure_kb_draft(&doc.path);
+                        d.repo = if next_r == doc.repo {
+                            None
+                        } else {
+                            Some(next_r)
+                        };
+                    }
+                    _ => {}
+                },
+                KbEntry::Source(src) => match field {
+                    KbMetaField::Title => {
+                        let cleaned = clean_line(&draft_text);
+                        if cleaned.is_empty() {
+                            self.inspector.field_error = Some("Title cannot be empty".into());
+                            return false;
                         }
-                        KbMetaField::Topics => {
-                            let topics: Vec<String> = draft
-                                .split([',', ' '])
-                                .map(normalize_topic)
-                                .filter(|t| !t.is_empty())
-                                .collect();
-                            patch.topics = Some(topics);
-                        }
-                        KbMetaField::Tags => {
-                            patch.tags = Some(clean_tags_str(&draft));
-                        }
-                        KbMetaField::Authors => {
-                            let sep = if draft.contains(';') { ';' } else { ',' };
-                            let authors: Vec<String> = draft
-                                .split(sep)
-                                .map(clean_line)
-                                .filter(|a| !a.is_empty())
-                                .collect();
-                            patch.authors = Some(authors);
-                        }
-                        KbMetaField::Year => {
-                            let trimmed = draft.trim();
-                            if trimmed.is_empty() {
-                                patch.year = Some(None);
-                            } else {
-                                match trimmed.parse::<i32>() {
-                                    Ok(y) if (1000..=2999).contains(&y) => {
-                                        patch.year = Some(Some(y));
-                                    }
-                                    _ => {
-                                        self.inspector.field_error =
-                                            Some("Year must be a 4-digit number".into());
-                                        return false;
-                                    }
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.title = if cleaned == src.title {
+                            None
+                        } else {
+                            Some(cleaned)
+                        };
+                    }
+                    KbMetaField::Topics => {
+                        let topics: Vec<String> = draft_text
+                            .split([',', ' '])
+                            .map(normalize_topic)
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.topics = if topics == src.topics {
+                            None
+                        } else {
+                            Some(topics)
+                        };
+                    }
+                    KbMetaField::Tags => {
+                        let tags = clean_tags_str(&draft_text);
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.tags = if tags == src.tags { None } else { Some(tags) };
+                    }
+                    KbMetaField::Authors => {
+                        let sep = if draft_text.contains(';') { ';' } else { ',' };
+                        let authors: Vec<String> = draft_text
+                            .split(sep)
+                            .map(clean_line)
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.authors = if authors == src.authors {
+                            None
+                        } else {
+                            Some(authors)
+                        };
+                    }
+                    KbMetaField::Year => {
+                        let trimmed = draft_text.trim();
+                        let next_y = if trimmed.is_empty() {
+                            None
+                        } else {
+                            match trimmed.parse::<i32>() {
+                                Ok(y) if (1000..=2999).contains(&y) => Some(y),
+                                _ => {
+                                    self.inspector.field_error =
+                                        Some("Year must be a 4-digit number".into());
+                                    return false;
                                 }
                             }
-                        }
-                        KbMetaField::Venue => {
-                            let cleaned = clean_line(&draft);
-                            patch.venue = Some((!cleaned.is_empty()).then_some(cleaned));
-                        }
-                        KbMetaField::Url => {
-                            let trimmed = draft.trim();
-                            if trimmed.is_empty() {
-                                patch.url = Some(None);
-                            } else {
-                                match check_url(trimmed) {
-                                    Ok(checked) => patch.url = Some(Some(checked)),
-                                    Err(e) => {
-                                        self.inspector.field_error = Some(e.to_string());
-                                        return false;
-                                    }
+                        };
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.year = if next_y == src.year {
+                            None
+                        } else {
+                            Some(next_y)
+                        };
+                    }
+                    KbMetaField::Venue => {
+                        let cleaned = clean_line(&draft_text);
+                        let next_v = (!cleaned.is_empty()).then_some(cleaned);
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.venue = if next_v == src.venue {
+                            None
+                        } else {
+                            Some(next_v)
+                        };
+                    }
+                    KbMetaField::Url => {
+                        let trimmed = draft_text.trim();
+                        let next_u = if trimmed.is_empty() {
+                            None
+                        } else {
+                            match check_url(trimmed) {
+                                Ok(checked) => Some(checked),
+                                Err(e) => {
+                                    self.inspector.field_error = Some(e.to_string());
+                                    return false;
                                 }
                             }
-                        }
-                        _ => {}
+                        };
+                        let d = self.ensure_kb_draft(&src.path);
+                        d.url = if next_u == src.url {
+                            None
+                        } else {
+                            Some(next_u)
+                        };
                     }
-                    self.bridge
-                        .vault_mut()
-                        .update_source_meta(&s.path, patch)
-                        .map(|_| ())
-                }
-            };
-
-            match res {
-                Ok(()) => {
-                    self.inspector.saved_flash = Some(Instant::now());
-                    self.inspector.field_error = None;
-                    self.inspector.editor.clear();
-                    let _ = self.refresh_kb();
-                    true
-                }
-                Err(e) => {
-                    self.inspector.field_error = Some(e.to_string());
-                    false
-                }
+                    _ => {}
+                },
             }
+
+            self.inspector.field_error = None;
+            self.inspector.live_hint = None;
+            self.inspector.editor.clear();
+            true
         }
     }
 
@@ -5521,6 +6158,27 @@ impl App {
         };
         self.input_mode = InputMode::Normal;
 
+        if let ConfirmAction::DiscardInspectorChanges { .. } = action {
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.save_inspector_draft();
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.inspector.draft = None;
+                    self.inspector.dropdown = None;
+                    self.inspector.editor.clear();
+                    self.inspector.field_error = None;
+                    self.inspector.live_hint = None;
+                    self.focus = self.primary_focus_for_current_view();
+                    self.set_toast("Discarded unsaved edits", ToastLevel::Info);
+                }
+                _ => {
+                    // Keep editing in `Focus::InspectorFieldSelect`.
+                }
+            }
+            return;
+        }
+
         if let ConfirmAction::DiscardEditorChanges { .. } = action {
             match key.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -5561,6 +6219,19 @@ impl App {
                     Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
                 }
             }
+            ConfirmAction::CloseContainer { id, title, .. } => {
+                match self.bridge.notebook().toggle(&id) {
+                    Ok(updated) => {
+                        let st = updated.status.clone();
+                        let _ = self.refresh_all();
+                        self.set_toast(
+                            format!("“{title}” → {st} (press a to view closed, u to undo)"),
+                            ToastLevel::Ok,
+                        );
+                    }
+                    Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
+                }
+            }
             ConfirmAction::DeleteKb { path, title, .. } => {
                 match self.bridge.vault_mut().delete_entry(&path) {
                     Ok(_) => {
@@ -5580,7 +6251,8 @@ impl App {
             } => {
                 self.execute_restore_commit(&rev, &summary, &paths);
             }
-            ConfirmAction::DiscardEditorChanges { .. } => {}
+            ConfirmAction::DiscardEditorChanges { .. }
+            | ConfirmAction::DiscardInspectorChanges { .. } => {}
         }
     }
 
@@ -6926,11 +7598,31 @@ impl App {
     }
 
     fn handle_mouse_scroll(&mut self, col: u16, row: u16, delta: i32) {
+        if self.focus == Focus::InspectorDropdown {
+            if let Some(ref mut dd) = self.inspector.dropdown {
+                if !dd.options.is_empty() {
+                    let step = delta.signum() as isize;
+                    dd.selected = (dd.selected as isize + step)
+                        .clamp(0, dd.options.len() as isize - 1) as usize;
+                }
+            }
+            return;
+        }
         let pane = self.regions.pane_at(col, row).unwrap_or(self.focus);
         match pane {
             Focus::CalendarGrid => {
-                let months = if delta < 0 { -1 } else { 1 };
-                self.set_calendar_date(dates::add_months(self.tasks.cal_date, months));
+                // Smoothly scroll 1 week row per wheel tick instead of jumping full months.
+                let days = if delta < 0 { -7 } else { 7 };
+                if let (Some(next_top), Some(next_date)) = (
+                    self.tasks.cal_top_week.checked_add_signed(TimeDelta::days(days)),
+                    self.tasks.cal_date.checked_add_signed(TimeDelta::days(days)),
+                ) {
+                    use chrono::Datelike;
+                    if (1900..=2999).contains(&next_date.year()) {
+                        self.tasks.cal_top_week = next_top;
+                        self.set_calendar_date(next_date);
+                    }
+                }
             }
             Focus::CalendarAgenda => {
                 let entries = views::calendar::day_entries_for(
@@ -6951,7 +7643,8 @@ impl App {
             }
             Focus::InspectorView
             | Focus::InspectorFieldSelect
-            | Focus::InspectorFieldEdit => {
+            | Focus::InspectorFieldEdit
+            | Focus::InspectorDropdown => {
                 if self.workspace == Workspace::Kb {
                     self.kb.preview_scroll = add_u16_signed(self.kb.preview_scroll, delta);
                 } else {
@@ -7042,6 +7735,27 @@ impl App {
             self.last_click = Some((now, col, row, target.clone()));
         }
 
+        // Clicking outside Inspector while unsaved edits exist prompts instead of silently discarding.
+        if self.inspector.has_unsaved_edits()
+            && !matches!(
+                target,
+                HitTarget::InspectorField { .. }
+                    | HitTarget::DropdownOption { .. }
+                    | HitTarget::Pane(Focus::InspectorView)
+            )
+        {
+            self.request_exit_inspector_edit();
+            return;
+        }
+
+        // Clicking outside an open dropdown closes it cleanly without saving.
+        if self.focus == Focus::InspectorDropdown
+            && !matches!(target, HitTarget::DropdownOption { .. })
+        {
+            self.inspector.dropdown = None;
+            self.focus = Focus::InspectorFieldSelect;
+        }
+
         // Clicking workspace navigation exits inline field draft cleanly.
         if self.focus == Focus::InspectorFieldEdit
             && !matches!(target, HitTarget::InspectorField { .. })
@@ -7087,6 +7801,12 @@ impl App {
             HitTarget::Pane(pane_focus) => {
                 if pane_focus == Focus::KbEditor && self.editor.is_none() {
                     self.focus = Focus::KbPreview;
+                } else if pane_focus == Focus::InspectorView && self.workspace == Workspace::Tasks {
+                    // Clicking blank Inspector space doesn't enter a weird read-only RHS highlight
+                    // (clicking any specific field enters inline edit directly).
+                    if self.focus.is_inspector_edit() {
+                        self.request_exit_inspector_edit();
+                    }
                 } else {
                     self.focus = pane_focus;
                 }
@@ -7158,6 +7878,14 @@ impl App {
                 self.tasks.history_idx = idx;
                 self.tasks.history_diff_scroll = 0;
                 self.refresh_selected_history_diff();
+            }
+            HitTarget::DropdownOption { idx } => {
+                if let Some(ref mut dd) = self.inspector.dropdown {
+                    if idx < dd.options.len() {
+                        dd.selected = idx;
+                    }
+                }
+                self.commit_inspector_dropdown();
             }
             HitTarget::InspectorField { idx } => {
                 if self.focus == Focus::InspectorFieldEdit && self.inspector.field_idx == idx {
@@ -7279,7 +8007,7 @@ fn is_active_work_entry(entry: &KbEntry, task_counts: &HashMap<String, usize>) -
 }
 
 fn is_unread_or_inbox_source(s: &crate::kb::model::Source) -> bool {
-    matches!(s.status, ReadingStatus::Unread | ReadingStatus::Inbox) || s.topics.is_empty()
+    s.status == ReadingStatus::Unread || s.topics.is_empty()
 }
 
 fn compute_kb_task_counts(snap: &Snapshot, entries: &[KbEntry]) -> HashMap<String, usize> {

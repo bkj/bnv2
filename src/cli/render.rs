@@ -287,23 +287,31 @@ fn format_signal_gutter(item: &Item, style: &Style) -> String {
 
 /// Crisp dim footer legend explaining every symbol shown in Plane 1 CLI views.
 fn format_tasks_footer(config: &Config, style: &Style) -> String {
-    let mut type_parts: Vec<String> = Vec::new();
+    let default_spec = config.type_or_fallback(&config.default_type);
+    let label_for = |st: State, fallback: &str| -> String {
+        default_spec.status_for(st).unwrap_or(fallback).to_string()
+    };
+    let mut right_group: Vec<String> = Vec::new();
     for t in &config.types {
         if !t.mark.is_empty() {
-            type_parts.push(format!("{} {}", t.mark, t.label.to_lowercase()));
+            right_group.push(format!("{} {}", t.mark, t.label.to_lowercase()));
         }
     }
-    let mut right_group = type_parts;
     right_group.push("≡ kb".to_string());
     right_group.push("↻ repeats".to_string());
 
     let line = format!(
-        "★ focus  ! high  ↓ low  │  {} todo  {} doing  {} waiting  ⊘ blocked  {} done  {} dropped  │  {}",
+        "★ focus  ! high  ↓ low  ⊘ blocked  │  {} {}  {} {}  {} {}  {} {}  {} {}  │  {}",
         State::Open.mark(),
+        label_for(State::Open, "todo"),
         State::Active.mark(),
+        label_for(State::Active, "active"),
         State::Waiting.mark(),
+        label_for(State::Waiting, "waiting"),
         State::Done.mark(),
+        label_for(State::Done, "done"),
         State::Dropped.mark(),
+        label_for(State::Dropped, "archived"),
         right_group.join("  ")
     );
     style.dim(&line)
@@ -335,7 +343,8 @@ struct RowColumns {
     path_w: usize,
     tags_w: usize,
     has_ind: bool,
-    when_w: usize,
+    when_mod_w: usize,
+    when_date_w: usize,
     show_ids: bool,
 }
 
@@ -345,7 +354,8 @@ impl RowColumns {
         let mut path_w = 0usize;
         let mut tags_w = 0usize;
         let mut has_ind = false;
-        let mut when_w = 0usize;
+        let mut when_mod_w = 0usize;
+        let mut when_date_w = 0usize;
 
         for item in items {
             if show_path {
@@ -359,19 +369,21 @@ impl RowColumns {
             if item.kb_ref.is_some() || item.repeat.is_some() {
                 has_ind = true;
             }
-            let w_str = format_when_or_progress_plain(snap, item);
-            when_w = when_w.max(w_str.width());
+            let (m_str, d_str, _) = format_when_parts(snap, item);
+            when_mod_w = when_mod_w.max(m_str.width());
+            when_date_w = when_date_w.max(d_str.width());
         }
 
         // Clamp auxiliary columns so titles always have generous breathing room.
         path_w = path_w.min(18);
         tags_w = tags_w.min(16);
-        when_w = when_w.min(16);
+        when_mod_w = when_mod_w.min(12);
+        when_date_w = when_date_w.min(12);
 
-        if line_width < 82 {
+        if line_width < 88 {
             tags_w = 0;
         }
-        if line_width < 74 {
+        if line_width < 76 {
             path_w = 0;
         }
 
@@ -380,7 +392,8 @@ impl RowColumns {
             path_w,
             tags_w,
             has_ind,
-            when_w,
+            when_mod_w,
+            when_date_w,
             show_ids,
         }
     }
@@ -400,8 +413,12 @@ impl RowColumns {
             w += 2; // `≡` + `↻` compact 2-cell slot
             cols += 1;
         }
-        if self.when_w > 0 {
-            w += self.when_w;
+        if self.when_mod_w > 0 {
+            w += self.when_mod_w;
+            cols += 1;
+        }
+        if self.when_date_w > 0 {
+            w += self.when_date_w;
             cols += 1;
         }
         if self.show_ids {
@@ -443,11 +460,19 @@ impl RowColumns {
         let left_overhead = GUTTER_W + prefix_plain_w + mark_w;
         let right_w = self.right_total_width();
 
-        // Ensure at least 2 spaces between title and right-aligned columns.
+        let prog = snap.progress(&item.id);
+        let prog_plain = if prog.total > 0 {
+            format!("  {}/{}", prog.done, prog.total)
+        } else {
+            String::new()
+        };
+        let prog_w = prog_plain.width();
+
+        // Ensure at least 2 spaces between title (+ inline progress) and right-aligned columns.
         let min_gap = if right_w > 0 { 2 } else { 0 };
         let title_budget = self
             .line_width
-            .saturating_sub(left_overhead + right_w + min_gap)
+            .saturating_sub(left_overhead + prog_w + right_w + min_gap)
             .max(14);
         let title_plain = truncate_display(&item.title, title_budget);
         let title_w = title_plain.width();
@@ -461,13 +486,20 @@ impl RowColumns {
         } else {
             title_plain
         };
+        let prog_styled = if prog_plain.is_empty() {
+            String::new()
+        } else if prog.done == prog.total {
+            style.green(&prog_plain)
+        } else {
+            style.dim(&prog_plain)
+        };
 
-        let left_str = format!("{gutter}{prefix_styled}{mark_prefix}{title_styled}");
+        let left_str = format!("{gutter}{prefix_styled}{mark_prefix}{title_styled}{prog_styled}");
         if right_w == 0 {
             return left_str;
         }
 
-        let left_total_w = left_overhead + title_w;
+        let left_total_w = left_overhead + title_w + prog_w;
         let gap = self
             .line_width
             .saturating_sub(left_total_w + right_w)
@@ -509,17 +541,38 @@ impl RowColumns {
             right_parts.push(format!("{kb_ch}{rep_ch}"));
         }
 
-        if self.when_w > 0 {
-            let (raw, kind) = format_when_or_progress(snap, item);
-            let trunc = truncate_display(&raw, self.when_w);
-            let aligned = left_pad_display(&trunc, self.when_w);
-            let styled = match kind {
-                WhenKind::Empty => aligned,
-                WhenKind::Overdue => style.bold_red(&aligned),
-                WhenKind::Today => style.bold_cyan(&aligned),
-                WhenKind::Normal => style.dim(&aligned),
-            };
-            right_parts.push(styled);
+        if self.when_mod_w > 0 || self.when_date_w > 0 {
+            let (mod_raw, date_raw, kind) = format_when_parts(snap, item);
+            if self.when_mod_w > 0 {
+                let m_trunc = truncate_display(&mod_raw, self.when_mod_w);
+                let m_aligned = left_pad_display(&m_trunc, self.when_mod_w);
+                let m_styled = if m_trunc.is_empty() {
+                    m_aligned
+                } else {
+                    match kind {
+                        WhenKind::Empty => m_aligned,
+                        WhenKind::Overdue => style.bold_red(&m_aligned),
+                        WhenKind::Today => style.bold_cyan(&m_aligned),
+                        WhenKind::Soon => m_aligned,
+                        WhenKind::Normal => style.dim(&m_aligned),
+                    }
+                };
+                right_parts.push(m_styled);
+            }
+            if self.when_date_w > 0 {
+                let d_trunc = truncate_display(&date_raw, self.when_date_w);
+                let d_aligned = left_pad_display(&d_trunc, self.when_date_w);
+                let d_styled = if d_trunc.is_empty() {
+                    d_aligned
+                } else {
+                    match kind {
+                        WhenKind::Overdue => style.red(&d_aligned),
+                        WhenKind::Today => style.cyan(&d_aligned),
+                        _ => style.dim(&d_aligned),
+                    }
+                };
+                right_parts.push(d_styled);
+            }
         }
 
         if self.show_ids {
@@ -534,6 +587,7 @@ enum WhenKind {
     Empty,
     Overdue,
     Today,
+    Soon,
     Normal,
 }
 
@@ -558,24 +612,29 @@ fn format_tags_plain(item: &Item) -> String {
     }
 }
 
-fn format_when_or_progress(snap: &Snapshot, item: &Item) -> (String, WhenKind) {
-    if let Some(when) = snap.when(item) {
-        let kind = match snap.bucket(item) {
+fn format_when_parts(snap: &Snapshot, item: &Item) -> (String, String, WhenKind) {
+    let (Some(cur_s), cur_e) = snap.current_span(item) else {
+        return (String::new(), String::new(), WhenKind::Empty);
+    };
+    let is_live = snap.is_live(item);
+    let (mod_str, date_str) =
+        dates::split_when(&cur_s, cur_e.as_deref(), snap.today(), is_live);
+    let kind = if !is_live {
+        WhenKind::Normal
+    } else {
+        match snap.bucket(item) {
             Some(Bucket::Overdue) => WhenKind::Overdue,
             Some(Bucket::Today) => WhenKind::Today,
-            _ => WhenKind::Normal,
-        };
-        return (when, kind);
-    }
-    let prog = snap.progress(&item.id);
-    if prog.total > 0 {
-        return (format!("{}/{}", prog.done, prog.total), WhenKind::Normal);
-    }
-    (String::new(), WhenKind::Empty)
-}
-
-fn format_when_or_progress_plain(snap: &Snapshot, item: &Item) -> String {
-    format_when_or_progress(snap, item).0
+            _ => {
+                if !mod_str.is_empty() {
+                    WhenKind::Soon
+                } else {
+                    WhenKind::Normal
+                }
+            }
+        }
+    };
+    (mod_str, date_str, kind)
 }
 
 // ============================================================================
@@ -923,7 +982,7 @@ pub fn render_board(
     out
 }
 
-/// Render a Mon–Sun terminal calendar grid followed by the chronological schedule list.
+/// Render a Sun–Sat terminal calendar grid followed by the chronological schedule list.
 pub fn render_calendar(
     snap: &Snapshot,
     start: NaiveDate,
@@ -937,25 +996,29 @@ pub fn render_calendar(
     let today = snap.today();
 
     let title = if is_month_grid {
-        format!("{} {}", start.format("%B"), start.year())
+        format!("{} {}", start.format("%b").to_string().to_ascii_uppercase(), start.year())
     } else {
         format!(
-            "{} – {}",
-            start.format("%b %-d, %Y"),
-            end.format("%b %-d, %Y")
+            "{} {:02}, {} – {} {:02}, {}",
+            start.format("%b").to_string().to_ascii_uppercase(),
+            start.day(),
+            start.year(),
+            end.format("%b").to_string().to_ascii_uppercase(),
+            end.day(),
+            end.year()
         )
     };
     let _ = writeln!(out, "{}", style.bold(&title));
     let _ = writeln!(
         out,
         "{}",
-        style.dim("  Mo     Tu     We     Th     Fr     Sa     Su")
+        style.dim("  Su     Mo     Tu     We     Th     Fr     Sa")
     );
 
-    // Align grid start to Monday on or before `start`, and grid end to Sunday on or after `end`.
-    let lead = i64::from(start.weekday().num_days_from_monday());
+    // Align grid start to Sunday on or before `start`, and grid end to Saturday on or after `end`.
+    let lead = i64::from(start.weekday().num_days_from_sunday());
     let grid_start = start - TimeDelta::days(lead);
-    let trail = 6 - i64::from(end.weekday().num_days_from_monday());
+    let trail = 6 - i64::from(end.weekday().num_days_from_sunday());
     let grid_end = end + TimeDelta::days(trail);
 
     let mut cur = grid_start;
@@ -1512,88 +1575,77 @@ pub fn render_legend(
         style.dim(&format!("({cfg_note})"))
     );
 
-    // 1. Unified Lifecycle Glyphs (Plane 1 + Plane 2 side-by-side)
+    // 1. Unified Lifecycle Glyphs (Plane 1 + Plane 2 side-by-side, derived from config + enums)
+    let default_spec = config.type_or_fallback(&config.default_type);
+    let shared_label = |st: State, doc: DocStatus| -> String {
+        let task_word = default_spec.status_for(st).unwrap_or(doc.as_str());
+        let doc_word = doc.as_str();
+        if task_word == doc_word {
+            task_word.to_string()
+        } else {
+            format!("{task_word} / {doc_word}")
+        }
+    };
+
     let _ = writeln!(out, "{}", style.bold("Lifecycle Glyphs (shared across Tasks & KB)"));
     let _ = writeln!(
         out,
-        "  {}  {}  {}  {}  {}",
+        "  {}  {}  {}  {}",
         style.dim(&pad_display("Glyph", 6)),
-        style.dim(&pad_display("Plane 1 (Tasks)", 22)),
-        style.dim(&pad_display("KB Docs", 18)),
+        style.dim(&pad_display("Tasks & KB Docs", 22)),
         style.dim(&pad_display("KB Sources", 18)),
         style.dim("Color")
     );
 
-    let lifecycle_rows: Vec<(String, &str, &str, &str, &str)> = vec![
+    let lifecycle_rows: Vec<(String, String, &str, &str)> = vec![
         (
             style.dim(State::Open.mark()),
-            "todo (open)",
-            "planned",
-            "unread / inbox",
+            shared_label(State::Open, DocStatus::Todo),
+            ReadingStatus::Unread.as_str(),
             "dim",
         ),
         (
             style.bold_cyan(State::Active.mark()),
-            "doing (active)",
-            "active",
-            "reading",
+            shared_label(State::Active, DocStatus::Active),
+            ReadingStatus::Reading.as_str(),
             "cyan",
         ),
         (
             style.yellow(State::Waiting.mark()),
-            "waiting",
-            "pending",
+            shared_label(State::Waiting, DocStatus::Waiting),
             "—",
             "yellow",
         ),
         (
-            style.bold_red("⊘"),
-            "blocked (blocked_by)",
-            "—",
-            "—",
-            "red",
-        ),
-        (
             style.green(State::Done.mark()),
-            "done",
-            "done",
-            "read",
+            shared_label(State::Done, DocStatus::Done),
+            ReadingStatus::Read.as_str(),
             "green",
         ),
         (
             style.dim(State::Dropped.mark()),
-            "dropped",
-            "—",
-            "—",
-            "dim",
-        ),
-        (
-            style.dim(DocStatus::Parked.mark()),
-            "—",
-            "parked",
-            "archived",
+            shared_label(State::Dropped, DocStatus::Archived),
+            ReadingStatus::Archived.as_str(),
             "dim",
         ),
         (
             style.dim(PLAIN_NOTE_MARK),
-            "—",
-            "note (no status)",
+            "note (no status)".to_string(),
             "—",
             "dim",
         ),
     ];
-    for (glyph, p1, doc, src, color_name) in lifecycle_rows {
+    for (glyph, work, src, color_name) in lifecycle_rows {
         let _ = writeln!(
             out,
-            "  {glyph}       {}  {}  {}  {}",
-            pad_display(p1, 22),
-            pad_display(doc, 18),
+            "  {glyph}       {}  {}  {}",
+            pad_display(&work, 22),
             pad_display(src, 18),
             style.dim(color_name)
         );
     }
 
-    // 2. Plane 1 Types & Statuses (dynamically read from config.yaml!)
+    // 2. Plane 1 Types & Statuses (dynamically read from config.yaml — showing ONLY glyphs that actually render!)
     let _ = writeln!(
         out,
         "\n{}  {}",
@@ -1634,12 +1686,50 @@ pub fn render_legend(
         } else {
             style.bold_cyan(&t.mark)
         };
-        let statuses = t
-            .statuses
-            .iter()
-            .map(|(name, st)| format!("{name} ({} {})", style.state_mark(*st, st.mark()), st.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let is_container =
+            matches!(t.role, crate::tasks::config::Role::Group | crate::tasks::config::Role::Track);
+        let statuses = if !t.mark.is_empty() {
+            // Live statuses share the explicit type mark (`◆`, `◷`); closed statuses show `✓`/`×`.
+            let mut live_names: Vec<&str> = Vec::new();
+            let mut closed_parts: Vec<String> = Vec::new();
+            for (name, st) in &t.statuses {
+                if st.is_closed() {
+                    closed_parts.push(format!("{name} ({})", style.state_mark(*st, st.mark())));
+                } else {
+                    live_names.push(name.as_str());
+                }
+            }
+            let mut parts: Vec<String> = Vec::new();
+            if !live_names.is_empty() {
+                parts.push(format!(
+                    "{} ({})",
+                    live_names.join(", "),
+                    style.bold_cyan(&t.mark)
+                ));
+            }
+            parts.extend(closed_parts);
+            parts.join(", ")
+        } else if is_container {
+            // Non-terminal containers omit glyphs while live; closed statuses show `✓`/`×`.
+            t.statuses
+                .iter()
+                .map(|(name, st)| {
+                    if st.is_closed() {
+                        format!("{name} ({})", style.state_mark(*st, st.mark()))
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            // Standard items render each status's own lifecycle glyph.
+            t.statuses
+                .iter()
+                .map(|(name, st)| format!("{name} ({})", style.state_mark(*st, st.mark())))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let _ = writeln!(
             out,
             "  {mark_cell}  {}  {}  {}",
@@ -1661,15 +1751,17 @@ pub fn render_legend(
     let _ = writeln!(out, "\n{}", style.bold("Signals, Indicators & Color"));
     let _ = writeln!(
         out,
-        "  {} {}   {} {}   {} {}   {} {}   {} {}",
+        "  {} {}   {} {}   {} {}   {} {}   {} {}   {} {}",
         style.bold_yellow("★"),
-        "focus (left gutter)",
+        "focus",
         style.bold_red("!"),
-        "high priority",
+        "high",
         style.dim("↓"),
-        "low priority",
+        "low",
+        style.bold_red("⊘"),
+        "blocked (blocked_by)",
         style.magenta("≡"),
-        "linked to KB (ref:)",
+        "KB link",
         style.dim("↻"),
         "repeats"
     );
@@ -1687,12 +1779,12 @@ pub fn render_legend(
     let _ = writeln!(
         out,
         "                      {}",
-        style.dim("Semantic colors (1:1 across Tasks & KB): cyan=doing/active/reading/today,")
+        style.dim("Semantic colors (1:1 across Tasks & KB): cyan=active/reading/today,")
     );
     let _ = writeln!(
         out,
         "                      {}",
-        style.dim("yellow=waiting/pending/focus, red=high/overdue/blocked, green=done/read, magenta=KB link/scope.")
+        style.dim("yellow=waiting/focus, red=high/overdue/blocked, green=done/read, magenta=KB link/scope.")
     );
 
     // 4. Plane 2 Knowledge Base (dynamically from enums + live scopes)
@@ -1702,9 +1794,9 @@ pub fn render_legend(
         .map(|s| {
             let styled_mark = match s {
                 DocStatus::Active => style.bold_cyan(s.mark()),
-                DocStatus::Pending => style.yellow(s.mark()),
+                DocStatus::Waiting => style.yellow(s.mark()),
                 DocStatus::Done => style.green(s.mark()),
-                DocStatus::Planned | DocStatus::Parked => style.dim(s.mark()),
+                DocStatus::Todo | DocStatus::Archived => style.dim(s.mark()),
             };
             format!("{styled_mark} {}", s.as_str())
         })
@@ -1719,9 +1811,7 @@ pub fn render_legend(
             let styled_mark = match s {
                 ReadingStatus::Reading => style.bold_cyan(s.mark()),
                 ReadingStatus::Read => style.green(s.mark()),
-                ReadingStatus::Unread | ReadingStatus::Inbox | ReadingStatus::Archived => {
-                    style.dim(s.mark())
-                }
+                ReadingStatus::Unread | ReadingStatus::Archived => style.dim(s.mark()),
             };
             format!("{styled_mark} {}", s.as_str())
         })
@@ -1953,10 +2043,10 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
                 );
                 let status_styled = match d.status {
                     Some(DocStatus::Active) => style.bold_cyan(&status_plain),
-                    Some(DocStatus::Planned) => style.dim(&status_plain),
-                    Some(DocStatus::Pending) => style.yellow(&status_plain),
+                    Some(DocStatus::Todo) => style.dim(&status_plain),
+                    Some(DocStatus::Waiting) => style.yellow(&status_plain),
                     Some(DocStatus::Done) => style.green(&status_plain),
-                    Some(DocStatus::Parked) | None => style.dim(&status_plain),
+                    Some(DocStatus::Archived) | None => style.dim(&status_plain),
                 };
 
                 let kind_raw = truncate_display(d.kind.as_deref().unwrap_or(""), kind_w);
@@ -1981,7 +2071,7 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
 
                 let title_styled = match d.status {
                     Some(DocStatus::Active) => style.bold(&title_plain),
-                    Some(DocStatus::Parked) => style.dim(&title_plain),
+                    Some(DocStatus::Archived) => style.dim(&title_plain),
                     _ => title_plain,
                 };
 
@@ -1999,9 +2089,8 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
                 );
                 let status_styled = match s.status {
                     ReadingStatus::Reading => style.bold_cyan(&status_plain),
-                    ReadingStatus::Unread | ReadingStatus::Inbox => style.dim(&status_plain),
+                    ReadingStatus::Unread | ReadingStatus::Archived => style.dim(&status_plain),
                     ReadingStatus::Read => style.green(&status_plain),
-                    ReadingStatus::Archived => style.dim(&status_plain),
                 };
 
                 let kind_pad = pad_display(&truncate_display(s.kind.as_str(), kind_w), kind_w);
@@ -2508,14 +2597,14 @@ mod tests {
 
         let board_txt = render_board(&snap, &snap.board(), false, &st);
         assert!(board_txt.contains("TODO"));
-        assert!(board_txt.contains("DOING"));
+        assert!(board_txt.contains("ACTIVE"));
 
         let today = snap.today();
         let cal = snap.calendar_month(today.year(), today.month());
         let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
         let last = dates::add_months(first, 1) - TimeDelta::days(1);
         let cal_txt = render_calendar(&snap, first, last, &cal, true, false, &st);
-        assert!(cal_txt.contains("Mo     Tu     We     Th     Fr     Sa     Su"));
+        assert!(cal_txt.contains("Su     Mo     Tu     We     Th     Fr     Sa"));
 
         let report = bridge.doctor().unwrap();
         let doc_txt = render_doctor(&report, &st);
@@ -2555,8 +2644,11 @@ mod tests {
             "milestone",
             "event",
             "Plane 2 — Knowledge Base",
-            "planned",
-            "unread / inbox",
+            "todo",
+            "active",
+            "waiting",
+            "archived",
+            "unread",
             "scify/legibility",
         ] {
             assert!(

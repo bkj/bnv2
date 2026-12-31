@@ -15,7 +15,7 @@ use crate::tasks::snapshot::{Bucket, Snapshot};
 use crate::tui::state::{Focus, HitTarget, LayoutRegions, TasksState, TreeRow};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
-    item_matches_search, item_when_label, mark_style, pane_block, pane_title, render_scrollbar,
+    item_matches_search, item_when_parts, mark_style, pane_block, pane_title, render_scrollbar,
     truncate_width,
 };
 
@@ -416,7 +416,7 @@ pub fn render_tree(
             spans.push(Span::styled(mark_text, m_style));
         }
 
-        // 6. Right-aligned tabular metadata (indicators `≡`/`↻` + progress/date column)
+        // 6. Right-aligned tabular metadata: indicators (`≡`/`↻`) + two aligned date columns (modifier + date)
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         let mut right_w = 0usize;
 
@@ -435,61 +435,96 @@ pub fn render_tree(
         right_spans.push(rep_span);
         right_w += 2;
 
-        let date_col_w: usize = if show_bar { 12 } else { 10 };
-        let mut date_spans: Vec<Span<'static>> = Vec::new();
-        let mut date_content_w = 0usize;
+        let split_dates = width >= 54;
+        if split_dates {
+            const MOD_COL_W: usize = 9;
+            const DATE_COL_W: usize = 6;
+            if let Some((mod_text, mod_style, date_text, date_style)) =
+                item_when_parts(snap, item, theme)
+            {
+                let m_trunc = truncate_width(&mod_text, MOD_COL_W);
+                let m_pad = MOD_COL_W.saturating_sub(m_trunc.width());
+                right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
+                right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
 
-        let progress = snap.progress(&item.id);
-        if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
-            let trunc = truncate_width(&when_text, date_col_w);
-            date_content_w = trunc.width();
-            date_spans.push(Span::styled(trunc, when_style.patch(base_bg)));
-        } else if progress.total > 0 {
-            if show_bar {
-                let filled = ((progress.done * 5) + (progress.total / 2)) / progress.total;
-                let filled = filled.min(5);
-                let empty = 5 - filled;
-                if filled > 0 {
-                    date_spans.push(Span::styled(
-                        "█".repeat(filled),
-                        Style::default().fg(theme.ok).patch(base_bg),
-                    ));
-                }
-                if empty > 0 {
-                    date_spans.push(Span::styled(
-                        "░".repeat(empty),
-                        Style::default().fg(theme.border).patch(base_bg),
-                    ));
-                }
-                let ratio = format!(" {}/{}", progress.done, progress.total);
-                date_content_w = 5 + ratio.width();
-                date_spans.push(Span::styled(ratio, theme.muted().patch(base_bg)));
+                let d_trunc = truncate_width(&date_text, DATE_COL_W);
+                let d_pad = DATE_COL_W.saturating_sub(d_trunc.width());
+                right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
+                right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                right_spans.push(Span::styled(" ", base_bg));
             } else {
-                let ratio = format!("{}/{}", progress.done, progress.total);
-                let ratio_style = if progress.done == progress.total {
-                    Style::default().fg(theme.ok).patch(base_bg)
-                } else {
-                    theme.muted().patch(base_bg)
-                };
-                date_content_w = ratio.width();
-                date_spans.push(Span::styled(ratio, ratio_style));
+                right_spans.push(Span::styled(
+                    " ".repeat(2 + MOD_COL_W + 2 + DATE_COL_W + 1),
+                    base_bg,
+                ));
             }
+            right_w += 2 + MOD_COL_W + 2 + DATE_COL_W + 1;
+        } else {
+            const COMPACT_W: usize = 8;
+            if let Some((mod_text, mod_style, date_text, date_style)) =
+                item_when_parts(snap, item, theme)
+            {
+                let (txt, st) = if !mod_text.is_empty() {
+                    (mod_text, mod_style)
+                } else {
+                    (date_text, date_style)
+                };
+                let trunc = truncate_width(&txt, COMPACT_W);
+                let pad_d = COMPACT_W.saturating_sub(trunc.width());
+                right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
+                right_spans.push(Span::styled(trunc, st.patch(base_bg)));
+                right_spans.push(Span::styled(" ", base_bg));
+            } else {
+                right_spans.push(Span::styled(" ".repeat(1 + COMPACT_W + 1), base_bg));
+            }
+            right_w += 1 + COMPACT_W + 1;
         }
 
-        let date_pad = date_col_w.saturating_sub(date_content_w);
-        right_spans.push(Span::styled(" ".repeat(1 + date_pad), base_bg));
-        right_spans.extend(date_spans);
-        right_spans.push(Span::styled(" ", base_bg));
-        right_w += 1 + date_pad + date_content_w + 1;
-
-        // 7. Title fitting safely into remaining width
+        // 7. Title + inline container progress (`1/6`, keeping the Date column 100% pure dates)
         let reserve_right = if left_w + right_w + 6 <= width {
             right_w
         } else {
             right_spans.clear();
             0
         };
-        let title_budget = width.saturating_sub(left_w + reserve_right + 1);
+
+        let progress = snap.progress(&item.id);
+        let mut prog_spans: Vec<Span<'static>> = Vec::new();
+        let mut prog_w = 0usize;
+        if progress.total > 0 {
+            let avail_after_left = width.saturating_sub(left_w + reserve_right + 1);
+            let ratio = format!("{}/{}", progress.done, progress.total);
+            let ratio_style = if progress.done == progress.total {
+                Style::default().fg(theme.ok).patch(base_bg)
+            } else {
+                theme.dim().patch(base_bg)
+            };
+            if show_bar && avail_after_left >= item.title.width() + 8 + ratio.width() {
+                let filled = ((progress.done * 5) + (progress.total / 2)) / progress.total;
+                let filled = filled.min(5);
+                let empty = 5 - filled;
+                prog_spans.push(Span::styled("  ", base_bg));
+                if filled > 0 {
+                    prog_spans.push(Span::styled(
+                        "█".repeat(filled),
+                        Style::default().fg(theme.ok).patch(base_bg),
+                    ));
+                }
+                if empty > 0 {
+                    prog_spans.push(Span::styled(
+                        "░".repeat(empty),
+                        Style::default().fg(theme.border).patch(base_bg),
+                    ));
+                }
+                prog_spans.push(Span::styled(format!(" {ratio}"), ratio_style));
+                prog_w = 2 + 5 + 1 + ratio.width();
+            } else if avail_after_left >= 10 + 2 + ratio.width() {
+                prog_spans.push(Span::styled(format!("  {ratio}"), ratio_style));
+                prog_w = 2 + ratio.width();
+            }
+        }
+
+        let title_budget = width.saturating_sub(left_w + prog_w + reserve_right + 1);
         let title_text = truncate_width(&item.title, title_budget);
         let title_w = title_text.width();
 
@@ -518,8 +553,9 @@ pub fn render_tree(
         };
 
         spans.push(Span::styled(title_text, title_style));
+        spans.extend(prog_spans);
 
-        let used = left_w + title_w + reserve_right;
+        let used = left_w + title_w + prog_w + reserve_right;
         let pad = width.saturating_sub(used);
         if pad > 0 {
             spans.push(Span::styled(" ".repeat(pad), base_bg));

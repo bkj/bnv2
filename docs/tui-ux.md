@@ -311,7 +311,7 @@ Below the field grid (separated by `──` hairlines):
 │  All           42 ││▎● Greedy winter eval   [exp]││ Greedy winter eval            [exp] │
 │  Active Work    6 ││   scify/legibility · ↗ 2 tsk││ Status [● active]   Repo ~/proj/sci │
 │  Sources       21 ││                             ││ Topics scify/legibility             │
-│  Inbox/Unread   4 ││ ● [arXiv] Sensor placement  ││ ─────────────────────────────────── │
+│  Unread         4 ││ ● [arXiv] Sensor placement  ││ ─────────────────────────────────── │
 │ ── Scopes ─────── ││   Ortiz 2025 · scify/legib  ││ ## Plan                             │
 │ ▾ scify     12 ●  ││                             ││ Test submodular greedy from         │
 │   legibility 4 ●  ││ ◇ Eval design               ││ ⟦ortiz-2025-sensor-placement⟧       │
@@ -333,9 +333,9 @@ Below the field grid (separated by `──` hairlines):
 ### 7.1 Left Pane — Scopes & Virtual Lenses (~22% on Wide)
 - **Virtual Lenses (pinned at top, jumpable from any KB pane with `1`–`4`):**
   1. `All` — all documents and sources.
-  2. `Active Work` — docs with `status` in `{Planned, Active, Pending}` **plus** any plain doc currently referenced by an open Plane 1 task (`kb-design.md` §10.2).
+  2. `Active Work` — docs with `status` in `{Todo, Active, Waiting}` **plus** any plain doc currently referenced by an open Plane 1 task (`kb-design.md` §10.2).
   3. `Sources` — all external sources (`paper`, `web`, `tweet`, `file`).
-  4. `Inbox / Unread` — sources with `status` in `{Unread, Inbox}` or empty `topics` (`unfiled`), badge highlighted in `theme.warn` when `> 0`.
+  4. `Unread` — sources with `status == Unread` or empty `topics` (`unfiled`), badge highlighted in `theme.warn` when `> 0`.
 - **Divider (`── Scopes ──`) + Hierarchical Scope Tree:**
   - Built from `Vault::scopes()`, nested by `/`.
   - Shows fold chevron (`▸`/`▾`) for scopes with child scopes, scope segment name, total item count (rollup), and a green `●` dot when `active_count > 0`.

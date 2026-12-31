@@ -119,8 +119,8 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         false,
     )?;
 
-    // Unfiled inbox source so the Inbox/Unread lens has something ready to triage.
-    let tweet = bridge.vault_mut().add_source_from_fetched(
+    // Unfiled unread tweet so the Unread lens has an unfiled source ready to triage.
+    let _tweet = bridge.vault_mut().add_source_from_fetched(
         FetchedSource {
             kind: SourceKind::Tweet,
             source: "https://x.com/researcher/status/1900000000000000001".into(),
@@ -138,13 +138,6 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         &sv(&["rust"]),
         None,
         false,
-    )?;
-    bridge.vault_mut().update_source_meta(
-        &tweet.source.path,
-        SourceMetaPatch {
-            reading_status: Some(ReadingStatus::Inbox),
-            ..SourceMetaPatch::default()
-        },
     )?;
 
     // Local archived file source so both `file` kind and `archived` reading status are demonstrated.
@@ -249,7 +242,7 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
     bridge.vault_mut().create_note(
         "scify/legibility/eval-harness.md",
         None,
-        Some(DocStatus::Planned),
+        Some(DocStatus::Todo),
         Some("plan"),
         Some("~/code/scify-legibility"),
         &[],
@@ -299,14 +292,14 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
     bridge.vault_mut().create_note(
         "scify/graph-neural-baseline.md",
         None,
-        Some(DocStatus::Parked),
+        Some(DocStatus::Archived),
         Some("thread"),
         None,
         &[],
         &sv(&["gnn"]),
         Some(
             "# Graph Neural Placement Baseline\n\n\
-             Parked for now — submodular lazy greedy is far more legible and hits 98% of oracle.\n\
+             Archived for now — submodular lazy greedy is far more legible and hits 98% of oracle.\n\
              Revisit only if non-monotone objectives become necessary.\n",
         ),
     )?;
@@ -315,7 +308,7 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
     bridge.vault_mut().create_note(
         "bizdev/harbor/pilot-brief.md",
         None,
-        Some(DocStatus::Pending),
+        Some(DocStatus::Waiting),
         Some("brief"),
         None,
         &[],
@@ -358,7 +351,7 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         item_type: Some("task".into()),
         parent: Some(scify_proj.id.clone()),
         state: Some(State::Active),
-        status: Some("doing".into()),
+        status: Some("active".into()),
         priority: Some(Priority::High),
         focus: Some(true),
         due: Some(fmt(2)),

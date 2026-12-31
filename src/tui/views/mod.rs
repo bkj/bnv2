@@ -177,6 +177,60 @@ pub(crate) fn is_item_today(snap: &Snapshot, item: &Item) -> bool {
     start_day <= today && today <= end_day
 }
 
+/// Split an item's date into two vertically alignable columns:
+/// `(modifier, mod_style, actual_date, date_style)`.
+pub(crate) fn item_when_parts(
+    snap: &Snapshot,
+    item: &Item,
+    theme: &Theme,
+) -> Option<(String, Style, String, Style)> {
+    let (Some(cur_s), cur_e) = snap.current_span(item) else {
+        return None;
+    };
+    let is_live = snap.is_live(item);
+    let (mod_str, date_str) =
+        dates::split_when(&cur_s, cur_e.as_deref(), snap.today(), is_live);
+
+    if !is_live {
+        return Some((mod_str, theme.dim(), date_str, theme.dim()));
+    }
+
+    let today = snap.today();
+    let end_day = cur_e
+        .as_deref()
+        .and_then(|e| dates::day(e).ok())
+        .or_else(|| dates::day(&cur_s).ok());
+
+    if end_day.is_some_and(|ed| ed < today) {
+        return Some((
+            mod_str,
+            Style::default()
+                .fg(theme.alarm)
+                .add_modifier(Modifier::BOLD),
+            date_str,
+            Style::default().fg(theme.alarm),
+        ));
+    }
+
+    if is_item_today(snap, item) {
+        return Some((
+            mod_str,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+            date_str,
+            Style::default().fg(theme.accent),
+        ));
+    }
+
+    let mod_style = if !mod_str.is_empty() {
+        theme.text()
+    } else {
+        theme.muted()
+    };
+    Some((mod_str, mod_style, date_str, theme.dim()))
+}
+
 /// Humanized date string + semantic style for an item.
 pub(crate) fn item_when_label(snap: &Snapshot, item: &Item, theme: &Theme) -> Option<(String, Style)> {
     let when = snap.when(item)?;

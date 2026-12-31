@@ -141,11 +141,11 @@ impl ContextBundle {
                     .map(|w| format!(" ({w})"))
                     .unwrap_or_default();
                 let state = match t.state {
-                    State::Active => "doing",
+                    State::Active => "active",
                     State::Waiting => "waiting",
                     State::Open => t.status.as_str(),
                     State::Done => "done",
-                    State::Dropped => "dropped",
+                    State::Dropped => "archived",
                 };
                 let _ = writeln!(
                     out,
@@ -1072,7 +1072,7 @@ mod tests {
             .create_note(
                 "scify/old-plan.md",
                 None,
-                Some(DocStatus::Planned),
+                Some(DocStatus::Todo),
                 Some("plan"),
                 None,
                 &[],

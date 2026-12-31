@@ -60,10 +60,10 @@ pub const DEFAULT_CONFIG: &str = r#"# What kinds of things Plane 1 tracks. Edit 
 
 statuses:
   todo: open
-  doing: active
+  active: active
   waiting: waiting
   done: done
-  dropped: dropped
+  archived: dropped
 
 types:
   area:
@@ -137,10 +137,23 @@ impl TypeSpec {
         if slug.is_empty() {
             return None;
         }
-        self.statuses
+        if let Some((name, _)) = self
+            .statuses
             .iter()
             .find(|(name, _)| slugify(name) == slug)
-            .map(|(name, _)| name.as_str())
+        {
+            return Some(name.as_str());
+        }
+        // Friendly lifecycle aliases so muscle-memory/legacy words resolve cleanly.
+        let alias = match slug.as_str() {
+            "open" | "todo" | "planned" => Some(State::Open),
+            "active" | "doing" => Some(State::Active),
+            "waiting" | "pending" => Some(State::Waiting),
+            "done" | "complete" | "completed" => Some(State::Done),
+            "archived" | "dropped" | "parked" | "cancelled" | "canceled" => Some(State::Dropped),
+            _ => None,
+        };
+        alias.and_then(|st| self.status_for(st))
     }
 
     pub fn state(&self, status: &str) -> State {
@@ -230,13 +243,28 @@ impl Config {
     }
 
     pub fn legend(&self) -> Vec<(String, String)> {
+        let default_spec = self.type_or_fallback(&self.default_type);
+        let label_for = |st: State, fallback: &str| -> String {
+            default_spec
+                .status_for(st)
+                .unwrap_or(fallback)
+                .to_string()
+        };
         let mut out = vec![
-            ("○".into(), "todo".into()),
-            ("◐".into(), "doing".into()),
-            ("◌".into(), "waiting".into()),
-            ("⊘".into(), "blocked".into()),
-            ("✓".into(), "done".into()),
-            ("×".into(), "dropped".into()),
+            (State::Open.mark().into(), label_for(State::Open, "todo")),
+            (
+                State::Active.mark().into(),
+                label_for(State::Active, "active"),
+            ),
+            (
+                State::Waiting.mark().into(),
+                label_for(State::Waiting, "waiting"),
+            ),
+            (State::Done.mark().into(), label_for(State::Done, "done")),
+            (
+                State::Dropped.mark().into(),
+                label_for(State::Dropped, "archived"),
+            ),
         ];
         let mut by_mark: Vec<(String, Vec<String>)> = Vec::new();
         for t in &self.types {
@@ -449,7 +477,10 @@ mod tests {
         assert_eq!(cfg.get_type("area").unwrap().role, Role::Group);
         assert_eq!(cfg.get_type("area").unwrap().mark, "");
         assert_eq!(cfg.get_type("milestone").unwrap().mark, "◆");
+        assert_eq!(cfg.state("task", "active"), State::Active);
         assert_eq!(cfg.state("task", "doing"), State::Active);
+        assert_eq!(cfg.state("task", "archived"), State::Dropped);
+        assert_eq!(cfg.state("task", "dropped"), State::Dropped);
     }
 
     #[test]

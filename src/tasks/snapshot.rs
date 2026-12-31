@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn active_parent_task_with_subtasks_stays_in_focus_bucket() {
         let mut parent = make_item("p1", "task", "Ship release");
-        parent.status = "doing".into();
+        parent.status = "active".into();
 
         let mut sub = make_item("s1", "task", "Write changelog");
         sub.parent = Some("p1".into());
@@ -1852,16 +1852,16 @@ mod tests {
         t1.status = String::new(); // hand-edited YAML omitting status
 
         let mut t2 = make_item("t2", "task", "Active task");
-        t2.status = "doing".into();
+        t2.status = "active".into();
 
         let snap = Snapshot::new(vec![t1, t2], test_config(), test_now());
         let board = snap.board();
         let todo_col = board.iter().find(|(k, _)| k == "todo").unwrap();
-        let doing_col = board.iter().find(|(k, _)| k == "doing").unwrap();
+        let active_col = board.iter().find(|(k, _)| k == "active").unwrap();
         assert_eq!(todo_col.1.len(), 1);
         assert_eq!(todo_col.1[0].id, "t1");
-        assert_eq!(doing_col.1.len(), 1);
-        assert_eq!(doing_col.1[0].id, "t2");
+        assert_eq!(active_col.1.len(), 1);
+        assert_eq!(active_col.1[0].id, "t2");
     }
 
     #[test]

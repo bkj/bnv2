@@ -1435,7 +1435,7 @@ mod tests {
             doc.topics,
             vec!["scify/legibility".to_string(), "ml/submodular".to_string()]
         );
-        assert_eq!(doc.status, Some(DocStatus::Planned));
+        assert_eq!(doc.status, Some(DocStatus::Todo));
         assert_eq!(
             doc.extra.get("custom_owner"),
             Some(&serde_json::Value::String("alice".to_string()))

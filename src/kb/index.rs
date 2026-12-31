@@ -475,10 +475,10 @@ impl KbIndex {
         for row in rows {
             let (topic, path, entry_type, status) = row.map_err(sql_err)?;
             let is_live_doc = entry_type == "doc"
-                && matches!(
-                    status.as_deref(),
-                    Some("planned" | "active" | "pending")
-                );
+                && status
+                    .as_deref()
+                    .and_then(|s| crate::kb::model::DocStatus::parse(s).ok())
+                    .is_some_and(crate::kb::model::DocStatus::is_live);
 
             for ancestor in scope_ancestors(&topic) {
                 let acc = by_scope.entry(ancestor).or_default();
@@ -1099,7 +1099,7 @@ mod tests {
             "Eval Plan",
             "scify/eval",
             &["scify/eval"],
-            Some(DocStatus::Planned),
+            Some(DocStatus::Todo),
             "Evaluation sensor plan.",
         );
         let d4 = make_doc(

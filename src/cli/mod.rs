@@ -86,9 +86,9 @@ pub enum Command {
     Add(tasks_cmd::AddArgs),
     /// Set, shift, append, or clear fields on an item (key=val, key+=val, key-=val)
     Set(tasks_cmd::SetArgs),
-    /// Mark an item done (or dropped with --drop), advancing repeating items
+    /// Mark an item done (or archived with --drop / --archive), advancing repeating items
     Done(tasks_cmd::DoneArgs),
-    /// Mark an item active (doing) and focused
+    /// Mark an item active and focused
     Start(tasks_cmd::StartArgs),
     /// Star/focus an item (--off to unstar, --toggle to flip)
     Focus(tasks_cmd::FocusArgs),

@@ -6,14 +6,17 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::kb::model::{Doc, DocStatus, KbEntry, ReadingStatus, Source, SourceKind};
 use crate::tasks::model::{AttachmentKind, COLORS, Item, Priority, State};
 use crate::tasks::snapshot::Snapshot;
 use crate::tui::markdown::render_markdown;
-use crate::tui::state::{Focus, HitTarget, InspectorState, KbMetaField, LayoutRegions, TaskField};
+use crate::tui::state::{
+    DropdownTone, Focus, HitTarget, InspectorDropdown, InspectorState, KbMetaField,
+    LayoutRegions, TaskField,
+};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
     item_when_label, pane_block, render_inline_editor_spans, render_scrollbar, short_timestamp,
@@ -39,7 +42,7 @@ pub fn render_task_inspector(
     }
     regions.push(area, HitTarget::Pane(Focus::InspectorView));
 
-    let focused = focus.is_inspector();
+    let focused = focus.is_inspector_edit();
     let title_line = build_inspector_title(item, inspector, focus, theme);
     let block = pane_block(title_line, focused, theme);
     let inner = block.inner(area);
@@ -65,26 +68,28 @@ pub fn render_task_inspector(
     // Maps (virtual_line_index, field_idx) so mouse clicks hit the exact field after scrolling.
     let mut field_lines: Vec<(usize, usize)> = Vec::new();
 
-    // Ancestor path header (when item has ancestors)
-    let ancestors = snap.path_titles(&item.id);
-    if !ancestors.is_empty() {
-        let crumb = truncate_width(&ancestors.join(" › "), width.saturating_sub(2));
-        lines.push(Line::from(Span::styled(format!(" {crumb}"), theme.muted())));
-    }
+    // Overlay any active staged draft so RHS previews unsaved edits live before `Ctrl-S`.
+    let draft = inspector.task_draft_for(&item.id);
+    let preview_owned = draft.map(|d| d.apply_to_item(item));
+    let display_item = preview_owned.as_ref().unwrap_or(item);
+    let staged_when = draft.and_then(|d| d.when_display.as_deref());
 
-    // All 12 editable TaskField rows
+    // All 12 editable TaskField rows (Parent field already displays full ancestor path)
     for (idx, field) in TaskField::ALL.iter().copied().enumerate() {
         let is_selected = focus.is_inspector_edit() && inspector.field_idx == idx;
         let is_editing = focus == Focus::InspectorFieldEdit && inspector.field_idx == idx;
+        let is_dirty = draft.is_some_and(|d| d.is_field_dirty(field));
         field_lines.push((lines.len(), idx));
 
         lines.push(render_task_field_row(
             snap,
-            item,
+            display_item,
             field,
             inspector,
+            staged_when,
             is_selected,
             is_editing,
+            is_dirty,
             width,
             theme,
         ));
@@ -190,10 +195,15 @@ pub fn render_task_inspector(
     let max_scroll = total.saturating_sub(viewport);
     let scroll = (inspector.scroll as usize).min(max_scroll);
 
-    // Register clickable HitTarget::InspectorField for every visible field row.
+    // Register clickable HitTarget::InspectorField for every visible field row and remember
+    // the screen row of the currently selected field so a dropdown anchors cleanly beneath it.
+    let mut selected_field_y: Option<u16> = None;
     for (line_idx, field_idx) in field_lines {
         if line_idx >= scroll && line_idx < scroll.saturating_add(viewport) {
             let y = inner.y.saturating_add((line_idx - scroll) as u16);
+            if field_idx == inspector.field_idx {
+                selected_field_y = Some(y);
+            }
             regions.push(
                 Rect {
                     x: inner.x,
@@ -209,6 +219,221 @@ pub fn render_task_inspector(
     let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(viewport).collect();
     frame.render_widget(Paragraph::new(visible), inner);
     render_scrollbar(frame, area, total, viewport, scroll, theme);
+
+    if focus == Focus::InspectorDropdown {
+        if let Some(ref dd) = inspector.dropdown {
+            let anchor_y = selected_field_y.unwrap_or(inner.y);
+            render_inspector_dropdown(
+                frame,
+                inner,
+                inner.x.saturating_add(11),
+                anchor_y,
+                dd,
+                theme,
+                regions,
+            );
+        }
+    }
+}
+
+/// Render a floating rounded dropdown picker anchored right below `anchor_y` (or flipped above
+/// when near the bottom of `bounds`), registering clickable `HitTarget::DropdownOption` rows.
+pub fn render_inspector_dropdown(
+    frame: &mut Frame,
+    bounds: Rect,
+    anchor_x: u16,
+    anchor_y: u16,
+    dd: &InspectorDropdown,
+    theme: &Theme,
+    regions: &mut LayoutRegions,
+) {
+    if dd.options.is_empty() || bounds.width < 12 || bounds.height < 4 {
+        return;
+    }
+
+    let max_visible = dd
+        .options
+        .len()
+        .min(10)
+        .min(bounds.height.saturating_sub(2) as usize)
+        .max(1);
+    let popup_h = (max_visible as u16).saturating_add(2);
+
+    // Measure natural width from labels + details, clamped to the available pane width.
+    let content_w = dd
+        .options
+        .iter()
+        .map(|o| {
+            let detail_w = if o.detail.is_empty() {
+                0
+            } else {
+                2 + o.detail.width()
+            };
+            // `▎` + `✓ ` + glyph + ` ` + label + detail + right pad
+            6 + o.glyph.width().max(1) + o.label.width() + detail_w
+        })
+        .max()
+        .unwrap_or(18)
+        .max(dd.title.width() + 8);
+
+    let max_w = bounds.width.saturating_sub(1).max(12);
+    let popup_w = ((content_w + 3) as u16).clamp(18.min(max_w), max_w);
+
+    // Align under value column when it fits, otherwise slide left inside `bounds`.
+    let right_edge = bounds.x.saturating_add(bounds.width);
+    let popup_x = if anchor_x.saturating_add(popup_w) <= right_edge {
+        anchor_x
+    } else {
+        right_edge.saturating_sub(popup_w).max(bounds.x)
+    };
+
+    let bottom_edge = bounds.y.saturating_add(bounds.height);
+    let below_y = anchor_y.saturating_add(1);
+    let popup_y = if below_y.saturating_add(popup_h) <= bottom_edge {
+        below_y
+    } else if anchor_y >= bounds.y.saturating_add(popup_h) {
+        anchor_y.saturating_sub(popup_h)
+    } else {
+        bottom_edge.saturating_sub(popup_h).max(bounds.y)
+    };
+
+    let popup = Rect {
+        x: popup_x,
+        y: popup_y,
+        width: popup_w,
+        height: popup_h,
+    };
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            format!(" {} ", dd.title),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.surface));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    let total = dd.options.len();
+    let scroll = if dd.selected >= visible_rows {
+        dd.selected + 1 - visible_rows
+    } else {
+        0
+    }
+    .min(total.saturating_sub(visible_rows));
+
+    let row_w = inner.width as usize;
+
+    for (vis_idx, (opt_idx, opt)) in dd
+        .options
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let y = inner.y.saturating_add(vis_idx as u16);
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: 1,
+        };
+        regions.push(row_rect, HitTarget::DropdownOption { idx: opt_idx });
+
+        let is_sel = opt_idx == dd.selected;
+        let bg = if is_sel { theme.selection } else { theme.surface };
+        let base_bg = Style::default().bg(bg);
+
+        let bar = if is_sel {
+            Span::styled("▎", Style::default().fg(theme.accent).bg(bg))
+        } else {
+            Span::styled(" ", base_bg)
+        };
+        let check = if opt.is_current {
+            Span::styled(
+                "✓ ",
+                Style::default()
+                    .fg(theme.ok)
+                    .add_modifier(Modifier::BOLD)
+                    .bg(bg),
+            )
+        } else {
+            Span::styled("  ", base_bg)
+        };
+
+        let glyph_fg = match opt.tone {
+            DropdownTone::Normal => theme.fg,
+            DropdownTone::Dim => theme.fg_dim,
+            DropdownTone::Accent => theme.accent,
+            DropdownTone::Warn => theme.warn,
+            DropdownTone::Ok => theme.ok,
+            DropdownTone::Alarm => theme.alarm,
+            DropdownTone::AreaColor(c) => theme.area_color(c),
+        };
+        let glyph_str = format!("{} ", opt.glyph);
+        let glyph_span = Span::styled(
+            glyph_str.clone(),
+            Style::default()
+                .fg(glyph_fg)
+                .add_modifier(Modifier::BOLD)
+                .bg(bg),
+        );
+
+        let left_overhead = 1 + 2 + glyph_str.width();
+        let detail_plain = if opt.detail.is_empty() || row_w <= left_overhead + 10 {
+            String::new()
+        } else {
+            let max_d = (row_w / 2).min(opt.detail.width());
+            truncate_width(&opt.detail, max_d)
+        };
+        let detail_reserve = if detail_plain.is_empty() {
+            0
+        } else {
+            detail_plain.width() + 2
+        };
+
+        let label_budget = row_w.saturating_sub(left_overhead + detail_reserve + 1);
+        let label_plain = truncate_width(&opt.label, label_budget);
+        let label_style = if is_sel {
+            Style::default()
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD)
+                .bg(bg)
+        } else {
+            theme.text().bg(bg)
+        };
+
+        let mut spans = vec![
+            bar,
+            check,
+            glyph_span,
+            Span::styled(label_plain.clone(), label_style),
+        ];
+
+        let used = left_overhead + label_plain.width() + detail_plain.width() + 1;
+        let pad = row_w.saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), base_bg));
+        }
+        if !detail_plain.is_empty() {
+            spans.push(Span::styled(detail_plain, theme.dim().bg(bg)));
+        }
+        spans.push(Span::styled(" ", base_bg));
+
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(base_bg), row_rect);
+    }
 }
 
 fn wrap_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'static>> {
@@ -253,7 +478,7 @@ fn build_inspector_title(
     focus: Focus,
     theme: &Theme,
 ) -> Line<'static> {
-    let focused = focus.is_inspector();
+    let focused = focus.is_inspector_edit();
     let base_label = match item {
         Some(it) => format!("Inspector · {}", it.id),
         None => "Inspector".to_string(),
@@ -279,12 +504,21 @@ fn build_inspector_title(
         ));
     }
     if focus.is_inspector_edit() {
-        spans.push(Span::styled(
-            "  [EDIT]",
-            Style::default()
-                .fg(theme.warn)
-                .add_modifier(Modifier::BOLD),
-        ));
+        if inspector.has_unsaved_edits() {
+            spans.push(Span::styled(
+                "  [EDIT · unsaved · Ctrl-S save]",
+                Style::default()
+                    .fg(theme.warn)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                "  [EDIT]",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
     }
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -296,8 +530,10 @@ fn render_task_field_row(
     item: &Item,
     field: TaskField,
     inspector: &InspectorState,
+    staged_when: Option<&str>,
     is_selected: bool,
     is_editing: bool,
+    is_dirty: bool,
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
@@ -309,10 +545,9 @@ fn render_task_field_row(
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let bar = if is_selected {
-        Span::styled(
-            "▎",
-            Style::default().fg(theme.accent).patch(base_bg),
-        )
+        Span::styled("▎", Style::default().fg(theme.accent).patch(base_bg))
+    } else if is_dirty {
+        Span::styled("•", Style::default().fg(theme.warn).patch(base_bg))
     } else {
         Span::styled(" ", base_bg)
     };
@@ -324,6 +559,11 @@ fn render_task_field_row(
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
             .patch(base_bg)
+    } else if is_dirty {
+        Style::default()
+            .fg(theme.warn)
+            .add_modifier(Modifier::BOLD)
+            .patch(base_bg)
     } else {
         theme.muted().patch(base_bg)
     };
@@ -331,8 +571,10 @@ fn render_task_field_row(
 
     let prefix_w = 12usize;
     let action_hint = if is_selected && !is_editing {
-        if field.is_enum_or_toggle() {
-            " [←/→ cycle]"
+        if field.is_dropdown() {
+            " [Enter ▾]"
+        } else if field.is_toggle() {
+            " [Enter toggle]"
         } else {
             " [Enter edit]"
         }
@@ -358,7 +600,16 @@ fn render_task_field_row(
             spans.push(Span::styled(s.content, st));
         }
     } else {
-        let val_spans = format_task_field_value(snap, item, field, is_selected, val_budget, base_bg, theme);
+        let val_spans = format_task_field_value(
+            snap,
+            item,
+            field,
+            staged_when,
+            is_selected,
+            val_budget,
+            base_bg,
+            theme,
+        );
         for s in val_spans {
             val_used += s.content.width();
             spans.push(s);
@@ -376,10 +627,12 @@ fn render_task_field_row(
     Line::from(spans)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_task_field_value(
     snap: &Snapshot,
     item: &Item,
     field: TaskField,
+    staged_when: Option<&str>,
     is_selected: bool,
     budget: usize,
     base_bg: Style,
@@ -388,9 +641,23 @@ fn format_task_field_value(
     if budget == 0 {
         return Vec::new();
     }
+    let eff_spec = snap.config().type_or_fallback(&item.item_type);
+    let eff_status = if item.status.is_empty() {
+        eff_spec.default_status().to_string()
+    } else {
+        item.status.clone()
+    };
+    let eff_state = eff_spec.state(&eff_status);
+    let eff_color = item.color.clone().or_else(|| {
+        item.parent
+            .as_deref()
+            .and_then(|pid| snap.get(pid))
+            .and_then(|p| snap.color(p))
+    });
+
     match field {
         TaskField::Title => {
-            let st = if snap.state(item).is_closed() {
+            let st = if eff_state.is_closed() {
                 theme
                     .dim()
                     .add_modifier(Modifier::CROSSED_OUT)
@@ -401,45 +668,90 @@ fn format_task_field_value(
             vec![Span::styled(truncate_width(&item.title, budget), st)]
         }
         TaskField::Status => {
-            let status = snap.status(item);
-            let state = snap.state(item);
-            let fg = match state {
+            let glyph = eff_state.mark();
+            let fg = match eff_state {
                 State::Active => theme.accent,
                 State::Waiting => theme.warn,
                 State::Done => theme.ok,
+                State::Open => theme.fg_muted,
                 State::Dropped => theme.fg_dim,
-                State::Open => theme.fg,
             };
-            let text = if is_selected {
-                format!("[{status} ▾]")
+            let pill = if is_selected {
+                format!("[{glyph} {eff_status} ▾]")
             } else {
-                format!("[{status}]")
+                format!("[{glyph} {eff_status}]")
             };
-            vec![Span::styled(
-                truncate_width(&text, budget),
+            let mut spans = vec![Span::styled(
+                truncate_width(&pill, budget),
                 Style::default()
                     .fg(fg)
                     .add_modifier(Modifier::BOLD)
                     .patch(base_bg),
-            )]
+            )];
+            let has_live_blocker = item
+                .blocked_by
+                .iter()
+                .filter_map(|bid| snap.get(bid))
+                .any(|b| snap.is_live(b));
+            if has_live_blocker && !eff_state.is_closed() {
+                let b_txt = " ⊘ blocked";
+                let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                if used + b_txt.width() <= budget {
+                    spans.push(Span::styled(
+                        b_txt,
+                        Style::default()
+                            .fg(theme.alarm)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(base_bg),
+                    ));
+                }
+            }
+            spans
         }
         TaskField::Type => {
-            let text = if is_selected {
-                format!("[{} ▾]", item.item_type)
+            let glyph = if eff_spec.mark.is_empty() {
+                "—"
             } else {
-                format!("[{}]", item.item_type)
+                eff_spec.mark.as_str()
             };
-            vec![Span::styled(
-                truncate_width(&text, budget),
-                theme.text().patch(base_bg),
-            )]
+            let suffix = if is_selected { " ▾]" } else { "]" };
+            let full = format!("[{glyph} {}{suffix}", item.item_type);
+            if eff_spec.mark.is_empty() || full.width() > budget {
+                vec![Span::styled(
+                    truncate_width(&full, budget),
+                    theme.text().patch(base_bg),
+                )]
+            } else {
+                let mark_fg = eff_color
+                    .as_deref()
+                    .map(|c| theme.area_color(c))
+                    .unwrap_or(theme.accent);
+                vec![
+                    Span::styled("[", theme.text().patch(base_bg)),
+                    Span::styled(
+                        glyph.to_string(),
+                        Style::default()
+                            .fg(mark_fg)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(base_bg),
+                    ),
+                    Span::styled(
+                        format!(" {}{suffix}", item.item_type),
+                        theme.text().patch(base_bg),
+                    ),
+                ]
+            }
         }
         TaskField::Priority => {
-            if budget >= 24 {
+            if budget >= 30 {
                 let mut out = Vec::new();
-                for (i, p) in [Priority::Low, Priority::Normal, Priority::High]
-                    .iter()
-                    .enumerate()
+                for (i, (p, g)) in [
+                    (Priority::Low, "↓"),
+                    (Priority::Normal, "·"),
+                    (Priority::High, "!"),
+                ]
+                .iter()
+                .enumerate()
                 {
                     if i > 0 {
                         out.push(Span::styled(" ", base_bg));
@@ -449,7 +761,7 @@ fn format_task_field_value(
                         let fg = match p {
                             Priority::High => theme.alarm,
                             Priority::Normal => theme.accent,
-                            Priority::Low => theme.fg,
+                            Priority::Low => theme.fg_muted,
                         };
                         Style::default()
                             .fg(fg)
@@ -458,18 +770,26 @@ fn format_task_field_value(
                     } else {
                         theme.dim().patch(base_bg)
                     };
-                    out.push(Span::styled(format!("[{}]", p.as_str()), st));
+                    out.push(Span::styled(format!("[{g} {}]", p.as_str()), st));
                 }
                 out
             } else {
-                let fg = match item.priority {
-                    Priority::High => theme.alarm,
-                    Priority::Normal => theme.fg,
-                    Priority::Low => theme.fg_dim,
+                let (g, fg) = match item.priority {
+                    Priority::High => ("!", theme.alarm),
+                    Priority::Normal => ("·", theme.fg),
+                    Priority::Low => ("↓", theme.fg_dim),
+                };
+                let txt = if is_selected {
+                    format!("[{g} {} ▾]", item.priority.as_str())
+                } else {
+                    format!("[{g} {}]", item.priority.as_str())
                 };
                 vec![Span::styled(
-                    truncate_width(&format!("[{}]", item.priority.as_str()), budget),
-                    Style::default().fg(fg).patch(base_bg),
+                    truncate_width(&txt, budget),
+                    Style::default()
+                        .fg(fg)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(base_bg),
                 )]
             }
         }
@@ -489,16 +809,32 @@ fn format_task_field_value(
                 )]
             }
         }
-        TaskField::When => match item_when_label(snap, item, theme) {
-            Some((text, style)) => vec![Span::styled(
-                truncate_width(&text, budget),
-                style.patch(base_bg),
-            )],
-            None => vec![Span::styled(
-                truncate_width("(none)", budget),
-                theme.dim().patch(base_bg),
-            )],
-        },
+        TaskField::When => {
+            if let Some(staged) = staged_when {
+                if staged.is_empty() {
+                    vec![Span::styled(
+                        truncate_width("(none)", budget),
+                        theme.dim().patch(base_bg),
+                    )]
+                } else {
+                    vec![Span::styled(
+                        truncate_width(staged, budget),
+                        Style::default().fg(theme.warn).patch(base_bg),
+                    )]
+                }
+            } else {
+                match item_when_label(snap, item, theme) {
+                    Some((text, style)) => vec![Span::styled(
+                        truncate_width(&text, budget),
+                        style.patch(base_bg),
+                    )],
+                    None => vec![Span::styled(
+                        truncate_width("(none)", budget),
+                        theme.dim().patch(base_bg),
+                    )],
+                }
+            }
+        }
         TaskField::Repeat => match item.repeat.as_deref() {
             Some(rep) => {
                 let next_hint = snap
@@ -516,20 +852,28 @@ fn format_task_field_value(
                 theme.dim().patch(base_bg),
             )],
         },
-        TaskField::Parent => match snap.parent(item) {
-            Some(parent) => {
-                let mut parts = snap.path_titles(&parent.id);
-                parts.push(parent.title.clone());
-                vec![Span::styled(
-                    truncate_width(&parts.join(" › "), budget),
-                    theme.text().patch(base_bg),
-                )]
-            }
-            None => vec![Span::styled(
-                truncate_width("(root)", budget),
-                theme.dim().patch(base_bg),
-            )],
-        },
+        TaskField::Parent => {
+            let parent_item = item.parent.as_deref().and_then(|pid| snap.get(pid));
+            let raw = match parent_item {
+                Some(parent) => {
+                    let mut parts = snap.path_titles(&parent.id);
+                    parts.push(parent.title.clone());
+                    parts.join(" › ")
+                }
+                None => "(root)".to_string(),
+            };
+            let text = if is_selected {
+                format!("[{raw} ▾]")
+            } else {
+                raw
+            };
+            let st = if parent_item.is_some() {
+                theme.text().patch(base_bg)
+            } else {
+                theme.dim().patch(base_bg)
+            };
+            vec![Span::styled(truncate_width(&text, budget), st)]
+        }
         TaskField::Tags => {
             if item.tags.is_empty() {
                 vec![Span::styled(
@@ -551,12 +895,19 @@ fn format_task_field_value(
         }
         TaskField::KbRef => match item.kb_ref.as_deref() {
             Some(r) => {
-                let link_text = format!("⟦{r}⟧");
+                let link_text = format!("≡ ⟦{r}⟧");
                 let hint = " (o open)";
                 if !is_selected && link_text.width() + hint.width() <= budget {
                     vec![
                         Span::styled(
-                            link_text,
+                            "≡ ",
+                            Style::default()
+                                .fg(theme.kb_badge)
+                                .add_modifier(Modifier::BOLD)
+                                .patch(base_bg),
+                        ),
+                        Span::styled(
+                            format!("⟦{r}⟧"),
                             Style::default()
                                 .fg(theme.kb_badge)
                                 .add_modifier(Modifier::UNDERLINED)
@@ -586,7 +937,12 @@ fn format_task_field_value(
                     theme.dim().patch(base_bg),
                 )]
             } else {
-                let active_count = snap.active_blockers(item).len();
+                let active_count = item
+                    .blocked_by
+                    .iter()
+                    .filter_map(|bid| snap.get(bid))
+                    .filter(|b| snap.is_live(b))
+                    .count();
                 let names: Vec<String> = item
                     .blocked_by
                     .iter()
@@ -598,7 +954,10 @@ fn format_task_field_value(
                     .collect();
                 let prefix = if active_count > 0 { "⊘ " } else { "✓ " };
                 let st = if active_count > 0 {
-                    Style::default().fg(theme.alarm).patch(base_bg)
+                    Style::default()
+                        .fg(theme.alarm)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(base_bg)
                 } else {
                     theme.dim().patch(base_bg)
                 };
@@ -612,9 +971,13 @@ fn format_task_field_value(
             let mut out = Vec::new();
             match item.color.as_deref() {
                 Some(c) => {
-                    let lbl = truncate_width(&format!("■ {c}"), budget);
+                    let lbl = if is_selected {
+                        format!("[■ {c} ▾]")
+                    } else {
+                        format!("■ {c}")
+                    };
                     out.push(Span::styled(
-                        lbl,
+                        truncate_width(&lbl, budget),
                         Style::default()
                             .fg(theme.area_color(c))
                             .add_modifier(Modifier::BOLD)
@@ -622,15 +985,20 @@ fn format_task_field_value(
                     ));
                 }
                 None => {
-                    if let Some(inh) = snap.color(item) {
-                        let lbl = truncate_width(&format!("■ {inh} (inherited)"), budget);
+                    if let Some(ref inh) = eff_color {
+                        let lbl = if is_selected {
+                            format!("[■ {inh} (inherited) ▾]")
+                        } else {
+                            format!("■ {inh} (inherited)")
+                        };
                         out.push(Span::styled(
-                            lbl,
-                            Style::default().fg(theme.area_color(&inh)).patch(base_bg),
+                            truncate_width(&lbl, budget),
+                            Style::default().fg(theme.area_color(inh)).patch(base_bg),
                         ));
                     } else {
+                        let lbl = if is_selected { "[none ▾]" } else { "[none]" };
                         out.push(Span::styled(
-                            truncate_width("[none]", budget),
+                            truncate_width(lbl, budget),
                             theme.dim().patch(base_bg),
                         ));
                     }
@@ -718,7 +1086,10 @@ pub fn render_kb_meta_card(
     let width = area.width as usize;
 
     if focus.is_inspector_edit() {
-        let fields: &[KbMetaField] = match entry {
+        let kb_draft = inspector.kb_draft_for(entry.path());
+        let preview_owned = kb_draft.map(|d| d.apply_to_entry(entry));
+        let display_entry = preview_owned.as_ref().unwrap_or(entry);
+        let fields: &[KbMetaField] = match display_entry {
             KbEntry::Doc(_) => &KbMetaField::DOC_FIELDS,
             KbEntry::Source(_) => &KbMetaField::SOURCE_FIELDS,
         };
@@ -729,14 +1100,16 @@ pub fn render_kb_meta_card(
         for (idx, field) in fields.iter().copied().enumerate() {
             let is_selected = inspector.field_idx == idx;
             let is_editing = focus == Focus::InspectorFieldEdit && is_selected;
+            let is_dirty = kb_draft.is_some_and(|d| d.is_field_dirty(field));
             field_lines.push((lines.len(), idx));
 
             lines.push(render_kb_field_row(
-                entry,
+                display_entry,
                 field,
                 inspector,
                 is_selected,
                 is_editing,
+                is_dirty,
                 width,
                 theme,
             ));
@@ -1064,6 +1437,7 @@ fn render_kb_field_row(
     inspector: &InspectorState,
     is_selected: bool,
     is_editing: bool,
+    is_dirty: bool,
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
@@ -1076,6 +1450,8 @@ fn render_kb_field_row(
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.push(if is_selected {
         Span::styled("▎", Style::default().fg(theme.accent).patch(base_bg))
+    } else if is_dirty {
+        Span::styled("•", Style::default().fg(theme.warn).patch(base_bg))
     } else {
         Span::styled(" ", base_bg)
     });
@@ -1086,6 +1462,11 @@ fn render_kb_field_row(
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
             .patch(base_bg)
+    } else if is_dirty {
+        Style::default()
+            .fg(theme.warn)
+            .add_modifier(Modifier::BOLD)
+            .patch(base_bg)
     } else {
         theme.muted().patch(base_bg)
     };
@@ -1093,8 +1474,8 @@ fn render_kb_field_row(
 
     let prefix_w = 10usize;
     let action_hint = if is_selected && !is_editing {
-        if field.is_enum() {
-            " [←/→ cycle]"
+        if field.is_dropdown() {
+            " [Enter ▾]"
         } else {
             " [Enter edit]"
         }
@@ -1250,10 +1631,10 @@ fn doc_status_visual(
 ) -> (&'static str, &'static str, ratatui::style::Color) {
     match status {
         Some(st @ DocStatus::Active) => (st.mark(), st.as_str(), theme.accent),
-        Some(st @ DocStatus::Planned) => (st.mark(), st.as_str(), theme.fg_muted),
-        Some(st @ DocStatus::Pending) => (st.mark(), st.as_str(), theme.warn),
+        Some(st @ DocStatus::Todo) => (st.mark(), st.as_str(), theme.fg_muted),
+        Some(st @ DocStatus::Waiting) => (st.mark(), st.as_str(), theme.warn),
         Some(st @ DocStatus::Done) => (st.mark(), st.as_str(), theme.ok),
-        Some(st @ DocStatus::Parked) => (st.mark(), st.as_str(), theme.fg_dim),
+        Some(st @ DocStatus::Archived) => (st.mark(), st.as_str(), theme.fg_dim),
         None => (crate::kb::model::PLAIN_NOTE_MARK, "note", theme.fg_dim),
     }
 }
@@ -1263,7 +1644,7 @@ fn reading_status_visual(
     theme: &Theme,
 ) -> (&'static str, ratatui::style::Color) {
     let color = match status {
-        ReadingStatus::Unread | ReadingStatus::Inbox => theme.fg_muted,
+        ReadingStatus::Unread => theme.fg_muted,
         ReadingStatus::Reading => theme.accent,
         ReadingStatus::Read => theme.ok,
         ReadingStatus::Archived => theme.fg_dim,
@@ -1287,7 +1668,7 @@ mod tests {
             id: "f2tc9x".into(),
             item_type: "project".into(),
             title: "Legibility".into(),
-            status: "doing".into(),
+            status: "active".into(),
             parent: None,
             priority: Priority::High,
             focus: true,

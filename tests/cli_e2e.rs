@@ -75,7 +75,7 @@ fn cli_demo_agenda_tree_cal_and_board_views() {
         .iter()
         .filter_map(|c| c["status"].as_str())
         .collect();
-    assert_eq!(statuses, vec!["todo", "doing", "waiting", "done", "dropped"]);
+    assert_eq!(statuses, vec!["todo", "active", "waiting", "done", "archived"]);
 }
 
 #[test]
@@ -394,11 +394,11 @@ fn cli_legend_reflects_live_config_and_kb_uses_unified_glyphs() {
     assert_eq!(
         doc_marks,
         vec![
-            ("planned", "○"),
+            ("todo", "○"),
             ("active", "◐"),
-            ("pending", "◌"),
+            ("waiting", "◌"),
             ("done", "✓"),
-            ("parked", "·"),
+            ("archived", "×"),
         ]
     );
     let read_marks: Vec<(&str, &str)> = live["kb"]["reading_statuses"]
@@ -410,15 +410,15 @@ fn cli_legend_reflects_live_config_and_kb_uses_unified_glyphs() {
     assert_eq!(
         read_marks,
         vec![
-            ("inbox", "○"),
             ("unread", "○"),
             ("reading", "◐"),
             ("read", "✓"),
-            ("archived", "·"),
+            ("archived", "×"),
         ]
     );
 
-    // 3. Human `bn legend` output contains all sections on one page
+    // 3. Human `bn legend` output contains all sections on one page, with `⊘ blocked` in Signals
+    //    and container `area` omitting suppressed live glyphs.
     let legend_out = String::from_utf8(
         bn_cmd(&tmp)
             .arg("legend")
@@ -433,6 +433,8 @@ fn cli_legend_reflects_live_config_and_kb_uses_unified_glyphs() {
     assert!(legend_out.contains("Lifecycle Glyphs"));
     assert!(legend_out.contains("Plane 1 — Configured Types"));
     assert!(legend_out.contains("Plane 2 — Knowledge Base"));
+    assert!(legend_out.contains("⊘ blocked (blocked_by)"));
+    assert!(legend_out.contains("active, archived (×)"));
 
     // 4. `bn kb ls` shows unified glyphs + section headers
     let kb_ls_out = String::from_utf8(
@@ -450,11 +452,10 @@ fn cli_legend_reflects_live_config_and_kb_uses_unified_glyphs() {
     assert!(kb_ls_out.contains("○ unread"));
     assert!(kb_ls_out.contains("◐ reading"));
     assert!(kb_ls_out.contains("✓ read"));
-    assert!(kb_ls_out.contains("· archived"));
-    assert!(kb_ls_out.contains("○ planned"));
+    assert!(kb_ls_out.contains("× archived"));
+    assert!(kb_ls_out.contains("○ todo"));
     assert!(kb_ls_out.contains("◐ active"));
-    assert!(kb_ls_out.contains("◌ pending"));
+    assert!(kb_ls_out.contains("◌ waiting"));
     assert!(kb_ls_out.contains("✓ done"));
-    assert!(kb_ls_out.contains("· parked"));
     assert!(kb_ls_out.contains("◇ note"));
 }

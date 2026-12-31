@@ -55,17 +55,17 @@ impl std::fmt::Display for SourceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadingStatus {
-    Inbox,
     #[default]
+    #[serde(alias = "inbox")]
     Unread,
     Reading,
     Read,
+    #[serde(alias = "parked", alias = "dropped")]
     Archived,
 }
 
 impl ReadingStatus {
-    pub const ALL: [ReadingStatus; 5] = [
-        ReadingStatus::Inbox,
+    pub const ALL: [ReadingStatus; 4] = [
         ReadingStatus::Unread,
         ReadingStatus::Reading,
         ReadingStatus::Read,
@@ -74,7 +74,6 @@ impl ReadingStatus {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            ReadingStatus::Inbox => "inbox",
             ReadingStatus::Unread => "unread",
             ReadingStatus::Reading => "reading",
             ReadingStatus::Read => "read",
@@ -85,22 +84,21 @@ impl ReadingStatus {
     /// Unified lifecycle glyph matching Plane 1 `State::mark()`.
     pub fn mark(self) -> &'static str {
         match self {
-            ReadingStatus::Inbox | ReadingStatus::Unread => "○",
+            ReadingStatus::Unread => "○",
             ReadingStatus::Reading => "◐",
             ReadingStatus::Read => "✓",
-            ReadingStatus::Archived => "·",
+            ReadingStatus::Archived => "×",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "inbox" => Ok(ReadingStatus::Inbox),
-            "unread" => Ok(ReadingStatus::Unread),
-            "reading" => Ok(ReadingStatus::Reading),
-            "read" => Ok(ReadingStatus::Read),
-            "archived" => Ok(ReadingStatus::Archived),
+            "unread" | "inbox" | "todo" | "open" => Ok(ReadingStatus::Unread),
+            "reading" | "active" => Ok(ReadingStatus::Reading),
+            "read" | "done" => Ok(ReadingStatus::Read),
+            "archived" | "parked" | "dropped" => Ok(ReadingStatus::Archived),
             other => Err(BnError::invalid(format!(
-                "unknown reading status “{other}”; use inbox, unread, reading, read, or archived"
+                "unknown reading status “{other}”; use unread, reading, read, or archived"
             ))),
         }
     }
@@ -115,61 +113,67 @@ impl std::fmt::Display for ReadingStatus {
 /// Glyph for plain evergreen KB notes (documents with `status: None`).
 pub const PLAIN_NOTE_MARK: &str = "◇";
 
-/// Optional status for active KB work docs (research threads, experimental plans, briefs).
+/// Optional lifecycle status for active KB work docs (threads, experiments, plans, briefs).
 /// Plain evergreen notes have `status: None`.
+/// Uses the exact same 5-word vocabulary and glyphs as Plane 1 Tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DocStatus {
-    Planned,
+    #[serde(alias = "planned", alias = "open")]
+    Todo,
+    #[serde(alias = "doing")]
     Active,
-    Pending,
+    #[serde(alias = "pending")]
+    Waiting,
+    #[serde(alias = "complete", alias = "completed")]
     Done,
-    Parked,
+    #[serde(alias = "parked", alias = "dropped")]
+    Archived,
 }
 
 impl DocStatus {
     pub const ALL: [DocStatus; 5] = [
-        DocStatus::Planned,
+        DocStatus::Todo,
         DocStatus::Active,
-        DocStatus::Pending,
+        DocStatus::Waiting,
         DocStatus::Done,
-        DocStatus::Parked,
+        DocStatus::Archived,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            DocStatus::Planned => "planned",
+            DocStatus::Todo => "todo",
             DocStatus::Active => "active",
-            DocStatus::Pending => "pending",
+            DocStatus::Waiting => "waiting",
             DocStatus::Done => "done",
-            DocStatus::Parked => "parked",
+            DocStatus::Archived => "archived",
         }
     }
 
     /// Unified lifecycle glyph matching Plane 1 `State::mark()`.
     pub fn mark(self) -> &'static str {
         match self {
-            DocStatus::Planned => "○",
+            DocStatus::Todo => "○",
             DocStatus::Active => "◐",
-            DocStatus::Pending => "◌",
+            DocStatus::Waiting => "◌",
             DocStatus::Done => "✓",
-            DocStatus::Parked => "·",
+            DocStatus::Archived => "×",
         }
     }
 
     pub fn is_live(self) -> bool {
-        matches!(self, DocStatus::Planned | DocStatus::Active | DocStatus::Pending)
+        matches!(self, DocStatus::Todo | DocStatus::Active | DocStatus::Waiting)
     }
 
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "planned" => Ok(DocStatus::Planned),
-            "active" => Ok(DocStatus::Active),
-            "pending" | "waiting" => Ok(DocStatus::Pending),
+            "todo" | "open" | "planned" => Ok(DocStatus::Todo),
+            "active" | "doing" => Ok(DocStatus::Active),
+            "waiting" | "pending" => Ok(DocStatus::Waiting),
             "done" | "complete" | "completed" => Ok(DocStatus::Done),
-            "parked" | "archived" => Ok(DocStatus::Parked),
+            "archived" | "parked" | "dropped" => Ok(DocStatus::Archived),
             other => Err(BnError::invalid(format!(
-                "unknown doc status “{other}”; use planned, active, pending, done, or parked"
+                "unknown doc status “{other}”; use todo, active, waiting, done, or archived"
             ))),
         }
     }

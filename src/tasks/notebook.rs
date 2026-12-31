@@ -843,7 +843,7 @@ impl Notebook {
                 .status_for(target_state)
                 .or_else(|| kind.status_for(State::Done))
                 .or_else(|| kind.status_for(State::Dropped))
-                .unwrap_or_else(|| if cancel { "dropped" } else { "done" })
+                .unwrap_or_else(|| if cancel { "archived" } else { "done" })
                 .to_string();
 
             let mut updated = old.clone();

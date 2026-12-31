@@ -267,12 +267,13 @@ fn plain_notes_vs_active_work_docs_lifecycle() {
     assert_eq!(plain.status, None);
     assert_eq!(plain.scope, "scify");
 
-    // 2. Active work doc cycling through `planned` -> `active` -> `pending` -> `done` -> `parked` -> `none`
+    // 2. Active work doc cycling through `todo` -> `active` -> `waiting` -> `done` -> `archived` -> `none`
+    //    (plus verifying backward-compatible legacy aliases: planned, pending, parked).
     let work_doc = vault
         .create_note(
             "scify/legibility/ablation-plan.md",
             None,
-            Some(DocStatus::Planned),
+            Some(DocStatus::Todo),
             Some("experiment"),
             Some("~/code/scify"),
             &[],
@@ -280,14 +281,17 @@ fn plain_notes_vs_active_work_docs_lifecycle() {
             Some("# Ablation Plan\n\nRun 50 seeds across anisotropic noise levels.\n"),
         )
         .unwrap();
-    assert_eq!(work_doc.status, Some(DocStatus::Planned));
+    assert_eq!(work_doc.status, Some(DocStatus::Todo));
 
     for (status_str, expected_enum, should_be_live) in [
-        ("planned", DocStatus::Planned, true),
+        ("todo", DocStatus::Todo, true),
+        ("planned", DocStatus::Todo, true),
         ("active", DocStatus::Active, true),
-        ("pending", DocStatus::Pending, true),
+        ("waiting", DocStatus::Waiting, true),
+        ("pending", DocStatus::Waiting, true),
         ("done", DocStatus::Done, false),
-        ("parked", DocStatus::Parked, false),
+        ("archived", DocStatus::Archived, false),
+        ("parked", DocStatus::Archived, false),
     ] {
         let updated = vault.set_status(&work_doc.path, status_str).unwrap();
         match updated {

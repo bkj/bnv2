@@ -129,6 +129,14 @@ pub fn render_top_bar(
         Some(HitTarget::WorkspaceTab(Workspace::Kb)),
         regions,
     );
+    push_clickable(
+        &mut left_spans,
+        &mut cursor_x,
+        " (Tab)".into(),
+        theme.dim().bg(theme.surface),
+        None,
+        regions,
+    );
 
     // Separator
     push_clickable(
@@ -621,6 +629,7 @@ pub fn render_status_bar(
     kb: &KbState,
     split: &SplitState,
     focus: Focus,
+    inspector_unsaved: bool,
     snap: &Snapshot,
     toast: Option<&Toast>,
     theme: &Theme,
@@ -683,7 +692,27 @@ pub fn render_status_bar(
 
     let (hints, left_style) = if workspace == Workspace::Kb && split.awaiting_ctrl_w {
         (
-            "[Ctrl-w…] w/h/l switch · s sources · t tasks · p pin · z zen · q close · Esc cancel",
+            "[Ctrl-w…] w/h/l switch · s sources · t tasks · p pin · z zen · q close · Esc cancel"
+                .to_string(),
+            Style::default()
+                .fg(theme.warn)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if focus.is_inspector_edit() && inspector_unsaved {
+        (
+            match focus {
+                Focus::InspectorDropdown => {
+                    "UNSAVED · j/k choose · Enter stage · Ctrl-S save · Esc back".to_string()
+                }
+                Focus::InspectorFieldEdit => {
+                    "UNSAVED · Enter stage · Ctrl-S save all · Tab complete · Esc cancel"
+                        .to_string()
+                }
+                _ => {
+                    "UNSAVED · Ctrl-S / s save · j/k field · Enter edit · Esc discard".to_string()
+                }
+            },
             Style::default()
                 .fg(theme.warn)
                 .bg(theme.surface)
@@ -691,12 +720,12 @@ pub fn render_status_bar(
         )
     } else {
         (
-            contextual_hints(workspace, tasks.view, focus),
+            contextual_hints(workspace, tasks, focus),
             theme.muted().bg(theme.surface),
         )
     };
     let left_text = if left_budget > 0 {
-        format!(" {}", truncate_width(hints, left_budget.saturating_sub(1)))
+        format!(" {}", truncate_width(&hints, left_budget.saturating_sub(1)))
     } else {
         String::new()
     };
@@ -712,41 +741,66 @@ pub fn render_status_bar(
     frame.render_widget(Paragraph::new(line).style(bg_style), area);
 }
 
-fn contextual_hints(workspace: Workspace, view: TasksView, focus: Focus) -> &'static str {
+fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> String {
+    let closed_hint = if tasks.show_closed {
+        "a hide closed"
+    } else {
+        "a show closed"
+    };
+    let focus_hint = if tasks.focus_only {
+        "f show all"
+    } else {
+        "f only focus"
+    };
     match focus {
-        Focus::InspectorFieldEdit => "Enter save · Ctrl-S save & exit · Tab complete · Esc cancel",
-        Focus::InspectorFieldSelect => {
-            "j/k field · Enter edit · ←/→ cycle · Ctrl-S done · Esc back"
+        Focus::InspectorDropdown => "j/k choose · Enter stage · Ctrl-S save · Esc cancel".into(),
+        Focus::InspectorFieldEdit => {
+            "Enter stage · Ctrl-S save · Tab complete · Esc cancel".into()
         }
-        Focus::InspectorView => "e edit · E vim · x done · * focus · L log · o open · Esc back",
-        Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits",
-        Focus::CalendarGrid => "hjkl day · [/] month · t today · Enter agenda · n add on day",
-        Focus::CalendarAgenda => "j/k item · e edit · x done · * focus · n add · h/Esc grid",
-        Focus::KbScopes => "j/k scope · Space fold · l/Enter entries · n note · A source · / fts",
-        Focus::KbEntries => "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts",
-        Focus::KbPreview => "i edit · j/k scroll · e meta · E vim · v text · P pin · F zen · c links",
-        Focus::KbConnections => "j/k link · Enter jump · Ctrl-o back · Esc preview",
-        Focus::KbEditor => "[[ link · Ctrl-S save · Ctrl-] cite pin · Ctrl-w w switch · Ctrl-w z zen · Esc done",
-        Focus::PinnedPane => "j/k scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close",
+        Focus::InspectorFieldSelect => {
+            "j/k field · Enter/Space pick or edit · Ctrl-S / s save · Esc back".into()
+        }
+        Focus::InspectorView => "e edit · E vim · x done · * focus · L log · o open · Esc back".into(),
+        Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits".into(),
+        Focus::CalendarGrid => "hjkl day · [/] month · t today · Enter agenda · n add on day".into(),
+        Focus::CalendarAgenda => "j/k item · e edit · x done · * focus · n add · h/Esc grid".into(),
+        Focus::KbScopes => "j/k scope · Space fold · l/Enter entries · n note · A source · / fts".into(),
+        Focus::KbEntries => {
+            "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts".into()
+        }
+        Focus::KbPreview => {
+            "i edit · j/k scroll · e meta · E vim · v text · P pin · F zen · c links".into()
+        }
+        Focus::KbConnections => "j/k link · Enter jump · Ctrl-o back · Esc preview".into(),
+        Focus::KbEditor => {
+            "[[ link · Ctrl-S save · Ctrl-] cite pin · Ctrl-w w switch · Ctrl-w z zen · Esc done"
+                .into()
+        }
+        Focus::PinnedPane => {
+            "j/k scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close".into()
+        }
         Focus::Main => match workspace {
-            Workspace::Tasks => match view {
-                TasksView::Tree => {
-                    "n new · N child · e edit · x done · * focus · z zoom · a done · f focus · ? help"
-                }
-                TasksView::Now => {
-                    "j/k item · e edit · x done · * focus · Space fold · n new · / find · ? help"
-                }
+            Workspace::Tasks => match tasks.view {
+                TasksView::Tree => format!(
+                    "n new · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"
+                ),
+                TasksView::Now => format!(
+                    "j/k item · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"
+                ),
                 TasksView::Calendar => {
-                    "hjkl day · [/] month · t today · Enter agenda · n add on day"
+                    "hjkl day · [/] month · t today · Enter agenda · n add on day".into()
                 }
-                TasksView::Board => {
-                    "h/l col · j/k card · </> move · i/e insp · n add · x done · ? help"
-                }
+                TasksView::Board => format!(
+                    "h/l col · j/k card · </> move · e edit · {closed_hint} · {focus_hint} · ? help"
+                ),
                 TasksView::History => {
                     "j/k commit · Enter diff · u undo · r restore · f plane · / find · ? help"
+                        .into()
                 }
             },
-            Workspace::Kb => "h/l panes · Enter read · e meta · E vim · o open · T task · A source",
+            Workspace::Kb => {
+                "h/l panes · Enter read · e meta · E vim · o open · T task · A source".into()
+            }
         },
     }
 }
@@ -953,6 +1007,7 @@ mod tests {
                         &kb,
                         &split,
                         Focus::Main,
+                        false,
                         &snap,
                         None,
                         &theme,

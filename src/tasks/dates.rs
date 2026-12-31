@@ -357,6 +357,115 @@ fn has_clock_component(stored: &str) -> bool {
     s.contains('T') || (s.len() > 10 && s.as_bytes().get(10) == Some(&b' '))
 }
 
+/// Split a stored date (or span) into two tabular columns: `(modifier, date)`.
+///
+/// - `modifier`: relative/timing tag (`"1d late"`, `"today"`, `"tomorrow"`, `"Sat"`,
+///   `"Sun 2–3pm"`, `"now"`, or `""` for dates 7+ days away without a clock).
+/// - `date`: fixed-format calendar date (`"Dec 30"`, `"Jan 01"`, `"Jan 14"`, or
+///   `"Jan 01 '28"` if far outside the current year), zero-padded so days align vertically.
+pub fn split_when(
+    start: &str,
+    end: Option<&str>,
+    today: NaiveDate,
+    is_live: bool,
+) -> (String, String) {
+    let Ok(start_day) = day(start) else {
+        return (String::new(), start.to_string());
+    };
+    let end_day = end.and_then(|e| day(e).ok()).unwrap_or(start_day);
+    let away = (start_day - today).num_days();
+
+    let date_str = if end_day > start_day {
+        if start_day.month() == end_day.month() && start_day.year() == end_day.year() {
+            format!("{} {:02}–{:02}", start_day.format("%b"), start_day.day(), end_day.day())
+        } else {
+            format!(
+                "{} {:02}–{} {:02}",
+                start_day.format("%b"),
+                start_day.day(),
+                end_day.format("%b"),
+                end_day.day()
+            )
+        }
+    } else if away.abs() > 300 {
+        format!(
+            "{} {:02} '{:02}",
+            start_day.format("%b"),
+            start_day.day(),
+            start_day.year().rem_euclid(100)
+        )
+    } else {
+        format!("{} {:02}", start_day.format("%b"), start_day.day())
+    };
+
+    let time_str = compact_time_span(start, end, start_day == end_day);
+
+    let mod_str = if is_live && end_day < today {
+        let late = (today - end_day).num_days();
+        if late <= 13 {
+            format!("{late}d late")
+        } else if late < 60 {
+            format!("{}w late", late / 7)
+        } else {
+            "overdue".to_string()
+        }
+    } else if is_live && start_day < today && today <= end_day {
+        "now".to_string()
+    } else {
+        let rel = match away {
+            0 => Some("today"),
+            1 => Some(if time_str.is_empty() { "tomorrow" } else { "tmrw" }),
+            2..=6 => None, // formatted via weekday below
+            _ => None,
+        };
+        if let Some(r) = rel {
+            if time_str.is_empty() {
+                r.to_string()
+            } else {
+                format!("{r} {time_str}")
+            }
+        } else if (2..=6).contains(&away) {
+            let wd = start_day.format("%a").to_string();
+            if time_str.is_empty() {
+                wd
+            } else {
+                format!("{wd} {time_str}")
+            }
+        } else {
+            time_str
+        }
+    };
+
+    (mod_str, date_str)
+}
+
+fn compact_time_span(start: &str, end: Option<&str>, same_day: bool) -> String {
+    if !has_clock_component(start) {
+        return String::new();
+    }
+    let sc = clock(start);
+    if sc.is_empty() {
+        return String::new();
+    }
+    if same_day {
+        if let Some(e) = end {
+            if has_clock_component(e) {
+                let ec = clock(e);
+                if !ec.is_empty() && ec != sc {
+                    if let (Some(s_num), Some(_)) = (sc.strip_suffix("pm"), ec.strip_suffix("pm")) {
+                        return format!("{s_num}–{ec}");
+                    }
+                    if let (Some(s_num), Some(_)) = (sc.strip_suffix("am"), ec.strip_suffix("am")) {
+                        return format!("{s_num}–{ec}");
+                    }
+                    return format!("{sc}–{ec}");
+                }
+            }
+        }
+    }
+    sc
+}
+
 /// Human-friendly short relative date: `"yesterday"`, `"today"`, `"tomorrow"`, `"Fri"`,
 /// `"Jan 15"`, `"Jan 15 2028"`, plus clock if timed.
 pub fn humanize(stored: &str, today: NaiveDate) -> String {

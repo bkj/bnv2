@@ -86,7 +86,7 @@ fn renders_all_tasks_views_help_and_kb_at_responsive_breakpoints_and_tiny_guard(
     let mut app = App::new(bridge).unwrap();
 
     let today = app.snapshot().today();
-    let expected_month = format!("{} {}", today.format("%B"), today.format("%Y"));
+    let expected_month = today.format("%b").to_string().to_ascii_uppercase();
 
     // 1. Tiny-terminal guard (`30×10` < `40×12` minimum) across every view & workspace
     for view_key in ['1', '2', '3', '4', '5'] {
@@ -124,13 +124,16 @@ fn renders_all_tasks_views_help_and_kb_at_responsive_breakpoints_and_tiny_guard(
             "Now at {w}×{h} missing Focus bucket:\n{now_screen}"
         );
 
-        // View 3: Calendar
+        // View 3: Calendar (Sun–Sat continuous rolling weeks, 3-letter uppercase month labels, hatched weekends)
         app.handle_key(key(KeyCode::Char('3')));
         assert_eq!(app.tasks_view(), TasksView::Calendar);
         let cal_screen = render_to_string(&mut app, w, h);
         assert!(
-            cal_screen.contains(&expected_month),
-            "Calendar at {w}×{h} missing month header `{expected_month}`:\n{cal_screen}"
+            cal_screen.contains(&expected_month)
+                && cal_screen.contains("Sun")
+                && cal_screen.contains("Sat")
+                && cal_screen.contains('░'),
+            "Calendar at {w}×{h} missing 3-letter month `{expected_month}`, Sun..Sat header, or weekend hatching:\n{cal_screen}"
         );
 
         // View 4: Board
@@ -308,6 +311,97 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
         disk_nb.get(&task_id).unwrap().title,
         "Zero-Modal Inline Edited Task"
     );
+
+    // 1. Verify Left/Right in Tree strictly control folding (never jump to RHS or change row),
+    //    and Enter on a leaf task opens inline Edit Mode directly (never jumps to KB!).
+    app.handle_key(key(KeyCode::Char('l'))); // right on leaf -> no-op, stays in Main
+    assert_eq!(app.focus(), Focus::Main);
+    assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
+    app.handle_key(key(KeyCode::Char('h'))); // left on leaf -> no-op, stays on same leaf
+    assert_eq!(app.focus(), Focus::Main);
+    assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
+
+    // Enter on leaf task -> directly enters inline Edit Mode (and stays in Tasks, NOT KB!)
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.workspace(), Workspace::Tasks);
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.focus(), Focus::Main);
+
+    // Dropdown picker + explicit-save draft flow with dependency-first field order:
+    // Field 0 = Title, Field 1 = Type, Field 2 = Status.
+    let head_before = disk_nb.version().unwrap();
+    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_key(key(KeyCode::Char('j'))); // field 1: Type
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    app.handle_key(key(KeyCode::Char('m'))); // jump to `milestone`
+    app.handle_key(key(KeyCode::Enter)); // stage into draft (NOT saved yet!)
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    assert_eq!(disk_nb.version().unwrap(), head_before, "staging must not autosave");
+
+    // Field 2: Status -> open dropdown, verify options, stage `waiting` (still zero disk writes!)
+    app.handle_key(key(KeyCode::Char('j'))); // field 2: Status
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    let dd_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        dd_screen.contains("Status") && dd_screen.contains("waiting") && dd_screen.contains("done"),
+        "expected Status dropdown options rendered:\n{dd_screen}"
+    );
+    app.handle_key(key(KeyCode::Char('w'))); // jump to `waiting`
+    app.handle_key(key(KeyCode::Enter)); // stage into draft
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    assert_eq!(disk_nb.version().unwrap(), head_before, "staging multiple fields must not autosave");
+
+    // Verify RHS Inspector previews staged glyphs 1:1 (`[◌ waiting]`, `[◆ milestone]`, `unsaved`)
+    let staged_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        staged_screen.contains("◌ waiting")
+            && staged_screen.contains("◆ milestone")
+            && staged_screen.contains("unsaved"),
+        "RHS Inspector must preview staged 1:1 glyphs & unsaved badge:\n{staged_screen}"
+    );
+
+    // 3. Pressing Esc with unsaved changes opens confirmation instead of silently dropping edits!
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        matches!(app.input_mode(), InputMode::Confirm(_)),
+        "Esc with unsaved Inspector draft must prompt Save/Discard"
+    );
+    // Press `s` in confirm -> saves BOTH staged fields atomically in 1 commit!
+    app.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert_eq!(app.focus(), Focus::Main);
+    assert_eq!(app.snapshot().get(&task_id).unwrap().status, "waiting");
+    assert_eq!(app.snapshot().get(&task_id).unwrap().item_type, "milestone");
+
+    // Verify clear bottom-bar filter labels (`a show closed`, `f only focus`) and top-bar `(Tab)` cue
+    let main_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        main_screen.contains("a show closed")
+            && main_screen.contains("f only focus")
+            && main_screen.contains("(Tab)"),
+        "expected `a show closed`, `f only focus`, and `(Tab)` cue:\n{main_screen}"
+    );
+
+    // 4. Select `Scify` container and verify Left folds, Right unfolds, and `x` prompts confirmation!
+    app.handle_key(key(KeyCode::Char('k'))); // Scify
+    let scify_id = app.selected_task_id().unwrap().to_string();
+    assert_eq!(app.snapshot().get(&scify_id).unwrap().title, "Scify");
+    app.handle_key(key(KeyCode::Char('h')));
+    assert!(app.tasks_state().folded.contains(&scify_id));
+    app.handle_key(key(KeyCode::Char('l')));
+    assert!(!app.tasks_state().folded.contains(&scify_id));
+
+    app.handle_key(key(KeyCode::Char('x')));
+    assert!(
+        matches!(app.input_mode(), InputMode::Confirm(_)),
+        "closing a project with live subtasks must ask for confirmation"
+    );
+    app.handle_key(key(KeyCode::Esc)); // cancel
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert!(app.snapshot().is_live(app.snapshot().get(&scify_id).unwrap()));
 }
 
 #[test]
@@ -336,7 +430,22 @@ fn calendar_navigation_and_predated_iso_capture() {
     app.handle_key(key(KeyCode::Char('k')));
     assert_eq!(app.tasks_state().cal_date, today);
 
+    // Continuous week-by-week rolling scroll: stepping down 6 weeks shifts `cal_top_week`
+    // smoothly by 1 week at a time rather than snapping to a whole month boundary.
+    let _ = render_to_string(&mut app, 120, 40);
+    let top_before = app.tasks_state().cal_top_week;
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Char('j')));
+    }
+    assert_eq!(
+        app.tasks_state().cal_top_week,
+        top_before + TimeDelta::days(7),
+        "crossing bottom week row should roll viewport down by exactly 1 week"
+    );
+
     // `[` / `]` month jumps and `t` snap back to today
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(app.tasks_state().cal_date, today);
     app.handle_key(key(KeyCode::Char(']')));
     assert_eq!(app.tasks_state().cal_date, dates::add_months(today, 1));
 

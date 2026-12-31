@@ -204,7 +204,7 @@ pub struct AddArgs {
 pub struct SetArgs {
     /// Item id, title, path, or fuzzy match
     pub reference: String,
-    /// Assignments like status=doing, due+=3d, tags+=ml, ref=scify/legibility, due=
+    /// Assignments like status=active, due+=3d, tags+=ml, ref=scify/legibility, due=
     #[arg(required = true)]
     pub assignments: Vec<String>,
     /// Require notebook HEAD revision to match before applying changes
@@ -222,8 +222,8 @@ pub struct DoneArgs {
     /// Record completion on a past date (e.g. yesterday, 2026-12-28)
     #[arg(long, value_name = "DATE")]
     pub on: Option<String>,
-    /// Drop / cancel the item instead of completing it
-    #[arg(long = "drop", alias = "cancel")]
+    /// Archive / cancel the item instead of completing it
+    #[arg(long = "drop", alias = "archive", alias = "cancel")]
     pub drop: bool,
 }
 

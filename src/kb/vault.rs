@@ -56,7 +56,7 @@ pub struct KbFilter {
     pub scope: Option<String>,
     pub sources_only: bool,
     pub notes_only: bool,
-    /// Docs with `status` in `{Planned, Active, Pending}`.
+    /// Docs with live work status (`todo`, `active`, `waiting`).
     pub active_only: bool,
     pub doc_status: Option<DocStatus>,
     pub reading_status: Option<ReadingStatus>,
@@ -2329,11 +2329,11 @@ fn entry_sort_group(entry: &KbEntry) -> u8 {
     match entry {
         KbEntry::Doc(d) => match d.status {
             Some(DocStatus::Active) => 0,
-            Some(DocStatus::Pending) => 1,
-            Some(DocStatus::Planned) => 2,
+            Some(DocStatus::Waiting) => 1,
+            Some(DocStatus::Todo) => 2,
             None => 3,
             Some(DocStatus::Done) => 4,
-            Some(DocStatus::Parked) => 5,
+            Some(DocStatus::Archived) => 5,
         },
         KbEntry::Source(_) => 6,
     }
@@ -2675,10 +2675,10 @@ mod tests {
         assert_eq!(scify.doc_count, 2);
         assert_eq!(scify.active_count, 1);
 
-        // Transition status active -> pending -> cleared back to plain note (preserving body!)
-        let pending = vault.set_status("greedy-exp", "pending").unwrap();
-        match pending {
-            KbEntry::Doc(d) => assert_eq!(d.status, Some(DocStatus::Pending)),
+        // Transition status active -> waiting (also accepts legacy "pending") -> cleared back to plain note (preserving body!)
+        let waiting = vault.set_status("greedy-exp", "pending").unwrap();
+        match waiting {
+            KbEntry::Doc(d) => assert_eq!(d.status, Some(DocStatus::Waiting)),
             _ => panic!("expected doc"),
         }
 

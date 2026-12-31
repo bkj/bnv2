@@ -12,7 +12,7 @@ use crate::tasks::snapshot::{Bucket, Snapshot};
 use crate::tui::state::{Focus, HitTarget, LayoutRegions, NowRow, TasksState};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
-    is_within_zoom, item_matches_search, item_when_label, mark_style, pane_block, pane_title,
+    is_within_zoom, item_matches_search, item_when_parts, mark_style, pane_block, pane_title,
     render_scrollbar, truncate_width,
 };
 
@@ -286,17 +286,50 @@ pub fn render_now(
                 right_spans.push(rep_span);
                 right_w += 2;
 
-                let date_col_w = 11usize;
-                if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
-                    let trunc = truncate_width(&when_text, date_col_w);
-                    let pad_d = date_col_w.saturating_sub(trunc.width());
-                    right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
-                    right_spans.push(Span::styled(trunc, when_style.patch(base_bg)));
-                    right_spans.push(Span::styled(" ", base_bg));
+                let split_dates = width >= 54;
+                if split_dates {
+                    const MOD_COL_W: usize = 9;
+                    const DATE_COL_W: usize = 6;
+                    if let Some((mod_text, mod_style, date_text, date_style)) =
+                        item_when_parts(snap, item, theme)
+                    {
+                        let m_trunc = truncate_width(&mod_text, MOD_COL_W);
+                        let m_pad = MOD_COL_W.saturating_sub(m_trunc.width());
+                        right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
+                        right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
+
+                        let d_trunc = truncate_width(&date_text, DATE_COL_W);
+                        let d_pad = DATE_COL_W.saturating_sub(d_trunc.width());
+                        right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
+                        right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                        right_spans.push(Span::styled(" ", base_bg));
+                    } else {
+                        right_spans.push(Span::styled(
+                            " ".repeat(2 + MOD_COL_W + 2 + DATE_COL_W + 1),
+                            base_bg,
+                        ));
+                    }
+                    right_w += 2 + MOD_COL_W + 2 + DATE_COL_W + 1;
                 } else {
-                    right_spans.push(Span::styled(" ".repeat(1 + date_col_w + 1), base_bg));
+                    const COMPACT_W: usize = 8;
+                    if let Some((mod_text, mod_style, date_text, date_style)) =
+                        item_when_parts(snap, item, theme)
+                    {
+                        let (txt, st) = if !mod_text.is_empty() {
+                            (mod_text, mod_style)
+                        } else {
+                            (date_text, date_style)
+                        };
+                        let trunc = truncate_width(&txt, COMPACT_W);
+                        let pad_d = COMPACT_W.saturating_sub(trunc.width());
+                        right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
+                        right_spans.push(Span::styled(trunc, st.patch(base_bg)));
+                        right_spans.push(Span::styled(" ", base_bg));
+                    } else {
+                        right_spans.push(Span::styled(" ".repeat(1 + COMPACT_W + 1), base_bg));
+                    }
+                    right_w += 1 + COMPACT_W + 1;
                 }
-                right_w += 1 + date_col_w + 1;
 
                 let reserve_right = if left_w + right_w + 6 <= width {
                     right_w

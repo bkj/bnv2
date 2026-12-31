@@ -10,10 +10,11 @@ use std::time::Instant;
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::layout::Rect;
 
-use crate::kb::model::{KbEntry, ScopeSummary, SearchHit};
+use crate::kb::model::{DocStatus, KbEntry, ReadingStatus, ScopeSummary, SearchHit};
 use crate::kb::vault::AddSourceOutcome;
 use crate::tasks::capture::Captured;
 use crate::tasks::history::Commit;
+use crate::tasks::model::{Item, Priority};
 use crate::tasks::snapshot::Snapshot;
 
 /// Top-level workspace (`Tab` toggles seamlessly while preserving both states).
@@ -193,6 +194,7 @@ pub enum Focus {
     InspectorView,
     InspectorFieldSelect,
     InspectorFieldEdit,
+    InspectorDropdown,
     KbScopes,
     KbEntries,
     KbPreview,
@@ -203,13 +205,19 @@ pub enum Focus {
 
 impl Focus {
     pub fn is_inspector_edit(self) -> bool {
-        matches!(self, Focus::InspectorFieldSelect | Focus::InspectorFieldEdit)
+        matches!(
+            self,
+            Focus::InspectorFieldSelect | Focus::InspectorFieldEdit | Focus::InspectorDropdown
+        )
     }
 
     pub fn is_inspector(self) -> bool {
         matches!(
             self,
-            Focus::InspectorView | Focus::InspectorFieldSelect | Focus::InspectorFieldEdit
+            Focus::InspectorView
+                | Focus::InspectorFieldSelect
+                | Focus::InspectorFieldEdit
+                | Focus::InspectorDropdown
         )
     }
 }
@@ -273,6 +281,11 @@ pub enum ConfirmAction {
         title: String,
         child_count: usize,
     },
+    CloseContainer {
+        id: String,
+        title: String,
+        live_children: usize,
+    },
     DeleteKb {
         path: String,
         title: String,
@@ -289,6 +302,9 @@ pub enum ConfirmAction {
         paths: Vec<String>,
     },
     DiscardEditorChanges {
+        title: String,
+    },
+    DiscardInspectorChanges {
         title: String,
     },
 }
@@ -308,6 +324,14 @@ impl ConfirmAction {
             } => format!(
                 "Delete “{title}” and {child_count} subtask{}?",
                 if *child_count == 1 { "" } else { "s" }
+            ),
+            ConfirmAction::CloseContainer {
+                title,
+                live_children,
+                ..
+            } => format!(
+                "Mark “{title}” done (hides {live_children} live subtask{})?",
+                if *live_children == 1 { "" } else { "s" }
             ),
             ConfirmAction::DeleteKb {
                 title,
@@ -349,7 +373,8 @@ impl ConfirmAction {
                     paths.len()
                 )
             }
-            ConfirmAction::DiscardEditorChanges { title } => {
+            ConfirmAction::DiscardEditorChanges { title }
+            | ConfirmAction::DiscardInspectorChanges { title } => {
                 format!(
                     "Unsaved edits in “{title}” — [s] Save · [y] Discard · [Esc] Keep editing"
                 )
@@ -526,37 +551,41 @@ impl CaptureState {
     }
 }
 
-/// Editable fields in the Plane 1 Inline Inspector.
+/// Editable fields in the Plane 1 Inline Inspector, ordered causally so fields that
+/// govern downstream options appear first:
+/// `Title` → `Type` (governs `Status` & `When`) → `Status` → `Priority` → `Focus`
+/// → `When` → `Repeat` (governs next date from `When`) → `Parent` (governs inherited `Color`)
+/// → `Color` → `Tags` → `KB Ref` → `Blocked by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskField {
     Title,
-    Status,
     Type,
+    Status,
     Priority,
     Focus,
     When,
     Repeat,
     Parent,
+    Color,
     Tags,
     KbRef,
     BlockedBy,
-    Color,
 }
 
 impl TaskField {
     pub const ALL: [TaskField; 12] = [
         TaskField::Title,
-        TaskField::Status,
         TaskField::Type,
+        TaskField::Status,
         TaskField::Priority,
         TaskField::Focus,
         TaskField::When,
         TaskField::Repeat,
         TaskField::Parent,
+        TaskField::Color,
         TaskField::Tags,
         TaskField::KbRef,
         TaskField::BlockedBy,
-        TaskField::Color,
     ];
 
     pub fn label(self) -> &'static str {
@@ -576,11 +605,19 @@ impl TaskField {
         }
     }
 
-    pub fn is_enum_or_toggle(self) -> bool {
+    pub fn is_dropdown(self) -> bool {
         matches!(
             self,
-            Self::Status | Self::Type | Self::Priority | Self::Focus | Self::Color
+            Self::Status | Self::Type | Self::Priority | Self::Parent | Self::Color
         )
+    }
+
+    pub fn is_toggle(self) -> bool {
+        matches!(self, Self::Focus)
+    }
+
+    pub fn is_enum_or_toggle(self) -> bool {
+        self.is_dropdown() || self.is_toggle()
     }
 }
 
@@ -635,8 +672,276 @@ impl KbMetaField {
         }
     }
 
-    pub fn is_enum(self) -> bool {
+    pub fn is_dropdown(self) -> bool {
         matches!(self, Self::Status)
+    }
+
+    pub fn is_enum(self) -> bool {
+        self.is_dropdown()
+    }
+}
+
+/// Semantic accent for a dropdown option's glyph or swatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DropdownTone {
+    #[default]
+    Normal,
+    Dim,
+    Accent,
+    Warn,
+    Ok,
+    Alarm,
+    AreaColor(&'static str),
+}
+
+/// One selectable choice inside an Inspector dropdown picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropdownOption {
+    /// Stored value committed on Enter (empty string clears optional fields).
+    pub value: String,
+    /// Leading glyph or swatch (e.g. `○`, `◐`, `◆`, `■`).
+    pub glyph: String,
+    /// Primary display label.
+    pub label: String,
+    /// Secondary muted detail.
+    pub detail: String,
+    /// Visual tone for the glyph/swatch.
+    pub tone: DropdownTone,
+    /// Whether this option is the currently saved value.
+    pub is_current: bool,
+}
+
+/// Active inline dropdown picker anchored to the selected Inspector field.
+#[derive(Debug, Clone, Default)]
+pub struct InspectorDropdown {
+    pub title: String,
+    pub options: Vec<DropdownOption>,
+    pub selected: usize,
+}
+
+/// Staged unsaved edits to a Plane 1 item while in Inspector Edit Mode (`e`).
+/// Nothing is written to disk until the user explicitly saves (`Ctrl-S`).
+#[derive(Debug, Clone, Default)]
+pub struct TaskInspectorDraft {
+    pub item_id: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub item_type: Option<String>,
+    pub priority: Option<Priority>,
+    pub focus: Option<bool>,
+    /// Raw date/span string passed to `UpdatePatch::when` on save.
+    pub when: Option<String>,
+    /// Human-readable display preview of staged `when` (`""` means cleared).
+    pub when_display: Option<String>,
+    pub repeat: Option<Option<String>>,
+    pub parent: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
+    pub kb_ref: Option<Option<String>>,
+    pub blocked_by: Option<Vec<String>>,
+    pub color: Option<Option<String>>,
+}
+
+impl TaskInspectorDraft {
+    pub fn new(item_id: impl Into<String>) -> Self {
+        Self {
+            item_id: item_id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.title.is_some()
+            || self.status.is_some()
+            || self.item_type.is_some()
+            || self.priority.is_some()
+            || self.focus.is_some()
+            || self.when.is_some()
+            || self.repeat.is_some()
+            || self.parent.is_some()
+            || self.tags.is_some()
+            || self.kb_ref.is_some()
+            || self.blocked_by.is_some()
+            || self.color.is_some()
+    }
+
+    pub fn is_field_dirty(&self, field: TaskField) -> bool {
+        match field {
+            TaskField::Title => self.title.is_some(),
+            TaskField::Status => self.status.is_some(),
+            TaskField::Type => self.item_type.is_some(),
+            TaskField::Priority => self.priority.is_some(),
+            TaskField::Focus => self.focus.is_some(),
+            TaskField::When => self.when.is_some(),
+            TaskField::Repeat => self.repeat.is_some(),
+            TaskField::Parent => self.parent.is_some(),
+            TaskField::Tags => self.tags.is_some(),
+            TaskField::KbRef => self.kb_ref.is_some(),
+            TaskField::BlockedBy => self.blocked_by.is_some(),
+            TaskField::Color => self.color.is_some(),
+        }
+    }
+
+    /// Overlay staged draft values onto a cloned `Item` for live RHS preview before saving.
+    pub fn apply_to_item(&self, base: &Item) -> Item {
+        let mut out = base.clone();
+        if let Some(ref t) = self.title {
+            out.title = t.clone();
+        }
+        if let Some(ref s) = self.status {
+            out.status = s.clone();
+        }
+        if let Some(ref ty) = self.item_type {
+            out.item_type = ty.clone();
+        }
+        if let Some(p) = self.priority {
+            out.priority = p;
+        }
+        if let Some(f) = self.focus {
+            out.focus = f;
+        }
+        if let Some(ref r) = self.repeat {
+            out.repeat = r.clone();
+        }
+        if let Some(ref p) = self.parent {
+            out.parent = p.clone();
+        }
+        if let Some(ref tags) = self.tags {
+            out.tags = tags.clone();
+        }
+        if let Some(ref kr) = self.kb_ref {
+            out.kb_ref = kr.clone();
+        }
+        if let Some(ref bb) = self.blocked_by {
+            out.blocked_by = bb.clone();
+        }
+        if let Some(ref c) = self.color {
+            out.color = c.clone();
+        }
+        out
+    }
+}
+
+/// Staged unsaved edits to a Plane 2 KB Doc or Source while in Inspector Edit Mode (`e`).
+#[derive(Debug, Clone, Default)]
+pub struct KbInspectorDraft {
+    pub path: String,
+    pub title: Option<String>,
+    pub doc_status: Option<Option<DocStatus>>,
+    pub reading_status: Option<ReadingStatus>,
+    pub kind: Option<Option<String>>,
+    pub topics: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub repo: Option<Option<String>>,
+    pub authors: Option<Vec<String>>,
+    pub year: Option<Option<i32>>,
+    pub venue: Option<Option<String>>,
+    pub url: Option<Option<String>>,
+}
+
+impl KbInspectorDraft {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.title.is_some()
+            || self.doc_status.is_some()
+            || self.reading_status.is_some()
+            || self.kind.is_some()
+            || self.topics.is_some()
+            || self.tags.is_some()
+            || self.repo.is_some()
+            || self.authors.is_some()
+            || self.year.is_some()
+            || self.venue.is_some()
+            || self.url.is_some()
+    }
+
+    pub fn is_field_dirty(&self, field: KbMetaField) -> bool {
+        match field {
+            KbMetaField::Title => self.title.is_some(),
+            KbMetaField::Status => self.doc_status.is_some() || self.reading_status.is_some(),
+            KbMetaField::Kind => self.kind.is_some(),
+            KbMetaField::Topics => self.topics.is_some(),
+            KbMetaField::Tags => self.tags.is_some(),
+            KbMetaField::Repo => self.repo.is_some(),
+            KbMetaField::Authors => self.authors.is_some(),
+            KbMetaField::Year => self.year.is_some(),
+            KbMetaField::Venue => self.venue.is_some(),
+            KbMetaField::Url => self.url.is_some(),
+        }
+    }
+
+    /// Overlay staged draft values onto a cloned `KbEntry` for live preview before saving.
+    pub fn apply_to_entry(&self, base: &KbEntry) -> KbEntry {
+        let mut out = base.clone();
+        match &mut out {
+            KbEntry::Doc(d) => {
+                if let Some(ref t) = self.title {
+                    d.title = t.clone();
+                }
+                if let Some(st) = self.doc_status {
+                    d.status = st;
+                }
+                if let Some(ref k) = self.kind {
+                    d.kind = k.clone();
+                }
+                if let Some(ref topics) = self.topics {
+                    d.topics = topics.clone();
+                }
+                if let Some(ref tags) = self.tags {
+                    d.tags = tags.clone();
+                }
+                if let Some(ref r) = self.repo {
+                    d.repo = r.clone();
+                }
+            }
+            KbEntry::Source(s) => {
+                if let Some(ref t) = self.title {
+                    s.title = t.clone();
+                }
+                if let Some(st) = self.reading_status {
+                    s.status = st;
+                }
+                if let Some(ref topics) = self.topics {
+                    s.topics = topics.clone();
+                }
+                if let Some(ref tags) = self.tags {
+                    s.tags = tags.clone();
+                }
+                if let Some(ref a) = self.authors {
+                    s.authors = a.clone();
+                }
+                if let Some(y) = self.year {
+                    s.year = y;
+                }
+                if let Some(ref v) = self.venue {
+                    s.venue = v.clone();
+                }
+                if let Some(ref u) = self.url {
+                    s.url = u.clone();
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum InspectorDraft {
+    Task(TaskInspectorDraft),
+    Kb(KbInspectorDraft),
+}
+
+impl InspectorDraft {
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            InspectorDraft::Task(d) => d.is_dirty(),
+            InspectorDraft::Kb(d) => d.is_dirty(),
+        }
     }
 }
 
@@ -649,12 +954,36 @@ pub struct InspectorState {
     pub field_idx: usize,
     /// Inline text draft while in `Focus::InspectorFieldEdit`.
     pub editor: CaptureState,
+    /// Active dropdown picker while in `Focus::InspectorDropdown`.
+    pub dropdown: Option<InspectorDropdown>,
+    /// Staged unsaved edits across fields until the user explicitly saves (`Ctrl-S`).
+    pub draft: Option<InspectorDraft>,
     /// Live validation preview (e.g. parsed date span or next 2 repeats).
     pub live_hint: Option<String>,
     /// Inline validation error shown directly beneath the active field.
     pub field_error: Option<String>,
     /// Timestamp of the last inline field save (for 1.5s `✓ saved` badge).
     pub saved_flash: Option<Instant>,
+}
+
+impl InspectorState {
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.draft.as_ref().is_some_and(InspectorDraft::is_dirty)
+    }
+
+    pub fn task_draft_for(&self, id: &str) -> Option<&TaskInspectorDraft> {
+        match &self.draft {
+            Some(InspectorDraft::Task(d)) if d.item_id == id => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn kb_draft_for(&self, path: &str) -> Option<&KbInspectorDraft> {
+        match &self.draft {
+            Some(InspectorDraft::Kb(d)) if d.path == path => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// Severity of an ephemeral status-bar toast.
@@ -700,6 +1029,12 @@ pub enum NowRow {
     },
 }
 
+/// Return the Sunday on or before `date` (for Sun–Sat calendar weeks).
+pub fn sunday_of_week(date: NaiveDate) -> NaiveDate {
+    let lead = i64::from(date.weekday().num_days_from_sunday());
+    date - chrono::TimeDelta::days(lead)
+}
+
 /// Interactive state for Plane 1 (`Tasks`).
 #[derive(Debug, Clone)]
 pub struct TasksState {
@@ -719,8 +1054,12 @@ pub struct TasksState {
     pub tree_scroll: usize,
     pub now_scroll: usize,
     pub undated_folded: bool,
-    /// Calendar cursor date (determines visible month and selected day).
+    /// Calendar cursor date (selected day).
     pub cal_date: NaiveDate,
+    /// Sunday starting the top visible week row in the rolling calendar grid.
+    pub cal_top_week: NaiveDate,
+    /// Number of week rows currently displayed in the calendar viewport.
+    pub cal_visible_weeks: usize,
     pub cal_agenda_idx: usize,
     /// Board state.
     pub board_col: usize,
@@ -739,6 +1078,7 @@ pub struct TasksState {
 impl Default for TasksState {
     fn default() -> Self {
         let today = Local::now().date_naive();
+        let top_week = sunday_of_week(today) - chrono::TimeDelta::days(7);
         Self {
             view: TasksView::Tree,
             zoom_root: None,
@@ -751,6 +1091,8 @@ impl Default for TasksState {
             now_scroll: 0,
             undated_folded: true,
             cal_date: today,
+            cal_top_week: top_week,
+            cal_visible_weeks: 6,
             cal_agenda_idx: 0,
             board_col: 0,
             board_row: 0,
@@ -773,6 +1115,19 @@ impl TasksState {
 
     pub fn cal_month(&self) -> u32 {
         self.cal_date.month()
+    }
+
+    /// Scroll `cal_top_week` by whole weeks only as needed to keep `cal_date` visible.
+    pub fn ensure_cal_date_visible(&mut self) {
+        let weeks = self.cal_visible_weeks.max(1) as i64;
+        let first = sunday_of_week(self.cal_top_week);
+        self.cal_top_week = first;
+        let last = first + chrono::TimeDelta::days(weeks * 7 - 1);
+        if self.cal_date < first {
+            self.cal_top_week = sunday_of_week(self.cal_date);
+        } else if self.cal_date > last {
+            self.cal_top_week = sunday_of_week(self.cal_date) - chrono::TimeDelta::days((weeks - 1) * 7);
+        }
     }
 }
 
@@ -920,6 +1275,7 @@ pub enum HitTarget {
     BoardCard { col: usize, row: usize },
     HistoryCommit { idx: usize },
     InspectorField { idx: usize },
+    DropdownOption { idx: usize },
     KbScopeRow { idx: usize, on_chevron: bool },
     KbEntryRow { path: String },
     KbConnectionRow { idx: usize },

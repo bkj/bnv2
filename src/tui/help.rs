@@ -52,9 +52,10 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         key_line("? / q", "Toggle help / Quit (Ctrl-c force quit)", theme),
         Line::default(),
         section_header("Tasks Mode (1 Tree · 2 Now · 3 Cal · 4 Board · 5 Hist)", theme),
-        key_line("j k  h l", "Move selection · fold/unfold · Board cols · Cal days", theme),
+        key_line("j k / ↑ ↓", "Navigate rows (Tree·Now·Cal·Hist) / cards (Board)", theme),
+        key_line("h l / ← →", "Fold / unfold branches (Tree) · cols (Board) · days (Cal)", theme),
         key_line("Space", "Toggle fold on branch or Now `No date` bucket", theme),
-        key_line("z / Enter", "Zoom (hoist) container / Focus Inspector on leaf", theme),
+        key_line("z / Enter", "Zoom container / Edit leaf directly in Inspector", theme),
         key_line("Bksp Z 0", "Zoom out 1 level / Zoom all the way to Everything", theme),
         key_line("n / N", "New task (or Cal day / Board col) / New child task", theme),
         key_line("i / e / E", "Toggle Inspector / Inline edit / Desc in $EDITOR", theme),
@@ -64,7 +65,7 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         key_line("J / K", "Reorder sibling down / up (Tree)", theme),
         key_line("< / >", "Move card to previous / next column (Board)", theme),
         key_line("[ ] { } t", "Calendar prev/next month, year, jump to Today", theme),
-        key_line("a / f", "Show done (`.` alias) / Focus-only (Hist: plane)", theme),
+        key_line("a / f", "Toggle show closed (`.` alias) / Toggle only focus (Hist: plane)", theme),
         key_line("o / w", "Open link or KB ref / Open or create KB doc", theme),
         key_line("D / r", "Delete (confirms on branches) / Restore rev (Hist)", theme),
     ];
@@ -72,10 +73,10 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
     let mut right_lines = vec![
         section_header("Inline Inspector (zero-modal editing with e)", theme),
         key_line("j k / Tab", "Move between editable fields", theme),
-        key_line("← → Space", "Cycle enum or toggle field (saves immediately)", theme),
-        key_line("Enter", "Enter text edit or save current field", theme),
-        key_line("Ctrl-S", "Save & exit Edit Mode back to list", theme),
-        key_line("Esc", "Revert field draft / Exit Edit Mode", theme),
+        key_line("Enter/Space", "Open dropdown picker, toggle, or edit text (stages draft)", theme),
+        key_line("j k + Enter", "Stage option inside dropdown (Esc closes dropdown)", theme),
+        key_line("Ctrl-S / s", "Save all staged edits in one commit & exit Edit Mode", theme),
+        key_line("Esc", "Discard prompt if unsaved / Exit Edit Mode", theme),
         Line::default(),
         section_header("KB Mode (Scopes · Entries · Preview & Connections)", theme),
         key_line("h / l", "Focus Scopes / Entries / Preview (`[` drawer <100w)", theme),
@@ -128,6 +129,13 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         Span::styled("high   ", theme.text()),
         Span::styled("↓ ", theme.dim()),
         Span::styled("low   ", theme.text()),
+        Span::styled(
+            "⊘ ",
+            Style::default()
+                .fg(theme.alarm)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("blocked   ", theme.text()),
         Span::styled("↻ ", theme.muted()),
         Span::styled("repeats", theme.text()),
     ]));
@@ -140,7 +148,7 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         ),
         Span::styled("KB link  │  ", theme.text()),
         Span::styled("KB: ", theme.muted()),
-        Span::styled("○ planned/unread · ◐ active/reading · ◌ pending · ✓ done/read · · parked/archived · ◇ note", theme.dim()),
+        Span::styled("○ todo/unread · ◐ active/reading · ◌ waiting · ✓ done/read · × archived · ◇ note", theme.dim()),
     ]));
 
     if inner.width >= 70 {

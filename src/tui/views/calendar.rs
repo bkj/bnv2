@@ -21,7 +21,37 @@ use crate::tui::views::{
     render_scrollbar, truncate_width,
 };
 
-const WEEKDAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+fn month_abbr_upper(month: u32) -> &'static str {
+    match month {
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        12 => "DEC",
+        _ => "???",
+    }
+}
+
+fn format_visible_months_title(start: NaiveDate, end: NaiveDate) -> String {
+    let sm = month_abbr_upper(start.month());
+    let em = month_abbr_upper(end.month());
+    if start.year() == end.year() && start.month() == end.month() {
+        format!("{sm} {}", start.year())
+    } else if start.year() == end.year() {
+        format!("{sm} – {em} {}", start.year())
+    } else {
+        format!("{sm} {} – {em} {}", start.year(), end.year())
+    }
+}
 
 /// Return filtered and sorted calendar entries for a single day (`timed` items first, then `all-day`).
 pub fn day_entries_for(snap: &Snapshot, tasks: &TasksState, date: NaiveDate) -> Vec<CalendarEntry> {
@@ -147,13 +177,15 @@ fn filtered_calendar_range(
     cal
 }
 
-/// Render the 7-column Mon–Sun month calendar grid for `(tasks.cal_year(), tasks.cal_month())`.
+/// Render the 7-column Sun–Sat continuous week-rolling calendar grid with alternating
+/// month shading, stair-stepped month boundary indicators, hatched weekends, and 3-letter
+/// uppercase month labels (`JAN`, `FEB`, `MAR`, ...).
 #[allow(clippy::too_many_arguments)]
 pub fn render_calendar_grid(
     frame: &mut Frame,
     area: Rect,
     snap: &Snapshot,
-    tasks: &TasksState,
+    tasks: &mut TasksState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -164,11 +196,15 @@ pub fn render_calendar_grid(
     regions.push(area, HitTarget::Pane(Focus::CalendarGrid));
 
     let focused = focus == Focus::CalendarGrid;
-    let year = tasks.cal_year();
-    let month = tasks.cal_month();
-    let first_of_month =
-        NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(tasks.cal_date);
-    let month_title = format!("{} {}", first_of_month.format("%B"), year);
+    // Choose 6 weeks on normal terminals, 5 weeks on compact heights so each row stays legible.
+    let inner_h_est = area.height.saturating_sub(3);
+    let num_weeks: usize = if inner_h_est >= 18 { 6 } else { 5 };
+    tasks.cal_visible_weeks = num_weeks;
+    tasks.ensure_cal_date_visible();
+
+    let grid_start = tasks.cal_top_week;
+    let grid_end = grid_start + TimeDelta::days((num_weeks * 7 - 1) as i64);
+    let month_title = format_visible_months_title(grid_start, grid_end);
 
     let title_line = if area.width >= 48 {
         Line::from(vec![
@@ -182,7 +218,7 @@ pub fn render_calendar_grid(
                     theme.muted()
                 },
             ),
-            Span::styled(" [ prev · t today · ] next ", theme.dim()),
+            Span::styled(" ↑/↓ week · [ prev · t today · ] next ", theme.dim()),
         ])
     } else {
         pane_title(month_title, focused, theme)
@@ -196,17 +232,10 @@ pub fn render_calendar_grid(
         return;
     }
 
-    let lead = i64::from(first_of_month.weekday().num_days_from_monday());
-    let grid_start = first_of_month - TimeDelta::days(lead);
-    let last_of_month = dates::add_months(first_of_month, 1) - TimeDelta::days(1);
-    let span_days = (last_of_month - grid_start).num_days() + 1;
-    let num_weeks = (((span_days + 6) / 7).clamp(5, 6)) as usize;
-    let grid_end = grid_start + TimeDelta::days((num_weeks * 7 - 1) as i64);
-
-    // Fetch entire visible span once!
+    // Fetch entire visible rolling span once!
     let cal = filtered_calendar_range(snap, tasks, grid_start, grid_end);
 
-    // Row 0: Weekday header; remaining rows: week grid.
+    // Row 0: Weekday header (`Sun` .. `Sat`); remaining rows: continuous week rows.
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -223,12 +252,17 @@ pub fn render_calendar_grid(
         if cell.width == 0 {
             continue;
         }
+        let is_weekend = dow == 0 || dow == 6;
         let text = if cell.width >= 4 {
             format!(" {label}")
         } else {
             truncate_width(label, cell.width as usize)
         };
-        let st = if dow >= 5 { theme.dim() } else { theme.muted() };
+        let st = if is_weekend {
+            theme.dim()
+        } else {
+            theme.muted()
+        };
         frame.render_widget(Paragraph::new(Span::styled(text, st)), cell);
     }
 
@@ -238,6 +272,7 @@ pub fn render_calendar_grid(
         .split(v_chunks[1]);
 
     let today = snap.today();
+    let active_month = (tasks.cal_year(), tasks.cal_month());
 
     for week in 0..num_weeks {
         let row_rect = week_rows[week];
@@ -258,59 +293,104 @@ pub fn render_calendar_grid(
             let date = grid_start + TimeDelta::days(offset);
             regions.push(cell, HitTarget::CalendarCell { date });
 
-            let in_month = date.month() == month;
+            let is_weekend = dow == 0 || dow == 6;
             let is_today = date == today;
             let is_selected = date == tasks.cal_date;
+            let is_active_month = (date.year(), date.month()) == active_month;
+            let alt_month = ((date.year() * 12 + date.month() as i32) & 1) != 0;
+            let prev_week_date = date - TimeDelta::days(7);
+            let month_changed_above = week > 0 && prev_week_date.month() != date.month();
+            let month_changed_left = dow > 0 && date.day() == 1;
+            let show_top_rule = month_changed_above && cell.height >= 3;
+
             let entries = cal.get(&date).map(Vec::as_slice).unwrap_or(&[]);
 
-            let cell_bg = if is_selected {
+            let base_bg_color = if is_selected {
                 if focused {
-                    Some(theme.selection)
+                    theme.selection
                 } else {
-                    Some(theme.selection_inactive)
+                    theme.selection_inactive
                 }
+            } else if alt_month {
+                theme.panel
             } else {
-                None
+                theme.bg
             };
-            let bg_style = cell_bg.map(|c| Style::default().bg(c)).unwrap_or_default();
+            let bg_style = Style::default().bg(base_bg_color);
+            let hatch_style = Style::default().fg(theme.border).bg(base_bg_color);
+            let boundary_style = Style::default().fg(theme.fg_muted).bg(base_bg_color);
 
             let has_sep = dow > 0 && cell.width >= 5;
             let content_w = (cell.width as usize).saturating_sub(usize::from(has_sep));
-            let sep_span = || {
-                Span::styled(
-                    "│",
-                    Style::default().fg(theme.border),
-                )
+            let sep_span = |top_corner: bool| -> Span<'static> {
+                if month_changed_left {
+                    Span::styled(if top_corner { "┏" } else { "┃" }, boundary_style)
+                } else if top_corner {
+                    Span::styled("━", boundary_style)
+                } else {
+                    Span::styled("│", Style::default().fg(theme.border).bg(base_bg_color))
+                }
+            };
+            let fill_empty = |n: usize| -> Span<'static> {
+                if n == 0 {
+                    Span::styled("", bg_style)
+                } else if is_weekend && !is_selected {
+                    Span::styled("░".repeat(n), hatch_style)
+                } else {
+                    Span::styled(" ".repeat(n), bg_style)
+                }
             };
 
             let mut lines: Vec<Line<'static>> = Vec::with_capacity(cell.height as usize);
 
-            // Line 0: day number (+ compact dots if cell height == 1)
-            let day_num = format!("{:>2}", date.day());
+            // Optional stair-stepped month boundary indicator line across top of new month's first week.
+            if show_top_rule {
+                let mut rule_spans = Vec::new();
+                if has_sep {
+                    rule_spans.push(sep_span(true));
+                }
+                rule_spans.push(Span::styled("━".repeat(content_w), boundary_style));
+                lines.push(Line::from(rule_spans));
+            }
+
+            // Day header line: show bold 3-letter month (`JAN 1`) on the 1st of every month
+            // and on the top-left corner cell so the visible months are unmistakable.
+            let show_month_badge = date.day() == 1 || (week == 0 && dow == 0);
+            let day_label = if show_month_badge && content_w >= 6 {
+                format!("{} {:>2}", month_abbr_upper(date.month()), date.day())
+            } else {
+                format!("{:>2}", date.day())
+            };
             let day_style = if is_today {
                 theme.tab_active()
             } else if is_selected {
                 theme.bold().patch(bg_style)
-            } else if !in_month {
-                theme.dim().patch(bg_style)
-            } else {
+            } else if show_month_badge {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(bg_style)
+            } else if is_active_month {
                 theme.text().patch(bg_style)
+            } else {
+                theme.muted().patch(bg_style)
             };
 
+            let remaining_h = (cell.height as usize).saturating_sub(lines.len());
             let mut hdr_spans: Vec<Span<'static>> = Vec::new();
             if has_sep {
-                hdr_spans.push(sep_span());
+                hdr_spans.push(sep_span(false));
             }
             let mut hdr_used = 0usize;
             if content_w >= 3 {
                 hdr_spans.push(Span::styled(" ", bg_style));
                 hdr_used += 1;
             }
-            let num_text = truncate_width(&day_num, content_w.saturating_sub(hdr_used));
+            let num_text = truncate_width(&day_label, content_w.saturating_sub(hdr_used));
             hdr_used += num_text.width();
             hdr_spans.push(Span::styled(num_text, day_style));
 
-            if cell.height == 1 && !entries.is_empty() && hdr_used + 1 < content_w {
+            if remaining_h == 1 && !entries.is_empty() && hdr_used + 1 < content_w {
                 hdr_spans.push(Span::styled(" ", bg_style));
                 hdr_used += 1;
                 for entry in entries {
@@ -321,16 +401,22 @@ pub fn render_calendar_grid(
                     hdr_spans.push(Span::styled("●", Style::default().fg(color).patch(bg_style)));
                     hdr_used += 1;
                 }
-            } else if cell.height > 1 && is_selected && hdr_used < content_w {
-                hdr_spans.push(Span::styled(
-                    " ".repeat(content_w.saturating_sub(hdr_used)),
-                    bg_style,
-                ));
+            }
+            if hdr_used < content_w {
+                if is_weekend && !is_selected && content_w.saturating_sub(hdr_used) >= 2 {
+                    hdr_spans.push(Span::styled(" ", bg_style));
+                    hdr_spans.push(fill_empty(content_w.saturating_sub(hdr_used + 1)));
+                } else {
+                    hdr_spans.push(Span::styled(
+                        " ".repeat(content_w.saturating_sub(hdr_used)),
+                        bg_style,
+                    ));
+                }
             }
             lines.push(Line::from(hdr_spans));
 
-            // Subsequent lines: item indicators (up to cell.height - 1)
-            let slots = (cell.height as usize).saturating_sub(1);
+            // Subsequent lines: item indicators (up to remaining height)
+            let slots = (cell.height as usize).saturating_sub(lines.len());
             if slots > 0 {
                 let overflow = entries.len().saturating_sub(slots);
                 let show_count = if overflow > 0 {
@@ -342,7 +428,7 @@ pub fn render_calendar_grid(
                 for slot_idx in 0..slots {
                     let mut row_spans: Vec<Span<'static>> = Vec::new();
                     if has_sep {
-                        row_spans.push(sep_span());
+                        row_spans.push(sep_span(false));
                     }
                     if slot_idx < show_count {
                         let entry = &entries[slot_idx];
@@ -366,7 +452,7 @@ pub fn render_calendar_grid(
                         } else if item.is_some_and(|i| {
                             matches!(snap.effective_type(i).role, Role::Group | Role::Track)
                         }) {
-                            "▪"
+                            "◆"
                         } else {
                             "●"
                         };
@@ -379,8 +465,8 @@ pub fn render_calendar_grid(
 
                         let title_style = if item.is_some_and(|i| !snap.is_live(i)) {
                             theme.dim().add_modifier(Modifier::CROSSED_OUT).patch(bg_style)
-                        } else if !in_month {
-                            theme.dim().patch(bg_style)
+                        } else if !is_active_month {
+                            theme.muted().patch(bg_style)
                         } else {
                             theme.text().patch(bg_style)
                         };
@@ -402,13 +488,10 @@ pub fn render_calendar_grid(
                         let used = lbl.width();
                         row_spans.push(Span::styled(lbl, theme.muted().patch(bg_style)));
                         if used < content_w {
-                            row_spans.push(Span::styled(
-                                " ".repeat(content_w.saturating_sub(used)),
-                                bg_style,
-                            ));
+                            row_spans.push(fill_empty(content_w.saturating_sub(used)));
                         }
-                    } else if is_selected {
-                        row_spans.push(Span::styled(" ".repeat(content_w), bg_style));
+                    } else {
+                        row_spans.push(fill_empty(content_w));
                     }
                     lines.push(Line::from(row_spans));
                 }
@@ -467,9 +550,9 @@ pub fn render_calendar_agenda(
     }
 
     let day_heading = format!(
-        "{}, {} {}",
+        "{}, {} {:02}",
         tasks.cal_date.format("%a"),
-        tasks.cal_date.format("%b"),
+        month_abbr_upper(tasks.cal_date.month()),
         tasks.cal_date.day()
     );
     let count_noun = if entries.len() == 1 { "item" } else { "items" };
@@ -739,7 +822,7 @@ mod tests {
                         frame,
                         frame.area(),
                         &snap,
-                        &tasks,
+                        &mut tasks,
                         Focus::CalendarGrid,
                         &theme,
                         &mut regions,

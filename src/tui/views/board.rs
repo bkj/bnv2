@@ -439,8 +439,8 @@ mod tests {
         let snap = Snapshot::new(
             vec![
                 make_item("t1", "Open work", "todo"),
-                make_item("t2", "Active work", "doing"),
-                make_item("t3", "Dropped work", "dropped"),
+                make_item("t2", "Active work", "active"),
+                make_item("t3", "Archived work", "archived"),
             ],
             cfg,
             now,
@@ -448,12 +448,12 @@ mod tests {
         let mut tasks = TasksState::default();
         let cols = board_columns(&snap, &tasks);
         assert_eq!(cols.len(), 4);
-        assert!(!cols.iter().any(|(name, _)| name == "dropped"));
+        assert!(!cols.iter().any(|(name, _)| name == "archived"));
 
         tasks.show_closed = true;
         let cols_all = board_columns(&snap, &tasks);
         assert_eq!(cols_all.len(), 5);
-        assert!(cols_all.iter().any(|(name, _)| name == "dropped"));
+        assert!(cols_all.iter().any(|(name, _)| name == "archived"));
     }
 
     #[test]
@@ -463,7 +463,7 @@ mod tests {
         let snap = Snapshot::new(
             vec![
                 make_item("t1", "Card one", "todo"),
-                make_item("t2", "Card two", "doing"),
+                make_item("t2", "Card two", "active"),
             ],
             cfg,
             now,

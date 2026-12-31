@@ -103,7 +103,7 @@ pub struct KbNoteArgs {
     /// Target scope folder (e.g. scify/legibility)
     #[arg(short = 's', long, value_name = "SCOPE")]
     pub scope: Option<String>,
-    /// Active work document status: planned, active, pending, done, parked
+    /// Active work document status: todo, active, waiting, done, archived
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
     /// Optional document kind (e.g. thread, experiment, plan, brief)
@@ -151,13 +151,13 @@ pub struct KbLsArgs {
     /// Show only Markdown notes/docs (exclude sources)
     #[arg(long)]
     pub notes: bool,
-    /// Show only live active work docs (planned, active, pending)
+    /// Show only live work docs (todo, active, waiting)
     #[arg(long)]
     pub active: bool,
-    /// Filter docs by status: planned, active, pending, done, parked
+    /// Filter docs by status: todo, active, waiting, done, archived
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
-    /// Filter sources by reading status: inbox, unread, reading, read, archived
+    /// Filter sources by reading status: unread, reading, read, archived
     #[arg(long, value_name = "READING")]
     pub reading: Option<String>,
     /// Filter by kind (e.g. paper, web, tweet, experiment, brief)
@@ -230,7 +230,7 @@ pub struct KbTodoArgs {
 pub struct KbStatusArgs {
     /// KB path, slug, scope, or title
     pub reference: String,
-    /// New status (source: inbox|unread|reading|read|archived; doc: planned|active|pending|done|parked|none)
+    /// New status (source: unread|reading|read|archived; doc: todo|active|waiting|done|archived|none)
     pub status: String,
 }
 
@@ -949,7 +949,7 @@ mod tests {
                 &ctx,
                 &KbStatusArgs {
                     reference: "ablation-log".into(),
-                    status: "pending".into(),
+                    status: "waiting".into(),
                 }
             )
             .unwrap(),

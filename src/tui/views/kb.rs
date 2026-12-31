@@ -30,11 +30,11 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
-use super::inspector::{kb_meta_card_height, render_kb_meta_card};
+use super::inspector::{kb_meta_card_height, render_inspector_dropdown, render_kb_meta_card};
 use super::{pane_block, truncate_width};
 
 /// Build the flattened list of rows for the Left KB Scopes pane:
-/// 4 virtual lenses (`All`, `Active Work`, `Sources`, `Inbox/Unread`), a `Divider`,
+/// 4 virtual lenses (`All`, `Active Work`, `Sources`, `Unread`), a `Divider`,
 /// and the hierarchical `/`-delimited scope tree honoring `folded`.
 pub fn build_scope_rows(
     scopes: &[ScopeSummary],
@@ -309,7 +309,7 @@ pub fn render_kb_scopes(
                     KbLens::All => "All",
                     KbLens::Active => "Active Work",
                     KbLens::Sources => "Sources",
-                    KbLens::Unread => "Inbox/Unread",
+                    KbLens::Unread => "Unread",
                 };
 
                 let count_str = count.to_string();
@@ -1343,6 +1343,20 @@ pub fn render_kb_preview(
         };
         render_connections_footer(frame, conn_area, kb, focus, theme, regions);
     }
+
+    if focus == Focus::InspectorDropdown {
+        if let Some(ref dd) = inspector.dropdown {
+            render_inspector_dropdown(
+                frame,
+                inner,
+                inner.x.saturating_add(9),
+                inner.y.saturating_add(inspector.field_idx as u16),
+                dd,
+                theme,
+                regions,
+            );
+        }
+    }
 }
 
 fn render_preview_body(
@@ -2251,17 +2265,17 @@ fn render_pinned_tasks(
 fn doc_dot(status: Option<DocStatus>, theme: &Theme) -> (&'static str, Color) {
     match status {
         Some(st @ DocStatus::Active) => (st.mark(), theme.accent),
-        Some(st @ DocStatus::Planned) => (st.mark(), theme.fg_muted),
-        Some(st @ DocStatus::Pending) => (st.mark(), theme.warn),
+        Some(st @ DocStatus::Todo) => (st.mark(), theme.fg_muted),
+        Some(st @ DocStatus::Waiting) => (st.mark(), theme.warn),
         Some(st @ DocStatus::Done) => (st.mark(), theme.ok),
-        Some(st @ DocStatus::Parked) => (st.mark(), theme.fg_dim),
+        Some(st @ DocStatus::Archived) => (st.mark(), theme.fg_dim),
         None => (crate::kb::model::PLAIN_NOTE_MARK, theme.fg_dim),
     }
 }
 
 fn reading_dot(status: ReadingStatus, theme: &Theme) -> (&'static str, Color) {
     let color = match status {
-        ReadingStatus::Inbox | ReadingStatus::Unread => theme.fg_muted,
+        ReadingStatus::Unread => theme.fg_muted,
         ReadingStatus::Reading => theme.accent,
         ReadingStatus::Read => theme.ok,
         ReadingStatus::Archived => theme.fg_dim,
@@ -2521,7 +2535,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(rendered.contains("Inbox/Unread"));
+        assert!(rendered.contains("Unread"));
         assert!(rendered.contains("[arXiv]"));
         assert!(rendered.contains("No personal notes yet"));
         assert!(rendered.contains("Connections"));
