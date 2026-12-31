@@ -54,6 +54,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Show item IDs in human-readable CLI views (always included in --json)
+    #[arg(long, global = true)]
+    pub ids: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -161,7 +165,7 @@ where
             continue;
         }
         let s = arg.to_string_lossy();
-        if s == "--json" {
+        if s == "--json" || s == "--ids" {
             hoisted.push(arg.clone());
             i += 1;
         } else if s.starts_with("--home=") || s.starts_with("--as=") {
@@ -230,6 +234,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         explicit_home,
         actor: cli.actor,
         json: cli.json,
+        show_ids: cli.ids,
     };
 
     match cli.command {

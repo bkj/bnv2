@@ -66,7 +66,7 @@ Because Plane 1 and Plane 2 commits carry separate `Bn-Plane` trailers, **`bn un
 
 ## CLI Cheatsheet
 
-Every command accepts global flags `--home <PATH>`, `--as <ACTOR>`, and `--json` (machine-readable stdout; on error emits `{"error": "...", "candidates": [...]}` with exit code `1`).
+Every command accepts global flags `--home <PATH>`, `--as <ACTOR>`, `--ids` (show item IDs in human views), and `--json` (machine-readable stdout; on error emits `{"error": "...", "candidates": [...]}` with exit code `1`).
 
 ### Plane 1 — Tasks
 

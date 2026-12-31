@@ -325,21 +325,44 @@ impl Bridge {
         let live_items: Vec<&Item> = snap.items().iter().filter(|i| snap.is_live(i)).collect();
 
         // Pass 1: exact normalized kb_ref OR scope-index match on live containers, deepest first.
+        // When multiple containers match (e.g. a Project and a child Milestone both referencing
+        // `scify`), deterministically prefer non-milestone containers that have children and sit
+        // higher in the tree.
         for cand in &candidates {
             let cand_folded = fold(cand);
             let cand_scope = fold(&normalize_kb_scope(cand));
-            if let Some(place) = live_items.iter().copied().find(|item| {
-                snap.is_place(item)
-                    && item.kb_ref.as_deref().is_some_and(|r| {
-                        let norm = fold(&normalize_ref_for_match(r));
-                        let norm_no_ext = norm.strip_suffix(".md").unwrap_or(&norm);
-                        let scope = fold(&normalize_kb_scope(r));
-                        norm == cand_folded
-                            || norm_no_ext == cand_folded
-                            || (!cand_scope.is_empty() && scope == cand_scope && !is_specific_doc_path(&normalize_ref_for_match(r)))
-                    })
-            }) {
-                return Some(place.id.clone());
+            let mut matching: Vec<&Item> = live_items
+                .iter()
+                .copied()
+                .filter(|item| {
+                    snap.is_place(item)
+                        && item.kb_ref.as_deref().is_some_and(|r| {
+                            let norm = fold(&normalize_ref_for_match(r));
+                            let norm_no_ext = norm.strip_suffix(".md").unwrap_or(&norm);
+                            let scope = fold(&normalize_kb_scope(r));
+                            norm == cand_folded
+                                || norm_no_ext == cand_folded
+                                || (!cand_scope.is_empty()
+                                    && scope == cand_scope
+                                    && !is_specific_doc_path(&normalize_ref_for_match(r)))
+                        })
+                })
+                .collect();
+            if !matching.is_empty() {
+                matching.sort_by(|a, b| {
+                    let a_is_milestone = a.item_type == "milestone";
+                    let b_is_milestone = b.item_type == "milestone";
+                    let a_empty = snap.children(Some(&a.id)).is_empty();
+                    let b_empty = snap.children(Some(&b.id)).is_empty();
+                    let a_depth = snap.ancestors(&a.id).len();
+                    let b_depth = snap.ancestors(&b.id).len();
+                    a_is_milestone
+                        .cmp(&b_is_milestone)
+                        .then_with(|| a_empty.cmp(&b_empty))
+                        .then_with(|| a_depth.cmp(&b_depth))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                return Some(matching[0].id.clone());
             }
         }
 

@@ -207,92 +207,110 @@ pub fn render_now(
                 let mut left_w = 0usize;
 
                 let (bar, bar_style) = if is_selected && focused {
-                    ("▎ ", Style::default().fg(theme.accent).bg(row_bg))
+                    ("▎", Style::default().fg(theme.accent).bg(row_bg))
                 } else if is_selected {
-                    ("▏ ", Style::default().fg(theme.fg_dim).bg(row_bg))
+                    ("▏", Style::default().fg(theme.fg_dim).bg(row_bg))
                 } else {
-                    ("  ", base_bg)
+                    (" ", base_bg)
                 };
                 spans.push(Span::styled(bar, bar_style));
-                left_w += 2;
+                left_w += 1;
+
+                // Fixed far-left signal gutter (Option A: ★, !/↓, ⊘)
+                let wide_gutter = width >= 76;
+                if width >= 26 {
+                    let focus_span = if item.focus {
+                        Span::styled(
+                            "★",
+                            Style::default()
+                                .fg(theme.star)
+                                .add_modifier(Modifier::BOLD)
+                                .patch(base_bg),
+                        )
+                    } else {
+                        Span::styled(" ", base_bg)
+                    };
+                    let prio_span = match item.priority {
+                        Priority::High => Span::styled(
+                            "!",
+                            Style::default()
+                                .fg(theme.alarm)
+                                .add_modifier(Modifier::BOLD)
+                                .patch(base_bg),
+                        ),
+                        Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
+                        Priority::Normal => Span::styled(" ", base_bg),
+                    };
+                    let blk_span = if snap.is_blocked(item) {
+                        Span::styled("⊘", Style::default().fg(theme.alarm).patch(base_bg))
+                    } else {
+                        Span::styled(" ", base_bg)
+                    };
+                    spans.push(focus_span);
+                    if wide_gutter {
+                        spans.push(Span::styled(" ", base_bg));
+                    }
+                    spans.push(prio_span);
+                    if wide_gutter {
+                        spans.push(Span::styled(" ", base_bg));
+                    }
+                    spans.push(blk_span);
+                    spans.push(Span::styled(" ", base_bg));
+                    left_w += if wide_gutter { 6 } else { 4 };
+                }
 
                 let mark = format!("{} ", snap.mark(item));
                 left_w += mark.width();
                 spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
 
-                // Inline badges
-                let mut badge_spans: Vec<Span<'static>> = Vec::new();
-                let mut badge_w = 0usize;
-                if item.focus {
-                    badge_spans.push(Span::styled(
-                        " ★",
-                        Style::default()
-                            .fg(theme.star)
-                            .add_modifier(Modifier::BOLD)
-                            .patch(base_bg),
-                    ));
-                    badge_w += 2;
-                }
-                match item.priority {
-                    Priority::High => {
-                        badge_spans.push(Span::styled(
-                            " !",
-                            Style::default()
-                                .fg(theme.alarm)
-                                .add_modifier(Modifier::BOLD)
-                                .patch(base_bg),
-                        ));
-                        badge_w += 2;
-                    }
-                    Priority::Low => {
-                        badge_spans.push(Span::styled(" ↓", theme.dim().patch(base_bg)));
-                        badge_w += 2;
-                    }
-                    Priority::Normal => {}
-                }
-                if snap.is_blocked(item) {
-                    badge_spans.push(Span::styled(
-                        " ⊘",
-                        Style::default().fg(theme.alarm).patch(base_bg),
-                    ));
-                    badge_w += 2;
-                }
-                if item.kb_ref.is_some() {
-                    badge_spans.push(Span::styled(
-                        " ≡",
-                        Style::default().fg(theme.kb_badge).patch(base_bg),
-                    ));
-                    badge_w += 2;
-                }
-                if item.repeat.is_some() {
-                    badge_spans.push(Span::styled(" ↻", theme.muted().patch(base_bg)));
-                    badge_w += 2;
-                }
-
-                // Right-aligned date
+                // Right-aligned tabular metadata: optional path + indicators (`≡`/`↻`) + date
                 let mut right_spans: Vec<Span<'static>> = Vec::new();
                 let mut right_w = 0usize;
-                if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
-                    let s = format!(" {when_text} ");
-                    right_w = s.width();
-                    right_spans.push(Span::styled(s, when_style.patch(base_bg)));
+
+                let ancestors = snap.path_titles(&item.id);
+                if width >= 66 {
+                    let crumb_col_w = 16usize;
+                    let joined = ancestors.join(" › ");
+                    let trunc = truncate_width(&joined, crumb_col_w);
+                    let pad_c = crumb_col_w.saturating_sub(trunc.width());
+                    right_spans.push(Span::styled(trunc, theme.dim().patch(base_bg)));
+                    right_spans.push(Span::styled(" ".repeat(pad_c + 2), base_bg));
+                    right_w += crumb_col_w + 2;
                 }
 
-                // Ancestor path pill (only when ample width)
-                let ancestors = snap.path_titles(&item.id);
-                let crumb_str = if !ancestors.is_empty() && width >= 54 {
-                    let joined = ancestors.join(" › ");
-                    format!("  {}", truncate_width(&joined, 22))
+                let kb_span = if item.kb_ref.is_some() {
+                    Span::styled("≡", Style::default().fg(theme.kb_badge).patch(base_bg))
                 } else {
-                    String::new()
+                    Span::styled(" ", base_bg)
                 };
+                let rep_span = if item.repeat.is_some() {
+                    Span::styled("↻", theme.muted().patch(base_bg))
+                } else {
+                    Span::styled(" ", base_bg)
+                };
+                right_spans.push(kb_span);
+                right_spans.push(rep_span);
+                right_w += 2;
 
-                let title_avail_base = width.saturating_sub(left_w + badge_w + right_w);
-                let show_crumb = !crumb_str.is_empty()
-                    && item.title.width() + crumb_str.width() <= title_avail_base;
-                let crumb_w = if show_crumb { crumb_str.width() } else { 0 };
+                let date_col_w = 11usize;
+                if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
+                    let trunc = truncate_width(&when_text, date_col_w);
+                    let pad_d = date_col_w.saturating_sub(trunc.width());
+                    right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
+                    right_spans.push(Span::styled(trunc, when_style.patch(base_bg)));
+                    right_spans.push(Span::styled(" ", base_bg));
+                } else {
+                    right_spans.push(Span::styled(" ".repeat(1 + date_col_w + 1), base_bg));
+                }
+                right_w += 1 + date_col_w + 1;
 
-                let title_budget = title_avail_base.saturating_sub(crumb_w);
+                let reserve_right = if left_w + right_w + 6 <= width {
+                    right_w
+                } else {
+                    right_spans.clear();
+                    0
+                };
+                let title_budget = width.saturating_sub(left_w + reserve_right + 1);
                 let title_text = truncate_width(&item.title, title_budget);
                 let title_w = title_text.width();
                 let title_style = if is_selected {
@@ -302,12 +320,8 @@ pub fn render_now(
                 };
 
                 spans.push(Span::styled(title_text, title_style));
-                spans.extend(badge_spans);
-                if show_crumb {
-                    spans.push(Span::styled(crumb_str, theme.dim().patch(base_bg)));
-                }
 
-                let used = left_w + title_w + badge_w + crumb_w + right_w;
+                let used = left_w + title_w + reserve_right;
                 let pad = width.saturating_sub(used);
                 if pad > 0 {
                     spans.push(Span::styled(" ".repeat(pad), base_bg));

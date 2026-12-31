@@ -317,7 +317,50 @@ pub fn render_tree(
         spans.push(Span::styled(bar_glyph, bar_style));
         left_w += 1;
 
-        // 2. Tree box-drawing guides
+        // 2. Fixed far-left signal gutter (Option A: Focus ★, Priority !/↓, Blocked ⊘)
+        let wide_gutter = width >= 76;
+        if width >= 26 {
+            let focus_span = if item.focus {
+                Span::styled(
+                    "★",
+                    Style::default()
+                        .fg(theme.star)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(base_bg),
+                )
+            } else {
+                Span::styled(" ", base_bg)
+            };
+            let prio_span = match item.priority {
+                Priority::High => Span::styled(
+                    "!",
+                    Style::default()
+                        .fg(theme.alarm)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(base_bg),
+                ),
+                Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
+                Priority::Normal => Span::styled(" ", base_bg),
+            };
+            let blk_span = if snap.is_blocked(item) {
+                Span::styled("⊘", Style::default().fg(theme.alarm).patch(base_bg))
+            } else {
+                Span::styled(" ", base_bg)
+            };
+            spans.push(focus_span);
+            if wide_gutter {
+                spans.push(Span::styled(" ", base_bg));
+            }
+            spans.push(prio_span);
+            if wide_gutter {
+                spans.push(Span::styled(" ", base_bg));
+            }
+            spans.push(blk_span);
+            spans.push(Span::styled(" ", base_bg));
+            left_w += if wide_gutter { 6 } else { 4 };
+        }
+
+        // 3. Tree box-drawing guides
         if row.depth > 0 {
             let guide_style = if is_selected {
                 Style::default().fg(theme.border).bg(row_bg)
@@ -334,7 +377,7 @@ pub fn render_tree(
             left_w += 2;
         }
 
-        // 3. Fold chevron (+ hitbox)
+        // 4. Fold chevron (+ hitbox)
         let chevron_x = inner.x.saturating_add(left_w as u16);
         let chev = if row.has_children {
             if row.is_folded { "▸ " } else { "▾ " }
@@ -369,7 +412,7 @@ pub fn render_tree(
         ));
         left_w += 2;
 
-        // 4. Mark glyph
+        // 5. Mark glyph
         let mark = snap.mark(item);
         let m_style = if is_selected {
             mark_style(snap, item, theme).bg(row_bg)
@@ -380,80 +423,54 @@ pub fn render_tree(
         left_w += mark_text.width();
         spans.push(Span::styled(mark_text, m_style));
 
-        // 5. Build inline signals cluster
-        let mut sig_spans: Vec<Span<'static>> = Vec::new();
-        let mut sig_w = 0usize;
-        if item.focus {
-            sig_spans.push(Span::styled(
-                " ★",
-                Style::default()
-                    .fg(theme.star)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base_bg),
-            ));
-            sig_w += 2;
-        }
-        match item.priority {
-            Priority::High => {
-                sig_spans.push(Span::styled(
-                    " !",
-                    Style::default()
-                        .fg(theme.alarm)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(base_bg),
-                ));
-                sig_w += 2;
-            }
-            Priority::Low => {
-                sig_spans.push(Span::styled(" ↓", theme.dim().patch(base_bg)));
-                sig_w += 2;
-            }
-            Priority::Normal => {}
-        }
-        if snap.is_blocked(item) {
-            sig_spans.push(Span::styled(
-                " ⊘",
-                Style::default().fg(theme.alarm).patch(base_bg),
-            ));
-            sig_w += 2;
-        }
-        if item.kb_ref.is_some() {
-            sig_spans.push(Span::styled(
-                " ≡",
-                Style::default().fg(theme.kb_badge).patch(base_bg),
-            ));
-            sig_w += 2;
-        }
-        if item.repeat.is_some() {
-            sig_spans.push(Span::styled(" ↻", theme.muted().patch(base_bg)));
-            sig_w += 2;
-        }
-
-        // 6. Build right-aligned metadata (progress + humanized date)
+        // 6. Right-aligned tabular metadata (indicators `≡`/`↻` + progress/date column)
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         let mut right_w = 0usize;
 
+        // Compact fixed 2-cell indicators slot (`≡` KB link, `↻` repeat)
+        let kb_span = if item.kb_ref.is_some() {
+            Span::styled("≡", Style::default().fg(theme.kb_badge).patch(base_bg))
+        } else {
+            Span::styled(" ", base_bg)
+        };
+        let rep_span = if item.repeat.is_some() {
+            Span::styled("↻", theme.muted().patch(base_bg))
+        } else {
+            Span::styled(" ", base_bg)
+        };
+        right_spans.push(kb_span);
+        right_spans.push(rep_span);
+        right_w += 2;
+
+        let date_col_w: usize = if show_bar { 12 } else { 10 };
+        let mut date_spans: Vec<Span<'static>> = Vec::new();
+        let mut date_content_w = 0usize;
+
         let progress = snap.progress(&item.id);
-        if progress.total > 0 {
+        if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
+            let trunc = truncate_width(&when_text, date_col_w);
+            date_content_w = trunc.width();
+            date_spans.push(Span::styled(trunc, when_style.patch(base_bg)));
+        } else if progress.total > 0 {
             if show_bar {
                 let filled = ((progress.done * 5) + (progress.total / 2)) / progress.total;
                 let filled = filled.min(5);
                 let empty = 5 - filled;
                 if filled > 0 {
-                    right_spans.push(Span::styled(
+                    date_spans.push(Span::styled(
                         "█".repeat(filled),
                         Style::default().fg(theme.ok).patch(base_bg),
                     ));
                 }
                 if empty > 0 {
-                    right_spans.push(Span::styled(
+                    date_spans.push(Span::styled(
                         "░".repeat(empty),
                         Style::default().fg(theme.border).patch(base_bg),
                     ));
                 }
                 let ratio = format!(" {}/{}", progress.done, progress.total);
-                right_w += 5 + ratio.width();
-                right_spans.push(Span::styled(ratio, theme.muted().patch(base_bg)));
+                date_content_w = 5 + ratio.width();
+                date_spans.push(Span::styled(ratio, theme.muted().patch(base_bg)));
             } else {
                 let ratio = format!("{}/{}", progress.done, progress.total);
                 let ratio_style = if progress.done == progress.total {
@@ -461,38 +478,25 @@ pub fn render_tree(
                 } else {
                     theme.muted().patch(base_bg)
                 };
-                right_w += ratio.width();
-                right_spans.push(Span::styled(ratio, ratio_style));
+                date_content_w = ratio.width();
+                date_spans.push(Span::styled(ratio, ratio_style));
             }
         }
 
-        if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
-            if right_w > 0 {
-                right_spans.push(Span::styled(" ", base_bg));
-                right_w += 1;
-            }
-            right_w += when_text.width();
-            right_spans.push(Span::styled(when_text, when_style.patch(base_bg)));
-        }
-        if right_w > 0 {
-            right_spans.push(Span::styled(" ", base_bg));
-            right_w += 1;
-        }
+        let date_pad = date_col_w.saturating_sub(date_content_w);
+        right_spans.push(Span::styled(" ".repeat(1 + date_pad), base_bg));
+        right_spans.extend(date_spans);
+        right_spans.push(Span::styled(" ", base_bg));
+        right_w += 1 + date_pad + date_content_w + 1;
 
         // 7. Title fitting safely into remaining width
-        let reserve_right = if left_w + sig_w + right_w + 6 <= width {
+        let reserve_right = if left_w + right_w + 6 <= width {
             right_w
         } else {
             right_spans.clear();
             0
         };
-        let reserve_sig = if left_w + sig_w + reserve_right + 4 <= width {
-            sig_w
-        } else {
-            sig_spans.clear();
-            0
-        };
-        let title_budget = width.saturating_sub(left_w + reserve_sig + reserve_right);
+        let title_budget = width.saturating_sub(left_w + reserve_right + 1);
         let title_text = truncate_width(&item.title, title_budget);
         let title_w = title_text.width();
 
@@ -512,9 +516,8 @@ pub fn render_tree(
         };
 
         spans.push(Span::styled(title_text, title_style));
-        spans.extend(sig_spans);
 
-        let used = left_w + title_w + reserve_sig + reserve_right;
+        let used = left_w + title_w + reserve_right;
         let pad = width.saturating_sub(used);
         if pad > 0 {
             spans.push(Span::styled(" ".repeat(pad), base_bg));

@@ -37,6 +37,7 @@ pub struct Ctx {
     pub explicit_home: bool,
     pub actor: Option<String>,
     pub json: bool,
+    pub show_ids: bool,
 }
 
 // ============================================================================
@@ -527,7 +528,10 @@ pub fn cmd_now(ctx: &Ctx, args: &NowArgs) -> Result<i32> {
         }))?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_agenda(&snap, &agenda, args.all, &st));
+        print!(
+            "{}",
+            render::render_agenda(&snap, &agenda, args.all, ctx.show_ids, &st)
+        );
     }
     Ok(0)
 }
@@ -547,7 +551,14 @@ pub fn cmd_tree(ctx: &Ctx, args: &TreeArgs) -> Result<i32> {
         let st = Style::stdout();
         print!(
             "{}",
-            render::render_tree(&snap, root_id.as_deref(), args.all, args.depth, &st)
+            render::render_tree(
+                &snap,
+                root_id.as_deref(),
+                args.all,
+                args.depth,
+                ctx.show_ids,
+                &st
+            )
         );
     }
     Ok(0)
@@ -603,7 +614,7 @@ pub fn cmd_ls(ctx: &Ctx, args: &LsArgs) -> Result<i32> {
         render::print_json(&views)?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_list(&snap, &items, &st));
+        print!("{}", render::render_list(&snap, &items, ctx.show_ids, &st));
     }
     Ok(0)
 }
@@ -633,7 +644,7 @@ pub fn cmd_board(ctx: &Ctx, args: &BoardArgs) -> Result<i32> {
         render::print_json(&payload)?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_board(&snap, &cols, &st));
+        print!("{}", render::render_board(&snap, &cols, ctx.show_ids, &st));
     }
     Ok(0)
 }
@@ -688,7 +699,7 @@ pub fn cmd_cal(ctx: &Ctx, args: &CalArgs) -> Result<i32> {
         let st = Style::stdout();
         print!(
             "{}",
-            render::render_calendar(&snap, start, end, &entries, is_month, &st)
+            render::render_calendar(&snap, start, end, &entries, is_month, ctx.show_ids, &st)
         );
     }
     Ok(0)
@@ -1694,6 +1705,7 @@ mod tests {
             explicit_home: true,
             actor: Some("tester".into()),
             json: false,
+            show_ids: false,
         }
     }
 

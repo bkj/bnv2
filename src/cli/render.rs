@@ -242,7 +242,284 @@ fn terminal_width() -> usize {
             }
         }
     }
-    100
+    if io::stdout().is_terminal() {
+        if let Ok((cols, _)) = crossterm::terminal::size() {
+            if cols >= 40 {
+                return cols as usize;
+            }
+        }
+    }
+    96
+}
+
+fn layout_width() -> usize {
+    terminal_width().clamp(72, 118)
+}
+
+fn left_pad_display(s: &str, width: usize) -> String {
+    let w = s.width();
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(width - w))
+    }
+}
+
+/// Fixed 6-column far-left signal gutter: `★ ! ⊘ ` (focus, priority, blocked).
+fn format_signal_gutter(snap: &Snapshot, item: &Item, style: &Style) -> String {
+    let focus_ch = if item.focus {
+        style.bold_yellow("★")
+    } else {
+        " ".to_string()
+    };
+    let prio_ch = match item.priority {
+        Priority::High => style.bold_red("!"),
+        Priority::Low => style.dim("↓"),
+        Priority::Normal => " ".to_string(),
+    };
+    let blocked_ch = if snap.is_blocked(item) {
+        style.yellow("⊘")
+    } else {
+        " ".to_string()
+    };
+    format!("{focus_ch} {prio_ch} {blocked_ch} ")
+}
+
+/// Fixed column widths computed across all visible rows in a table-like list or tree.
+struct RowColumns {
+    line_width: usize,
+    path_w: usize,
+    tags_w: usize,
+    has_ind: bool,
+    when_w: usize,
+    show_ids: bool,
+}
+
+impl RowColumns {
+    fn measure(snap: &Snapshot, items: &[&Item], show_path: bool, show_ids: bool) -> Self {
+        let line_width = layout_width();
+        let mut path_w = 0usize;
+        let mut tags_w = 0usize;
+        let mut has_ind = false;
+        let mut when_w = 0usize;
+
+        for item in items {
+            if show_path {
+                let p = format_path_plain(snap, item);
+                path_w = path_w.max(p.width());
+            }
+            if !item.tags.is_empty() {
+                let t = format_tags_plain(item);
+                tags_w = tags_w.max(t.width());
+            }
+            if item.kb_ref.is_some() || item.repeat.is_some() {
+                has_ind = true;
+            }
+            let w_str = format_when_or_progress_plain(snap, item);
+            when_w = when_w.max(w_str.width());
+        }
+
+        // Clamp auxiliary columns so titles always have generous breathing room.
+        path_w = path_w.min(18);
+        tags_w = tags_w.min(16);
+        when_w = when_w.min(16);
+
+        if line_width < 82 {
+            tags_w = 0;
+        }
+        if line_width < 74 {
+            path_w = 0;
+        }
+
+        Self {
+            line_width,
+            path_w,
+            tags_w,
+            has_ind,
+            when_w,
+            show_ids,
+        }
+    }
+
+    fn right_total_width(&self) -> usize {
+        let mut w = 0usize;
+        let mut cols = 0usize;
+        if self.path_w > 0 {
+            w += self.path_w;
+            cols += 1;
+        }
+        if self.tags_w > 0 {
+            w += self.tags_w;
+            cols += 1;
+        }
+        if self.has_ind {
+            w += 2; // `≡` + `↻` compact 2-cell slot
+            cols += 1;
+        }
+        if self.when_w > 0 {
+            w += self.when_w;
+            cols += 1;
+        }
+        if self.show_ids {
+            w += 8;
+            cols += 1;
+        }
+        if cols > 1 {
+            w += (cols - 1) * 2;
+        }
+        w
+    }
+
+    fn render_row(
+        &self,
+        snap: &Snapshot,
+        item: &Item,
+        prefix_plain_w: usize,
+        prefix_styled: &str,
+        style: &Style,
+    ) -> String {
+        let gutter = format_signal_gutter(snap, item, style);
+        const GUTTER_W: usize = 6;
+
+        let state = snap.state(item);
+        let mark_raw = snap.mark(item);
+        let mark_styled = style.state_mark(state, &mark_raw);
+        let mark_w = mark_raw.width();
+
+        let left_overhead = GUTTER_W + prefix_plain_w + mark_w + 1;
+        let right_w = self.right_total_width();
+
+        // Ensure at least 2 spaces between title and right-aligned columns.
+        let min_gap = if right_w > 0 { 2 } else { 0 };
+        let title_budget = self
+            .line_width
+            .saturating_sub(left_overhead + right_w + min_gap)
+            .max(14);
+        let title_plain = truncate_display(&item.title, title_budget);
+        let title_w = title_plain.width();
+
+        let title_styled = if state.is_closed() {
+            style.dim(&title_plain)
+        } else if snap.is_place(item) {
+            style.bold(&style.named(snap.color(item).as_deref(), &title_plain))
+        } else {
+            title_plain
+        };
+
+        let left_str = format!("{gutter}{prefix_styled}{mark_styled} {title_styled}");
+        if right_w == 0 {
+            return left_str;
+        }
+
+        let left_total_w = left_overhead + title_w;
+        let gap = self
+            .line_width
+            .saturating_sub(left_total_w + right_w)
+            .max(2);
+
+        let mut right_parts: Vec<String> = Vec::new();
+
+        if self.path_w > 0 {
+            let p_plain = truncate_display(&format_path_plain(snap, item), self.path_w);
+            let padded = pad_display(&p_plain, self.path_w);
+            right_parts.push(if p_plain.is_empty() {
+                padded
+            } else {
+                style.dim(&padded)
+            });
+        }
+
+        if self.tags_w > 0 {
+            let t_plain = truncate_display(&format_tags_plain(item), self.tags_w);
+            let padded = pad_display(&t_plain, self.tags_w);
+            right_parts.push(if t_plain.is_empty() {
+                padded
+            } else {
+                style.dim(&padded)
+            });
+        }
+
+        if self.has_ind {
+            let kb_ch = if item.kb_ref.is_some() {
+                style.magenta("≡")
+            } else {
+                " ".to_string()
+            };
+            let rep_ch = if item.repeat.is_some() {
+                style.dim("↻")
+            } else {
+                " ".to_string()
+            };
+            right_parts.push(format!("{kb_ch}{rep_ch}"));
+        }
+
+        if self.when_w > 0 {
+            let (raw, kind) = format_when_or_progress(snap, item);
+            let trunc = truncate_display(&raw, self.when_w);
+            let aligned = left_pad_display(&trunc, self.when_w);
+            let styled = match kind {
+                WhenKind::Empty => aligned,
+                WhenKind::Overdue => style.bold_red(&aligned),
+                WhenKind::Today => style.bold_cyan(&aligned),
+                WhenKind::Normal => style.dim(&aligned),
+            };
+            right_parts.push(styled);
+        }
+
+        if self.show_ids {
+            right_parts.push(style.dim(&pad_display(&item.id, 8)));
+        }
+
+        format!("{left_str}{}{}", " ".repeat(gap), right_parts.join("  "))
+    }
+}
+
+enum WhenKind {
+    Empty,
+    Overdue,
+    Today,
+    Normal,
+}
+
+fn format_path_plain(snap: &Snapshot, item: &Item) -> String {
+    let parents = snap.path_titles(&item.id);
+    if parents.is_empty() {
+        String::new()
+    } else {
+        parents.join(" › ")
+    }
+}
+
+fn format_tags_plain(item: &Item) -> String {
+    if item.tags.is_empty() {
+        String::new()
+    } else {
+        item.tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn format_when_or_progress(snap: &Snapshot, item: &Item) -> (String, WhenKind) {
+    if let Some(when) = snap.when(item) {
+        let kind = match snap.bucket(item) {
+            Some(Bucket::Overdue) => WhenKind::Overdue,
+            Some(Bucket::Today) => WhenKind::Today,
+            _ => WhenKind::Normal,
+        };
+        return (when, kind);
+    }
+    let prog = snap.progress(&item.id);
+    if prog.total > 0 {
+        return (format!("{}/{}", prog.done, prog.total), WhenKind::Normal);
+    }
+    (String::new(), WhenKind::Empty)
+}
+
+fn format_when_or_progress_plain(snap: &Snapshot, item: &Item) -> String {
+    format_when_or_progress(snap, item).0
 }
 
 // ============================================================================
@@ -254,6 +531,7 @@ pub fn render_agenda(
     snap: &Snapshot,
     agenda: &Agenda,
     include_undated: bool,
+    show_ids: bool,
     style: &Style,
 ) -> String {
     let buckets: &[Bucket] = if include_undated {
@@ -268,6 +546,13 @@ pub fn render_agenda(
             Bucket::Later,
         ]
     };
+
+    let all_visible: Vec<&Item> = buckets
+        .iter()
+        .flat_map(|&b| agenda.bucket_ids(b).iter())
+        .filter_map(|id| snap.get(id))
+        .collect();
+    let cols = RowColumns::measure(snap, &all_visible, true, show_ids);
 
     let mut out = String::new();
     let mut any = false;
@@ -294,7 +579,7 @@ pub fn render_agenda(
             let Some(item) = snap.get(id) else {
                 continue;
             };
-            let _ = writeln!(out, "  {}", format_item_row(snap, item, true, style));
+            let _ = writeln!(out, "{}", cols.render_row(snap, item, 0, "", style));
         }
     }
 
@@ -320,90 +605,20 @@ pub fn render_agenda(
     out
 }
 
-fn format_item_row(snap: &Snapshot, item: &Item, show_path: bool, style: &Style) -> String {
-    let state = snap.state(item);
-    let mark = style.state_mark(state, &snap.mark(item));
-
-    let mut badges = String::new();
-    if item.focus {
-        badges.push_str(&style.bold_yellow("★"));
-        badges.push(' ');
-    }
-    if item.priority == Priority::High {
-        badges.push_str(&style.bold_red("!"));
-        badges.push(' ');
-    }
-    if snap.is_blocked(item) {
-        badges.push_str(&style.yellow("⊘"));
-        badges.push(' ');
-    }
-
-    let title = if state.is_closed() {
-        style.dim(&item.title)
-    } else if snap.is_place(item) {
-        style.bold(&style.named(snap.color(item).as_deref(), &item.title))
-    } else {
-        item.title.clone()
-    };
-
-    let mut tail = Vec::new();
-    if item.kb_ref.is_some() {
-        tail.push(style.magenta("≡"));
-    }
-    let prog = snap.progress(&item.id);
-    if prog.total > 0 {
-        tail.push(style.dim(&format!("{}/{}", prog.done, prog.total)));
-    }
-    if let Some(when) = snap.when(item) {
-        let styled_when = if snap.bucket(item) == Some(Bucket::Overdue) {
-            style.red(&when)
-        } else if snap.bucket(item) == Some(Bucket::Today) {
-            style.cyan(&when)
-        } else {
-            style.dim(&when)
-        };
-        tail.push(styled_when);
-    }
-    if item.repeat.is_some() {
-        tail.push(style.dim("↻"));
-    }
-    if !item.tags.is_empty() {
-        let tags_str = item
-            .tags
-            .iter()
-            .map(|t| format!("#{t}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        tail.push(style.dim(&tags_str));
-    }
-    if show_path {
-        let parents = snap.path_titles(&item.id);
-        if !parents.is_empty() {
-            tail.push(style.dim(&format!("@{}", parents.join("/"))));
-        }
-    }
-    tail.push(style.dim(&format!("[{}]", item.id)));
-
-    if tail.is_empty() {
-        format!("{mark} {badges}{title}")
-    } else {
-        format!("{mark} {badges}{title}  {}", tail.join("  "))
-    }
-}
-
-/// Render an indented hierarchical tree with box-drawing guides.
+/// Render an indented hierarchical tree with Option A far-left signal gutter & right-aligned columns.
 pub fn render_tree(
     snap: &Snapshot,
     root: Option<&str>,
     include_closed: bool,
     max_depth: Option<usize>,
+    show_ids: bool,
     style: &Style,
 ) -> String {
-    let mut out = String::new();
-
+    let mut collected: Vec<(usize, String, &'static str, &Item)> = Vec::new();
+    // Collect flattened rows first so we can measure right-aligned column widths cleanly.
     if let Some(rid) = root {
         if let Some(root_item) = snap.get(rid) {
-            let _ = writeln!(out, "{}", format_item_row(snap, root_item, false, style));
+            collected.push((0, String::new(), "", root_item));
         }
     }
 
@@ -414,15 +629,13 @@ pub fn render_tree(
         .collect();
 
     if top_children.is_empty() && root.is_none() {
-        let _ = writeln!(
-            out,
-            "{}",
+        return format!(
+            "{}\n",
             style.dim("Nothing here yet. Start with: bn add \"Projects /area\"")
         );
-        return out;
     }
 
-    render_tree_children(
+    collect_tree_rows(
         snap,
         &top_children,
         include_closed,
@@ -430,41 +643,63 @@ pub fn render_tree(
         0,
         "",
         root.is_some(),
-        style,
-        &mut out,
+        &mut collected,
     );
+
+    let all_items: Vec<&Item> = collected.iter().map(|(_, _, _, it)| *it).collect();
+    let cols = RowColumns::measure(snap, &all_items, false, show_ids);
+
+    let mut out = String::new();
+    let mut seen_top_group = false;
+
+    for (depth, prefix, conn, item) in collected {
+        // Add subtle breathing room between top-level root areas when viewing the whole tree.
+        if root.is_none() && depth == 0 && conn.is_empty() {
+            if seen_top_group {
+                out.push('\n');
+            }
+            seen_top_group = true;
+        }
+
+        let plain_w = prefix.width() + conn.width();
+        let styled_prefix = if prefix.is_empty() && conn.is_empty() {
+            String::new()
+        } else {
+            style.dim(&format!("{prefix}{conn}"))
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            cols.render_row(snap, item, plain_w, &styled_prefix, style)
+        );
+    }
 
     out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_tree_children(
-    snap: &Snapshot,
-    children: &[&Item],
+fn collect_tree_rows<'a>(
+    snap: &'a Snapshot,
+    children: &[&'a Item],
     include_closed: bool,
     max_depth: Option<usize>,
     depth: usize,
     prefix: &str,
     draw_branch_at_zero: bool,
-    style: &Style,
-    out: &mut String,
+    out: &mut Vec<(usize, String, &'static str, &'a Item)>,
 ) {
     let len = children.len();
     for (idx, item) in children.iter().enumerate() {
         let is_last = idx + 1 == len;
-        let (connector, child_prefix) = if depth == 0 && !draw_branch_at_zero {
-            (String::new(), String::new())
+        let (row_prefix, conn, child_prefix) = if depth == 0 && !draw_branch_at_zero {
+            (String::new(), "", String::new())
         } else {
-            let conn = if is_last { "└─ " } else { "├─ " };
+            let c = if is_last { "└─ " } else { "├─ " };
             let next_pre = format!("{prefix}{}", if is_last { "   " } else { "│  " });
-            (format!("{prefix}{}", style.dim(conn)), next_pre)
+            (prefix.to_string(), c, next_pre)
         };
 
-        let _ = writeln!(
-            out,
-            "{connector}{}",
-            format_item_row(snap, item, false, style)
-        );
+        out.push((depth, row_prefix, conn, item));
 
         let can_descend = max_depth.is_none_or(|limit| depth < limit);
         if can_descend {
@@ -479,7 +714,7 @@ fn render_tree_children(
                 } else {
                     child_prefix
                 };
-                render_tree_children(
+                collect_tree_rows(
                     snap,
                     &sub,
                     include_closed,
@@ -487,7 +722,6 @@ fn render_tree_children(
                     depth + 1,
                     &next_prefix,
                     true,
-                    style,
                     out,
                 );
             }
@@ -495,20 +729,26 @@ fn render_tree_children(
     }
 }
 
-/// Render a flat filtered list of items.
-pub fn render_list(snap: &Snapshot, items: &[&Item], style: &Style) -> String {
+/// Render a flat filtered list of items with fixed signal gutter & right-aligned columns.
+pub fn render_list(snap: &Snapshot, items: &[&Item], show_ids: bool, style: &Style) -> String {
     if items.is_empty() {
         return format!("{}\n", style.dim("No matching items."));
     }
+    let cols = RowColumns::measure(snap, items, true, show_ids);
     let mut out = String::new();
     for item in items {
-        let _ = writeln!(out, "{}", format_item_row(snap, item, true, style));
+        let _ = writeln!(out, "{}", cols.render_row(snap, item, 0, "", style));
     }
     out
 }
 
 /// Render a clean multi-column terminal Kanban board.
-pub fn render_board(snap: &Snapshot, cols: &[(String, Vec<&Item>)], style: &Style) -> String {
+pub fn render_board(
+    snap: &Snapshot,
+    cols: &[(String, Vec<&Item>)],
+    show_ids: bool,
+    style: &Style,
+) -> String {
     if cols.is_empty() {
         return format!("{}\n", style.dim("No columns configured."));
     }
@@ -580,7 +820,10 @@ pub fn render_board(snap: &Snapshot, cols: &[(String, Vec<&Item>)], style: &Styl
                     };
                     lines.push(styled_title);
 
-                    let mut meta_parts = vec![item.id.clone()];
+                    let mut meta_parts = Vec::new();
+                    if show_ids {
+                        meta_parts.push(item.id.clone());
+                    }
                     if let Some(when) = snap.when(item) {
                         meta_parts.push(when);
                     }
@@ -590,7 +833,11 @@ pub fn render_board(snap: &Snapshot, cols: &[(String, Vec<&Item>)], style: &Styl
                     if item.kb_ref.is_some() {
                         meta_parts.push("≡".to_string());
                     }
-                    let meta_str = format!("  {}", meta_parts.join(" · "));
+                    let meta_str = if meta_parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", meta_parts.join(" · "))
+                    };
                     let m_trunc = pad_display(&truncate_display(&meta_str, col_w), col_w);
                     lines.push(style.dim(&m_trunc));
                 }
@@ -620,6 +867,7 @@ pub fn render_calendar(
     end: NaiveDate,
     entries: &BTreeMap<NaiveDate, Vec<CalendarEntry>>,
     is_month_grid: bool,
+    show_ids: bool,
     style: &Style,
 ) -> String {
     let mut out = String::new();
@@ -692,6 +940,55 @@ pub fn render_calendar(
         return out;
     }
 
+    // Measure schedule columns across the entire displayed period so every day's rows align.
+    let line_width = layout_width();
+    let mut parent_w = 0usize;
+    let mut has_ind = false;
+    let mut time_span_w = 0usize;
+
+    for (day, day_entries) in entries {
+        for entry in day_entries {
+            let Some(item) = snap.get(&entry.id) else {
+                continue;
+            };
+            if let Some(parent) = snap.parent(item) {
+                parent_w = parent_w.max(parent.title.width());
+            }
+            if item.kb_ref.is_some() || item.repeat.is_some() || entry.is_occurrence {
+                has_ind = true;
+            }
+            let ts = cal_time_span_plain(entry, *day);
+            time_span_w = time_span_w.max(ts.width());
+        }
+    }
+    parent_w = parent_w.min(18);
+    time_span_w = time_span_w.min(16);
+    if line_width < 76 {
+        parent_w = 0;
+    }
+
+    let mut right_w = 0usize;
+    let mut right_cols = 0usize;
+    if parent_w > 0 {
+        right_w += parent_w;
+        right_cols += 1;
+    }
+    if has_ind {
+        right_w += 2;
+        right_cols += 1;
+    }
+    if time_span_w > 0 {
+        right_w += time_span_w;
+        right_cols += 1;
+    }
+    if show_ids {
+        right_w += 8;
+        right_cols += 1;
+    }
+    if right_cols > 1 {
+        right_w += (right_cols - 1) * 2;
+    }
+
     for (day, day_entries) in entries {
         let heading = dates::heading(&day.format("%Y-%m-%d").to_string(), today);
         let styled_day = if *day == today {
@@ -707,37 +1004,98 @@ pub fn render_calendar(
             let Some(item) = snap.get(&entry.id) else {
                 continue;
             };
-            let time_col = entry
-                .time_label
-                .as_deref()
-                .map(|t| format!("{}  ", style.cyan(t)))
-                .unwrap_or_default();
-            let occ_badge = if entry.is_occurrence {
-                format!(" {}", style.dim("↻"))
+            let gutter = format_signal_gutter(snap, item, style);
+            const GUTTER_W: usize = 6;
+            let mark_raw = snap.mark(item);
+            let mark_styled = style.state_mark(snap.state(item), &mark_raw);
+            let left_overhead = GUTTER_W + mark_raw.width() + 1;
+
+            let min_gap = if right_w > 0 { 2 } else { 0 };
+            let title_budget = line_width
+                .saturating_sub(left_overhead + right_w + min_gap)
+                .max(14);
+            let title_plain = truncate_display(&item.title, title_budget);
+            let title_w = title_plain.width();
+            let title_styled = if snap.state(item).is_closed() {
+                style.dim(&title_plain)
             } else {
-                String::new()
+                title_plain
             };
-            let span_badge = entry
-                .span_end
-                .filter(|&se| se > *day)
-                .map(|se| format!(" {}", style.dim(&format!("→ {}", se.format("%b %-d")))))
-                .unwrap_or_default();
-            let mark = style.state_mark(snap.state(item), &snap.mark(item));
-            let star = if item.focus {
-                format!("{} ", style.bold_yellow("★"))
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "  {mark} {time_col}{star}{}{occ_badge}{span_badge}  {}",
-                item.title,
-                style.dim(&format!("[{}]", item.id))
+
+            if right_w == 0 {
+                let _ = writeln!(out, "{gutter}{mark_styled} {title_styled}");
+                continue;
+            }
+
+            let gap = line_width
+                .saturating_sub(left_overhead + title_w + right_w)
+                .max(2);
+
+            let mut parts: Vec<String> = Vec::new();
+            if parent_w > 0 {
+                let p_raw = snap
+                    .parent(item)
+                    .map(|p| p.title.as_str())
+                    .unwrap_or("");
+                let p_trunc = truncate_display(p_raw, parent_w);
+                let p_pad = pad_display(&p_trunc, parent_w);
+                parts.push(if p_trunc.is_empty() {
+                    p_pad
+                } else {
+                    style.dim(&p_pad)
+                });
+            }
+            if has_ind {
+                let kb_ch = if item.kb_ref.is_some() {
+                    style.magenta("≡")
+                } else {
+                    " ".to_string()
+                };
+                let rep_ch = if item.repeat.is_some() || entry.is_occurrence {
+                    style.dim("↻")
+                } else {
+                    " ".to_string()
+                };
+                parts.push(format!("{kb_ch}{rep_ch}"));
+            }
+            if time_span_w > 0 {
+                let ts_raw = cal_time_span_plain(entry, *day);
+                let ts_trunc = truncate_display(&ts_raw, time_span_w);
+                let ts_aligned = left_pad_display(&ts_trunc, time_span_w);
+                let ts_styled = if ts_trunc.is_empty() {
+                    ts_aligned
+                } else if entry.time_label.is_some() {
+                    style.cyan(&ts_aligned)
+                } else {
+                    style.dim(&ts_aligned)
+                };
+                parts.push(ts_styled);
+            }
+            if show_ids {
+                parts.push(style.dim(&pad_display(&item.id, 8)));
+            }
+
+            let line = format!(
+                "{gutter}{mark_styled} {title_styled}{}{}",
+                " ".repeat(gap),
+                parts.join("  ")
             );
+            let _ = writeln!(out, "{}", line.trim_end());
         }
     }
 
     out
+}
+
+fn cal_time_span_plain(entry: &CalendarEntry, day: NaiveDate) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref t) = entry.time_label {
+        parts.push(t.clone());
+    }
+    if let Some(se) = entry.span_end.filter(|&se| se > day) {
+        parts.push(format!("→ {}", se.format("%b %-d")));
+    }
+    parts.join(" ")
 }
 
 /// Render full detailed view of a single Plane 1 item (`bn show`).
@@ -1135,71 +1493,203 @@ pub fn render_doctor(report: &DoctorReport, style: &Style) -> String {
 // Plane 2 (KB) Renderers
 // ============================================================================
 
-/// Render a list of KB entries (`bn kb ls`).
-pub fn render_kb_list(entries: &[KbEntry], style: &Style) -> String {
+/// Render a vertically aligned list of KB entries (`bn kb ls`).
+pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> String {
     if entries.is_empty() {
         return format!("{}\n", style.dim("No matching KB entries."));
     }
+
+    let line_width = layout_width();
+    const STATUS_W: usize = 9; // e.g. `● active `, `◐ reading`, `◇ note   `
+
+    // Measure kind column across all entries so Doc and Source titles align vertically.
+    let kind_w = entries
+        .iter()
+        .map(|e| match e {
+            KbEntry::Doc(d) => d.kind.as_deref().unwrap_or("").width(),
+            KbEntry::Source(s) => s.kind.as_str().width(),
+        })
+        .max()
+        .unwrap_or(0)
+        .clamp(5, if line_width >= 100 { 10 } else { 8 });
+
+    // Scale auxiliary right-column caps to terminal width so titles stay readable even at 80 cols.
+    let max_doc_path = (line_width * 36 / 100).clamp(22, 38);
+    let doc_path_w = entries
+        .iter()
+        .filter_map(|e| match e {
+            KbEntry::Doc(d) => Some(d.path.width()),
+            KbEntry::Source(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .min(max_doc_path);
+
+    let max_byline = if line_width >= 100 { 18 } else { 14 };
+    let src_byline_w = entries
+        .iter()
+        .filter_map(|e| match e {
+            KbEntry::Source(s) => Some(s.byline().width()),
+            KbEntry::Doc(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .min(max_byline);
+
+    let max_topics = if line_width >= 100 { 26 } else { 18 };
+    let src_topics_w = entries
+        .iter()
+        .filter_map(|e| match e {
+            KbEntry::Source(s) => {
+                let t = if s.topics.is_empty() {
+                    "(unfiled)".to_string()
+                } else {
+                    s.topics.join(", ")
+                };
+                Some(t.width())
+            }
+            KbEntry::Doc(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .min(max_topics);
+
+    let src_slug_w = if show_ids {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                KbEntry::Source(s) => Some(s.slug.width()),
+                KbEntry::Doc(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .min(24)
+    } else {
+        0
+    };
+
+    let left_prefix_w = STATUS_W + 1 + kind_w + 2;
+
     let mut out = String::new();
+    let mut prev_was_doc: Option<bool> = None;
+
     for entry in entries {
+        let is_doc = matches!(entry, KbEntry::Doc(_));
+        if let Some(prev) = prev_was_doc {
+            if prev != is_doc {
+                out.push('\n');
+            }
+        }
+        prev_was_doc = Some(is_doc);
+
         match entry {
             KbEntry::Doc(d) => {
-                let badge = match d.status {
-                    Some(st) => {
-                        let s = format!("[{st}]");
-                        match st {
-                            crate::kb::model::DocStatus::Active => style.bold_cyan(&s),
-                            crate::kb::model::DocStatus::Planned => style.blue(&s),
-                            crate::kb::model::DocStatus::Pending => style.yellow(&s),
-                            crate::kb::model::DocStatus::Done => style.green(&s),
-                            crate::kb::model::DocStatus::Parked => style.dim(&s),
-                        }
-                    }
-                    None => style.dim("[note]"),
+                let (glyph, label) = match d.status {
+                    Some(crate::kb::model::DocStatus::Active) => ("●", "active"),
+                    Some(crate::kb::model::DocStatus::Planned) => ("○", "planned"),
+                    Some(crate::kb::model::DocStatus::Pending) => ("◐", "pending"),
+                    Some(crate::kb::model::DocStatus::Done) => ("✓", "done"),
+                    Some(crate::kb::model::DocStatus::Parked) => ("◌", "parked"),
+                    None => ("◇", "note"),
                 };
-                let kind = d
-                    .kind
-                    .as_deref()
-                    .map(|k| format!(" {}", style.dim(&format!("({k})"))))
-                    .unwrap_or_default();
+                let status_plain = pad_display(&truncate_display(&format!("{glyph} {label}"), STATUS_W), STATUS_W);
+                let status_styled = match d.status {
+                    Some(crate::kb::model::DocStatus::Active) => style.bold_cyan(&status_plain),
+                    Some(crate::kb::model::DocStatus::Planned) => style.blue(&status_plain),
+                    Some(crate::kb::model::DocStatus::Pending) => style.yellow(&status_plain),
+                    Some(crate::kb::model::DocStatus::Done) => style.green(&status_plain),
+                    Some(crate::kb::model::DocStatus::Parked) | None => style.dim(&status_plain),
+                };
+
+                let kind_raw = truncate_display(d.kind.as_deref().unwrap_or(""), kind_w);
+                let kind_pad = pad_display(&kind_raw, kind_w);
+                let kind_styled = if kind_raw.is_empty() {
+                    kind_pad
+                } else {
+                    style.dim(&kind_pad)
+                };
+
+                let path_trunc = truncate_display(&d.path, doc_path_w);
+                let row_right_w = path_trunc.width();
+                // Allow a longer title when this row's actual path is shorter than the column max.
+                let title_budget = line_width
+                    .saturating_sub(left_prefix_w + row_right_w + 2)
+                    .max(18);
+                let title_plain = truncate_display(&d.title, title_budget);
+                let title_w = title_plain.width();
+                let gap = line_width
+                    .saturating_sub(left_prefix_w + title_w + row_right_w)
+                    .max(2);
+
                 let _ = writeln!(
                     out,
-                    "{}  {}{kind}  {}",
-                    badge,
-                    style.bold(&d.title),
-                    style.dim(&d.path)
+                    "{status_styled} {kind_styled}  {}{}{}",
+                    style.bold(&title_plain),
+                    " ".repeat(gap),
+                    style.dim(&path_trunc)
                 );
             }
             KbEntry::Source(s) => {
-                let badge = match s.status {
-                    crate::kb::model::ReadingStatus::Reading => {
-                        style.bold_cyan(&format!("[{}]", s.status))
-                    }
+                let (glyph, label) = match s.status {
+                    crate::kb::model::ReadingStatus::Reading => ("◐", "reading"),
+                    crate::kb::model::ReadingStatus::Unread => ("●", "unread"),
+                    crate::kb::model::ReadingStatus::Inbox => ("●", "inbox"),
+                    crate::kb::model::ReadingStatus::Read => ("✓", "read"),
+                    crate::kb::model::ReadingStatus::Archived => ("◌", "archived"),
+                };
+                let status_plain = pad_display(&truncate_display(&format!("{glyph} {label}"), STATUS_W), STATUS_W);
+                let status_styled = match s.status {
+                    crate::kb::model::ReadingStatus::Reading => style.bold_cyan(&status_plain),
                     crate::kb::model::ReadingStatus::Unread
-                    | crate::kb::model::ReadingStatus::Inbox => {
-                        style.yellow(&format!("[{}]", s.status))
-                    }
-                    crate::kb::model::ReadingStatus::Read => {
-                        style.green(&format!("[{}]", s.status))
-                    }
-                    crate::kb::model::ReadingStatus::Archived => {
-                        style.dim(&format!("[{}]", s.status))
-                    }
+                    | crate::kb::model::ReadingStatus::Inbox => style.yellow(&status_plain),
+                    crate::kb::model::ReadingStatus::Read => style.green(&status_plain),
+                    crate::kb::model::ReadingStatus::Archived => style.dim(&status_plain),
                 };
-                let topics = if s.topics.is_empty() {
-                    style.dim("(unfiled)")
+
+                let kind_pad = pad_display(&truncate_display(s.kind.as_str(), kind_w), kind_w);
+                let kind_styled = style.dim(&kind_pad);
+
+                let mut right_w = src_byline_w + 2 + src_topics_w;
+                if src_slug_w > 0 {
+                    right_w += 2 + src_slug_w;
+                }
+                let title_budget = line_width
+                    .saturating_sub(left_prefix_w + right_w + 2)
+                    .max(18);
+                let title_plain = truncate_display(&s.title, title_budget);
+                let title_w = title_plain.width();
+                let gap = line_width
+                    .saturating_sub(left_prefix_w + title_w + right_w)
+                    .max(2);
+
+                let byline_trunc = truncate_display(&s.byline(), src_byline_w);
+                let byline_styled = style.dim(&pad_display(&byline_trunc, src_byline_w));
+
+                let topics_raw = if s.topics.is_empty() {
+                    "(unfiled)".to_string()
                 } else {
-                    style.magenta(&s.topics.join(", "))
+                    s.topics.join(", ")
                 };
-                let _ = writeln!(
-                    out,
-                    "{}  {}  {}  {}  {}",
-                    badge,
-                    s.title,
-                    style.dim(&format!("({})", s.byline())),
-                    topics,
-                    style.dim(&s.slug)
+                let topics_trunc = truncate_display(&topics_raw, src_topics_w);
+                let topics_pad = pad_display(&topics_trunc, src_topics_w);
+                let topics_styled = if s.topics.is_empty() {
+                    style.dim(&topics_pad)
+                } else {
+                    style.magenta(&topics_pad)
+                };
+
+                let slug_tail = if src_slug_w > 0 {
+                    let st = truncate_display(&s.slug, src_slug_w);
+                    format!("  {}", style.dim(&pad_display(&st, src_slug_w)))
+                } else {
+                    String::new()
+                };
+
+                let line = format!(
+                    "{status_styled} {kind_styled}  {title_plain}{}{byline_styled}  {topics_styled}{slug_tail}",
+                    " ".repeat(gap)
                 );
+                let _ = writeln!(out, "{}", line.trim_end());
             }
         }
     }
@@ -1211,21 +1701,38 @@ pub fn render_kb_scopes(scopes: &[ScopeSummary], style: &Style) -> String {
     if scopes.is_empty() {
         return format!("{}\n", style.dim("No KB scopes yet."));
     }
+    let scope_w = scopes
+        .iter()
+        .map(|s| s.scope.width())
+        .max()
+        .unwrap_or(10)
+        .clamp(12, 32);
+
     let mut out = String::new();
     let _ = writeln!(out, "{}", style.bold("KB Scopes"));
     for sc in scopes {
-        let active_str = if sc.active_count > 0 {
-            style.cyan(&format!("{} active", sc.active_count))
+        let name = pad_display(&truncate_display(&sc.scope, scope_w), scope_w);
+        let doc_word = if sc.doc_count == 1 { "doc " } else { "docs" };
+        let docs_col = left_pad_display(&format!("{} {doc_word}", sc.doc_count), 8);
+        let act_raw = left_pad_display(&format!("{} active", sc.active_count), 9);
+        let act_styled = if sc.active_count > 0 {
+            style.cyan(&act_raw)
         } else {
-            style.dim("0 active")
+            style.dim(&act_raw)
         };
+        let src_word = if sc.source_count == 1 {
+            "source "
+        } else {
+            "sources"
+        };
+        let src_col = left_pad_display(&format!("{} {src_word}", sc.source_count), 11);
         let _ = writeln!(
             out,
-            "  {}  {} docs ({})  •  {} sources",
-            style.bold(&pad_display(&sc.scope, 26)),
-            sc.doc_count,
-            active_str,
-            sc.source_count
+            "  {}  {}  {}  {}",
+            style.bold(&name),
+            docs_col,
+            act_styled,
+            style.dim(&src_col)
         );
     }
     out
@@ -1236,31 +1743,59 @@ pub fn render_kb_search(hits: &[SearchHit], style: &Style) -> String {
     if hits.is_empty() {
         return format!("{}\n", style.dim("No search matches."));
     }
+    let line_width = layout_width();
+    const BADGE_W: usize = 9;
+    let path_w = hits
+        .iter()
+        .map(|h| h.path.width())
+        .max()
+        .unwrap_or(0)
+        .min(34);
+
     let mut out = String::new();
     for (idx, hit) in hits.iter().enumerate() {
-        let kind_badge = if hit.entry_type == "source" {
-            style.magenta(&format!("[{}]", hit.kind))
+        let rank = format!("{:>2}.", idx + 1);
+        let raw_badge = if hit.entry_type == "source" {
+            hit.kind.clone()
         } else if let Some(ref st) = hit.status {
-            style.cyan(&format!("[{st}]"))
+            st.clone()
         } else {
-            style.dim("[doc]")
+            "note".to_string()
         };
-        let ft = if hit.matched_full_text {
-            format!(" {}", style.dim("[full-text]"))
+        let badge_pad = pad_display(&truncate_display(&raw_badge, BADGE_W), BADGE_W);
+        let kind_badge = if hit.entry_type == "source" {
+            style.magenta(&badge_pad)
+        } else if hit.status.is_some() {
+            style.cyan(&badge_pad)
         } else {
-            String::new()
+            style.dim(&badge_pad)
         };
+
+        let ft_plain = if hit.matched_full_text { " [full-text]" } else { "" };
+        let left_w = 3 + 2 + BADGE_W + 2;
+        let title_budget = line_width
+            .saturating_sub(left_w + ft_plain.width() + path_w + 2)
+            .max(16);
+        let title_plain = truncate_display(&hit.title, title_budget);
+        let gap = line_width
+            .saturating_sub(left_w + title_plain.width() + ft_plain.width() + path_w)
+            .max(2);
+        let path_aligned = left_pad_display(&truncate_display(&hit.path, path_w), path_w);
+
         let _ = writeln!(
             out,
-            "{}. {} {}{ft}  {}",
-            idx + 1,
+            "{}  {}  {}{}{}{}",
+            style.dim(&rank),
             kind_badge,
-            style.bold(&hit.title),
-            style.dim(&hit.path)
+            style.bold(&title_plain),
+            style.dim(ft_plain),
+            " ".repeat(gap),
+            style.dim(&path_aligned)
         );
         if !hit.snippet.trim().is_empty() {
-            let clean_snip = hit.snippet.replace('\n', " ");
-            let _ = writeln!(out, "   {}", style.dim(&clean_snip));
+            let clean_snip = hit.snippet.replace(['\r', '\n'], " ");
+            let snip_trunc = truncate_display(clean_snip.trim(), line_width.saturating_sub(5));
+            let _ = writeln!(out, "     {}", style.dim(&snip_trunc));
         }
     }
     out
@@ -1593,16 +2128,21 @@ mod tests {
         let snap = bridge.notebook().snapshot().unwrap();
         let st = Style::plain();
 
-        let agenda_txt = render_agenda(&snap, &snap.agenda(), true, &st);
+        let agenda_txt = render_agenda(&snap, &snap.agenda(), true, false, &st);
         assert!(agenda_txt.contains("Focus"));
         assert!(agenda_txt.contains("Overdue"));
         assert!(!agenda_txt.contains('\x1b'));
 
-        let tree_txt = render_tree(&snap, None, false, None, &st);
+        let tree_txt = render_tree(&snap, None, false, None, false, &st);
         assert!(tree_txt.contains("Research"));
         assert!(tree_txt.contains("├─") || tree_txt.contains("└─"));
+        // IDs are hidden by default and shown when `show_ids = true`
+        let sample_id = &snap.items()[0].id;
+        assert!(!tree_txt.contains(sample_id));
+        let tree_with_ids = render_tree(&snap, None, false, None, true, &st);
+        assert!(tree_with_ids.contains(sample_id));
 
-        let board_txt = render_board(&snap, &snap.board(), &st);
+        let board_txt = render_board(&snap, &snap.board(), false, &st);
         assert!(board_txt.contains("TODO"));
         assert!(board_txt.contains("DOING"));
 
@@ -1610,7 +2150,7 @@ mod tests {
         let cal = snap.calendar_month(today.year(), today.month());
         let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
         let last = dates::add_months(first, 1) - TimeDelta::days(1);
-        let cal_txt = render_calendar(&snap, first, last, &cal, true, &st);
+        let cal_txt = render_calendar(&snap, first, last, &cal, true, false, &st);
         assert!(cal_txt.contains("Mo     Tu     We     Th     Fr     Sa     Su"));
 
         let report = bridge.doctor().unwrap();

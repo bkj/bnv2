@@ -518,7 +518,7 @@ pub fn cmd_kb_ls(ctx: &Ctx, args: &KbLsArgs) -> Result<i32> {
         render::print_json(&entries)?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_kb_list(&entries, &st));
+        print!("{}", render::render_kb_list(&entries, ctx.show_ids, &st));
     }
     Ok(0)
 }
@@ -896,6 +896,7 @@ mod tests {
             explicit_home: true,
             actor: Some("tester".into()),
             json: false,
+            show_ids: false,
         }
     }
 
