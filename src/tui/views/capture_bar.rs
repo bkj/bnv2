@@ -192,7 +192,9 @@ pub fn render_bottom_bar(
             frame.render_widget(Paragraph::new(Line::from(spans)).style(bg_style), area);
         }
         InputMode::Confirm(action) => {
-            if let ConfirmAction::DiscardEditorChanges { title } = action {
+            if let ConfirmAction::DiscardEditorChanges { title }
+            | ConfirmAction::DiscardTaskDescChanges { title } = action
+            {
                 let controls = " — [s] Save · [y] Discard · [Esc] Keep editing ";
                 let prefix = " Unsaved edits in “";
                 let suffix = "”";

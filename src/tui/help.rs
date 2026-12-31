@@ -72,12 +72,12 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
     ];
 
     let mut right_lines = vec![
-        section_header("Inline Inspector (zero-modal editing with Enter)", theme),
-        key_line("↑ ↓ / Tab", "Move between editable fields (`c` flips to Tree Cell-Edit)", theme),
-        key_line("Enter/Space", "Open dropdown picker, toggle, or edit text", theme),
-        key_line("↑↓←→ + Enter", "Pick & save option in dropdown (`Esc` cancels without saving)", theme),
-        key_line("Enter / Esc", "Save text edit (`Enter`) or cancel (`Esc`) — zero autosave while typing", theme),
-        key_line("Ctrl-S", "Save & exit Edit Mode back to list", theme),
+        section_header("Item Details (Enter on any item)", theme),
+        key_line("↑ ↓ / Tab", "Move across fields, Description, and + Add log (`c` → cells)", theme),
+        key_line("Enter", "Open picker / edit field / edit Description / add log", theme),
+        key_line("↑↓←→", "Live-preview options on LHS before saving", theme),
+        key_line("Enter / Esc", "Save change immediately (`Enter`) or revert (`Esc`)", theme),
+        key_line("Desc Editor", "Built-in Markdown editor (`[[` links · Ctrl-S save · Esc close)", theme),
         Line::default(),
         section_header("KB Mode (Scopes · Entries · Preview & Connections)", theme),
         key_line("← / →", "Focus Scopes / Entries / Preview (`[` drawer <100w)", theme),

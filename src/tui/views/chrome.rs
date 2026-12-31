@@ -836,7 +836,7 @@ pub fn render_status_bar(
             ToastLevel::Error => ("✗", theme.alarm),
             ToastLevel::Info => ("·", theme.accent),
         };
-        let max_toast_w = (total_w / 2).max(16).min(total_w.saturating_sub(2));
+        let max_toast_w = (total_w / 3).max(20).min(total_w.saturating_sub(2));
         let msg = truncate_width(&format!("{glyph} {}", t.text), max_toast_w);
         (
             format!("{msg} "),
@@ -897,6 +897,13 @@ pub fn render_status_bar(
         ),
         Focus::InspectorFieldEdit => (
             " EDIT · TYPE ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Focus::TaskDescEditor => (
+            " DESC EDIT ",
             Style::default()
                 .fg(theme.bg)
                 .bg(theme.warn)
@@ -1019,6 +1026,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
             "i edit · ↑/↓ scroll · e meta · E vim · v text · P pin · F zen · c links".into()
         }
         Focus::KbConnections => "↑/↓ link · Enter jump · Ctrl-o back · Esc preview".into(),
+        Focus::TaskDescEditor => "[[ link · Ctrl-S save · Esc close".into(),
         Focus::KbEditor => {
             "[[ link · Ctrl-S save · Ctrl-] cite pin · Ctrl-w w switch · Ctrl-w z zen · Esc done"
                 .into()

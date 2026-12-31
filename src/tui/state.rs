@@ -198,6 +198,7 @@ pub enum Focus {
     InspectorFieldSelect,
     InspectorFieldEdit,
     InspectorDropdown,
+    TaskDescEditor,
     KbScopes,
     KbEntries,
     KbPreview,
@@ -225,6 +226,7 @@ impl Focus {
                 | Focus::InspectorFieldSelect
                 | Focus::InspectorFieldEdit
                 | Focus::InspectorDropdown
+                | Focus::TaskDescEditor
         )
     }
 }
@@ -311,6 +313,9 @@ pub enum ConfirmAction {
     DiscardEditorChanges {
         title: String,
     },
+    DiscardTaskDescChanges {
+        title: String,
+    },
     DiscardInspectorChanges {
         title: String,
     },
@@ -381,6 +386,7 @@ impl ConfirmAction {
                 )
             }
             ConfirmAction::DiscardEditorChanges { title }
+            | ConfirmAction::DiscardTaskDescChanges { title }
             | ConfirmAction::DiscardInspectorChanges { title } => {
                 format!(
                     "Unsaved edits in “{title}” — [s] Save · [y] Discard · [Esc] Keep editing"
@@ -558,11 +564,10 @@ impl CaptureState {
     }
 }
 
-/// Editable fields in the Plane 1 Inline Inspector, ordered causally so fields that
-/// govern downstream options appear first:
-/// `Title` → `Type` (governs `Status` & `When`) → `Status` → `Priority` → `Focus`
-/// → `When` → `Repeat` (governs next date from `When`) → `Parent` (governs inherited `Color`)
-/// → `Color` → `Tags` → `KB Ref` → `Blocked by`.
+/// Editable fields & section actions in the Plane 1 RHS Inspector, ordered causally so
+/// fields that govern downstream options appear first, followed by Description and + Add log:
+/// `Title` → `Type` → `Status` → `Priority` → `Focus` → `When` → `Repeat` → `Parent`
+/// → `Color` → `Tags` → `KB Ref` → `Blocked by` → `Description` → `AddLog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskField {
     Title,
@@ -577,10 +582,13 @@ pub enum TaskField {
     Tags,
     KbRef,
     BlockedBy,
+    Description,
+    AddLog,
 }
 
 impl TaskField {
-    pub const ALL: [TaskField; 12] = [
+    /// Metadata rows rendered in the top section of the RHS Inspector.
+    pub const METADATA: [TaskField; 12] = [
         TaskField::Title,
         TaskField::Type,
         TaskField::Status,
@@ -593,6 +601,24 @@ impl TaskField {
         TaskField::Tags,
         TaskField::KbRef,
         TaskField::BlockedBy,
+    ];
+
+    /// All navigable targets in the RHS Inspector (metadata + Description + Add log).
+    pub const ALL: [TaskField; 14] = [
+        TaskField::Title,
+        TaskField::Type,
+        TaskField::Status,
+        TaskField::Priority,
+        TaskField::Focus,
+        TaskField::When,
+        TaskField::Repeat,
+        TaskField::Parent,
+        TaskField::Color,
+        TaskField::Tags,
+        TaskField::KbRef,
+        TaskField::BlockedBy,
+        TaskField::Description,
+        TaskField::AddLog,
     ];
 
     pub fn index(self) -> usize {
@@ -613,6 +639,8 @@ impl TaskField {
             Self::KbRef => "KB Ref",
             Self::BlockedBy => "Blocked by",
             Self::Color => "Color",
+            Self::Description => "Description",
+            Self::AddLog => "Add log",
         }
     }
 
@@ -625,6 +653,10 @@ impl TaskField {
 
     pub fn is_toggle(self) -> bool {
         matches!(self, Self::Focus)
+    }
+
+    pub fn is_action(self) -> bool {
+        matches!(self, Self::Description | Self::AddLog)
     }
 
     pub fn is_enum_or_toggle(self) -> bool {
@@ -677,7 +709,9 @@ impl TreeCell {
             TaskField::KbRef => Some(TreeCell::KbRef),
             TaskField::Repeat => Some(TreeCell::Repeat),
             TaskField::When => Some(TreeCell::When),
-            TaskField::Parent | TaskField::Tags => None,
+            TaskField::Parent | TaskField::Tags | TaskField::Description | TaskField::AddLog => {
+                None
+            }
         }
     }
 
@@ -849,6 +883,7 @@ impl TaskInspectorDraft {
             TaskField::KbRef => self.kb_ref.is_some(),
             TaskField::BlockedBy => self.blocked_by.is_some(),
             TaskField::Color => self.color.is_some(),
+            TaskField::Description | TaskField::AddLog => false,
         }
     }
 

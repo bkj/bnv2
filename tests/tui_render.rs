@@ -471,11 +471,65 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
     assert_eq!(app.snapshot().get(&task_id).unwrap().status, "waiting");
 
-    // Verify RHS Inspector displays 1:1 glyphs (`◌ waiting`, `◆ milestone`)
+    // Verify RHS Inspector displays 1:1 glyphs (`◌ waiting`, `◆ milestone`),
+    // consistent single-pill Priority (`[· normal]` / `[! high]`, NOT all 3 expanded),
+    // and navigable Description (built-in Markdown editor!) + `+ Add log entry`!
     let rhs_screen = render_to_string(&mut app, 120, 40);
     assert!(
-        rhs_screen.contains("◌ waiting") && rhs_screen.contains("◆ milestone"),
-        "RHS Inspector must render 1:1 glyphs:\n{rhs_screen}"
+        rhs_screen.contains("◌ waiting")
+            && rhs_screen.contains("◆ milestone")
+            && !rhs_screen.contains("[↓ low] [· normal] [! high]")
+            && rhs_screen.contains("+ Add log entry"),
+        "RHS Inspector must render 1:1 glyphs, single-pill Priority, and + Add log entry:\n{rhs_screen}"
+    );
+
+    // Navigate down to `Description` in RHS and press `Enter` -> opens built-in Markdown Editor!
+    while app.focus() == Focus::InspectorFieldSelect {
+        let screen = render_to_string(&mut app, 120, 40);
+        if screen.contains("[Enter edit · E vim]") {
+            break;
+        }
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::TaskDescEditor);
+    assert!(app.is_editing_task_description());
+    let desc_ed_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        desc_ed_screen.contains("[DESC EDIT]") && desc_ed_screen.contains(" DESC EDIT "),
+        "expected built-in Task Description Markdown editor:\n{desc_ed_screen}"
+    );
+    app.handle_key(key(KeyCode::End));
+    app.handle_key(key(KeyCode::Enter));
+    type_str(&mut app, "Built-in editor note");
+    app.handle_key(ctrl('s')); // save description
+    app.handle_key(key(KeyCode::Esc)); // close cleanly back to InspectorFieldSelect
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    assert!(
+        app.snapshot()
+            .get(&task_id)
+            .unwrap()
+            .body
+            .contains("Built-in editor note")
+    );
+
+    // Move one step down to `+ Add log entry` and press `Enter` -> opens log capture bar!
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(
+        app.input_mode(),
+        InputMode::Capture(CaptureKind::TaskLog { .. })
+    ));
+    type_str(&mut app, "Added right from RHS");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert!(
+        app.snapshot()
+            .get(&task_id)
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.text.contains("Added right from RHS"))
     );
 
     // Esc exits cleanly with zero confirmation prompt since Enter already saved!

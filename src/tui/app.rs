@@ -93,6 +93,7 @@ pub struct App {
     board_inspector_open: bool,
 
     editor: Option<MarkdownEditor>,
+    task_editor: Option<MarkdownEditor>,
     link_candidates: Vec<LinkCandidate>,
     split: SplitState,
     pinned_entry_cache: Option<(KbEntry, Option<String>)>,
@@ -155,6 +156,7 @@ impl App {
             inspector,
             board_inspector_open: false,
             editor: None,
+            task_editor: None,
             link_candidates: Vec::new(),
             split: SplitState::default(),
             pinned_entry_cache: None,
@@ -192,6 +194,14 @@ impl App {
 
     pub fn is_legend_open(&self) -> bool {
         self.show_legend
+    }
+
+    pub fn is_editing_task_description(&self) -> bool {
+        self.focus == Focus::TaskDescEditor && self.task_editor.is_some()
+    }
+
+    pub fn task_editor(&self) -> Option<&MarkdownEditor> {
+        self.task_editor.as_ref()
     }
 
     pub fn should_quit(&self) -> bool {
@@ -1018,21 +1028,8 @@ impl App {
                                     &mut self.regions,
                                 );
                             }
-                            let item = self
-                                .tasks
-                                .selected_id
-                                .as_deref()
-                                .and_then(|id| self.snap.get(id));
-                            views::inspector::render_task_inspector(
-                                frame,
-                                cols[1],
-                                &self.snap,
-                                item,
-                                &self.inspector,
-                                self.focus,
-                                &self.theme,
-                                &mut self.regions,
-                            );
+                            let item_id = self.tasks.selected_id.clone();
+                            self.render_task_right_pane(frame, cols[1], item_id.as_deref());
                         } else if self.tasks.view == TasksView::Tree {
                             views::tree::render_tree(
                                 frame,
@@ -1073,19 +1070,7 @@ impl App {
                 match tier {
                     LayoutTier::Compact => {
                         if self.focus.is_inspector() {
-                            let item = cal_item_id
-                                .as_deref()
-                                .and_then(|id| self.snap.get(id));
-                            views::inspector::render_task_inspector(
-                                frame,
-                                area,
-                                &self.snap,
-                                item,
-                                &self.inspector,
-                                self.focus,
-                                &self.theme,
-                                &mut self.regions,
-                            );
+                            self.render_task_right_pane(frame, area, cal_item_id.as_deref());
                         } else if self.focus == Focus::CalendarAgenda {
                             views::calendar::render_calendar_agenda(
                                 frame,
@@ -1144,7 +1129,9 @@ impl App {
                                 &mut self.regions,
                             );
                         } else {
-                            let agenda_pct = if self.focus.is_inspector_edit() {
+                            let agenda_pct = if self.focus.is_inspector_edit()
+                                || self.focus == Focus::TaskDescEditor
+                            {
                                 25
                             } else {
                                 45
@@ -1167,18 +1154,10 @@ impl App {
                                 &self.theme,
                                 &mut self.regions,
                             );
-                            let item = cal_item_id
-                                .as_deref()
-                                .and_then(|id| self.snap.get(id));
-                            views::inspector::render_task_inspector(
+                            self.render_task_right_pane(
                                 frame,
                                 right_rows[1],
-                                &self.snap,
-                                item,
-                                &self.inspector,
-                                self.focus,
-                                &self.theme,
-                                &mut self.regions,
+                                cal_item_id.as_deref(),
                             );
                         }
                     }
@@ -1226,21 +1205,8 @@ impl App {
                                 &self.theme,
                                 &mut self.regions,
                             );
-                            let item = self
-                                .tasks
-                                .selected_id
-                                .as_deref()
-                                .and_then(|id| self.snap.get(id));
-                            views::inspector::render_task_inspector(
-                                frame,
-                                cols[1],
-                                &self.snap,
-                                item,
-                                &self.inspector,
-                                self.focus,
-                                &self.theme,
-                                &mut self.regions,
-                            );
+                            let item_id = self.tasks.selected_id.clone();
+                            self.render_task_right_pane(frame, cols[1], item_id.as_deref());
                         } else {
                             views::board::render_board(
                                 frame,
@@ -1316,12 +1282,57 @@ impl App {
         }
     }
 
+    fn render_task_right_pane(&mut self, frame: &mut Frame, area: Rect, item_id: Option<&str>) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if self.focus == Focus::TaskDescEditor && self.task_editor.is_some() {
+            self.regions
+                .push(area, HitTarget::Pane(Focus::TaskDescEditor));
+            // Reserve room for ` Description · ` (15) + `  [DESC EDIT] ` (14) + borders (2)
+            let title_budget = (area.width as usize).saturating_sub(32).clamp(6, 28);
+            let title_str = self
+                .task_editor
+                .as_ref()
+                .map(|ed| views::truncate_width(&ed.target_title, title_budget))
+                .unwrap_or_else(|| "Description".into());
+            let title_line = Line::from(vec![
+                Span::styled(
+                    format!(" Description · {title_str}"),
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  [DESC EDIT] ",
+                    Style::default()
+                        .fg(self.theme.warn)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let block = views::pane_block(title_line, true, &self.theme);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if let Some(ref mut ed) = self.task_editor {
+                ed.render(frame, inner, true, &self.theme);
+            }
+            return;
+        }
+        let item = item_id.and_then(|id| self.snap.get(id));
+        views::inspector::render_task_inspector(
+            frame,
+            area,
+            &self.snap,
+            item,
+            &mut self.inspector,
+            self.focus,
+            &self.theme,
+            &mut self.regions,
+        );
+    }
+
     fn render_compact_inspector_with_back(&mut self, frame: &mut Frame, area: Rect) {
-        let item = self
-            .tasks
-            .selected_id
-            .as_deref()
-            .and_then(|id| self.snap.get(id));
+        let item_id = self.tasks.selected_id.clone();
         if area.height >= 4 {
             let hdr = Rect::new(area.x, area.y, area.width, 1);
             let rest = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
@@ -1338,27 +1349,9 @@ impl App {
                 Paragraph::new(line).style(Style::default().bg(self.theme.panel)),
                 hdr,
             );
-            views::inspector::render_task_inspector(
-                frame,
-                rest,
-                &self.snap,
-                item,
-                &self.inspector,
-                self.focus,
-                &self.theme,
-                &mut self.regions,
-            );
+            self.render_task_right_pane(frame, rest, item_id.as_deref());
         } else {
-            views::inspector::render_task_inspector(
-                frame,
-                area,
-                &self.snap,
-                item,
-                &self.inspector,
-                self.focus,
-                &self.theme,
-                &mut self.regions,
-            );
+            self.render_task_right_pane(frame, area, item_id.as_deref());
         }
     }
 
@@ -1738,6 +1731,13 @@ impl App {
                 return;
             }
             self.focus = Focus::KbPreview;
+        }
+        if self.workspace == Workspace::Tasks && self.focus == Focus::TaskDescEditor {
+            if self.task_editor.is_some() {
+                self.handle_task_desc_editor_key(key);
+                return;
+            }
+            self.focus = Focus::InspectorFieldSelect;
         }
 
         // Layered Esc unwinding stack (`docs/tui-ux.md` §9.2).
@@ -5068,7 +5068,20 @@ impl App {
         match self.workspace {
             Workspace::Tasks => {
                 let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
-                if field.is_dropdown() {
+                if field == TaskField::Description {
+                    self.open_task_desc_editor();
+                } else if field == TaskField::AddLog {
+                    if let Some(item) = self.current_task().cloned() {
+                        self.open_capture(
+                            CaptureKind::TaskLog {
+                                item_id: item.id,
+                                item_title: item.title,
+                            },
+                            String::new(),
+                            None,
+                        );
+                    }
+                } else if field.is_dropdown() {
                     self.open_task_field_dropdown(field);
                 } else if field.is_toggle() {
                     self.toggle_task_focus_field();
@@ -5088,6 +5101,113 @@ impl App {
                     self.start_kb_field_text_edit(&entry, field);
                 }
             }
+        }
+    }
+
+    fn open_task_desc_editor(&mut self) {
+        let Some(item) = self.current_task().cloned() else {
+            return;
+        };
+        // Scope `[[` wikilink autocomplete to the task's KB ref or nearest ancestor's KB ref.
+        let scope_hint = item
+            .kb_ref
+            .as_deref()
+            .or_else(|| {
+                self.snap
+                    .ancestors(&item.id)
+                    .into_iter()
+                    .rev()
+                    .find_map(|a| a.kb_ref.as_deref())
+            })
+            .map(|r| {
+                let cr = clean_kb_ref(r);
+                let no_md = cr.strip_suffix(".md").unwrap_or(&cr);
+                let no_idx = no_md.strip_suffix("/index").unwrap_or(no_md);
+                normalize_topic(no_idx)
+            })
+            .filter(|s| !s.is_empty());
+
+        let ed = MarkdownEditor::open(&item.id, &item.title, &item.body);
+        self.task_editor = Some(ed);
+        self.rebuild_link_candidates(scope_hint.as_deref());
+        self.inspector.visible = true;
+        if self.tasks.view == TasksView::Board {
+            self.board_inspector_open = true;
+        }
+        self.focus = Focus::TaskDescEditor;
+    }
+
+    fn save_task_desc_editor(&mut self) -> bool {
+        let Some((item_id, new_body)) = self
+            .task_editor
+            .as_ref()
+            .map(|ed| (ed.target_path.clone(), ed.text()))
+        else {
+            return false;
+        };
+        let desc_patch = if new_body.trim().is_empty() {
+            PatchField::Clear
+        } else {
+            PatchField::Set(new_body)
+        };
+        match self.bridge.notebook().update(
+            &item_id,
+            UpdatePatch {
+                description: desc_patch,
+                ..Default::default()
+            },
+        ) {
+            Ok(updated) => {
+                if let Some(ref mut ed) = self.task_editor {
+                    ed.mark_saved();
+                }
+                self.inspector.saved_flash = Some(Instant::now());
+                let _ = self.refresh_all();
+                self.set_toast(format!("Saved description for “{}”", updated.title), ToastLevel::Ok);
+                true
+            }
+            Err(e) => {
+                self.set_toast(format!("Save failed: {e}"), ToastLevel::Error);
+                false
+            }
+        }
+    }
+
+    fn request_close_task_desc_editor(&mut self) {
+        let Some((dirty, title)) = self
+            .task_editor
+            .as_ref()
+            .map(|ed| (ed.dirty, ed.target_title.clone()))
+        else {
+            self.focus = Focus::InspectorFieldSelect;
+            return;
+        };
+
+        if !dirty {
+            self.task_editor = None;
+            self.focus = Focus::InspectorFieldSelect;
+        } else {
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges { title });
+        }
+    }
+
+    fn handle_task_desc_editor_key(&mut self, key: KeyEvent) {
+        let viewport_h = self.last_area.height.saturating_sub(6).max(6) as usize;
+        let action = if let Some(ref mut ed) = self.task_editor {
+            ed.handle_key(key, &self.link_candidates, viewport_h)
+        } else {
+            EditorAction::None
+        };
+
+        match action {
+            EditorAction::None => {}
+            EditorAction::Save => {
+                self.save_task_desc_editor();
+            }
+            EditorAction::RequestClose => {
+                self.request_close_task_desc_editor();
+            }
+            EditorAction::CiteFromRefPane => {}
         }
     }
 
@@ -6363,6 +6483,26 @@ impl App {
             return;
         }
 
+        if let ConfirmAction::DiscardTaskDescChanges { .. } = action {
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    if self.save_task_desc_editor() {
+                        self.task_editor = None;
+                        self.focus = Focus::InspectorFieldSelect;
+                    }
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.task_editor = None;
+                    self.focus = Focus::InspectorFieldSelect;
+                    self.set_toast("Discarded description edits", ToastLevel::Info);
+                }
+                _ => {
+                    // Keep editing in `Focus::TaskDescEditor`.
+                }
+            }
+            return;
+        }
+
         if let ConfirmAction::DiscardEditorChanges { .. } = action {
             match key.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -6436,6 +6576,7 @@ impl App {
                 self.execute_restore_commit(&rev, &summary, &paths);
             }
             ConfirmAction::DiscardEditorChanges { .. }
+            | ConfirmAction::DiscardTaskDescChanges { .. }
             | ConfirmAction::DiscardInspectorChanges { .. } => {}
         }
     }
@@ -7837,6 +7978,12 @@ impl App {
             }
             Focus::KbPreview => {
                 self.kb.preview_scroll = add_u16_signed(self.kb.preview_scroll, delta);
+            }
+            Focus::TaskDescEditor => {
+                if let Some(ref mut ed) = self.task_editor {
+                    let max_scroll = ed.lines.len().saturating_sub(1);
+                    ed.scroll = add_usize_signed(ed.scroll, delta).min(max_scroll);
+                }
             }
             Focus::KbEditor => {
                 if let Some(ref mut ed) = self.editor {
