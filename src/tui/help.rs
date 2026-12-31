@@ -140,7 +140,7 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         ),
         Span::styled("KB link  │  ", theme.text()),
         Span::styled("KB: ", theme.muted()),
-        Span::styled("● active/unread · ◐ pending/reading · ○ planned · ◇ note · ✓ done/read · ◌ parked/archived", theme.dim()),
+        Span::styled("○ planned/unread · ◐ active/reading · ◌ pending · ✓ done/read · · parked/archived · ◇ note", theme.dim()),
     ]));
 
     if inner.width >= 70 {

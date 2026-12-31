@@ -2250,22 +2250,23 @@ fn render_pinned_tasks(
 
 fn doc_dot(status: Option<DocStatus>, theme: &Theme) -> (&'static str, Color) {
     match status {
-        Some(DocStatus::Active) => ("●", theme.ok),
-        Some(DocStatus::Planned) => ("○", theme.fg_muted),
-        Some(DocStatus::Pending) => ("◐", theme.warn),
-        Some(DocStatus::Done) => ("✓", theme.fg_dim),
-        Some(DocStatus::Parked) => ("◌", theme.fg_dim),
-        None => ("◇", theme.fg_dim),
+        Some(st @ DocStatus::Active) => (st.mark(), theme.accent),
+        Some(st @ DocStatus::Planned) => (st.mark(), theme.fg_muted),
+        Some(st @ DocStatus::Pending) => (st.mark(), theme.warn),
+        Some(st @ DocStatus::Done) => (st.mark(), theme.ok),
+        Some(st @ DocStatus::Parked) => (st.mark(), theme.fg_dim),
+        None => (crate::kb::model::PLAIN_NOTE_MARK, theme.fg_dim),
     }
 }
 
 fn reading_dot(status: ReadingStatus, theme: &Theme) -> (&'static str, Color) {
-    match status {
-        ReadingStatus::Inbox | ReadingStatus::Unread => ("●", theme.warn),
-        ReadingStatus::Reading => ("◐", theme.accent),
-        ReadingStatus::Read => ("✓", theme.ok),
-        ReadingStatus::Archived => ("◌", theme.fg_dim),
-    }
+    let color = match status {
+        ReadingStatus::Inbox | ReadingStatus::Unread => theme.fg_muted,
+        ReadingStatus::Reading => theme.accent,
+        ReadingStatus::Read => theme.ok,
+        ReadingStatus::Archived => theme.fg_dim,
+    };
+    (status.mark(), color)
 }
 
 fn source_kind_badge(s: &Source) -> &'static str {

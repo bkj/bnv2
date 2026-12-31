@@ -235,6 +235,11 @@ pub(crate) fn mark_style(snap: &Snapshot, item: &Item, theme: &Theme) -> Style {
         State::Done => Style::default().fg(theme.ok).add_modifier(Modifier::DIM),
         State::Dropped => theme.dim(),
         _ => {
+            if snap.is_blocked(item) {
+                return Style::default()
+                    .fg(theme.alarm)
+                    .add_modifier(Modifier::BOLD);
+            }
             let type_mark = &snap.effective_type(item).mark;
             if !type_mark.is_empty() {
                 let color = snap
@@ -243,23 +248,12 @@ pub(crate) fn mark_style(snap: &Snapshot, item: &Item, theme: &Theme) -> Style {
                     .unwrap_or(theme.accent);
                 return Style::default().fg(color).add_modifier(Modifier::BOLD);
             }
-            if snap.is_blocked(item) {
-                return Style::default()
-                    .fg(theme.alarm)
-                    .add_modifier(Modifier::BOLD);
-            }
             match state {
                 State::Active => Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
                 State::Waiting => Style::default().fg(theme.warn),
-                State::Open => {
-                    if let Some(c) = snap.color(item) {
-                        Style::default().fg(theme.area_color(&c))
-                    } else {
-                        theme.muted()
-                    }
-                }
+                State::Open => theme.muted(),
                 State::Done | State::Dropped => theme.dim(),
             }
         }

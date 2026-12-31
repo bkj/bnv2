@@ -26,6 +26,7 @@ Quick start:
   bn set <ref> due+=3d tags+=urgent   Update or clear fields (e.g. due=)
   bn kb add https://arxiv.org/abs/2503.14159 -t scify/legibility
   bn kb context scify/legibility      Full Markdown/JSON briefing for humans & agents
+  bn legend                           Single-page reference of all states, types, glyphs, and colors
   bn tui                              Launch interactive full-screen TUI
 
 Agents & scripts:
@@ -117,6 +118,8 @@ pub enum Command {
     Restore(tasks_cmd::RestoreArgs),
     /// List configured item types, statuses, marks, and templates
     Types,
+    /// Single-page reference of all states, types, glyphs, and colors across Tasks & KB (from config)
+    Legend,
     /// Run health checks across Plane 1, Plane 2, and cross-plane links
     Doctor,
 
@@ -265,6 +268,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
         Some(Command::Undo(a)) => tasks_cmd::cmd_undo(&ctx, &a),
         Some(Command::Restore(a)) => tasks_cmd::cmd_restore(&ctx, &a),
         Some(Command::Types) => tasks_cmd::cmd_types(&ctx),
+        Some(Command::Legend) => tasks_cmd::cmd_legend(&ctx),
         Some(Command::Doctor) => tasks_cmd::cmd_doctor(&ctx),
         Some(Command::Tui) => {
             if ctx.json {

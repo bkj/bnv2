@@ -17,6 +17,13 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    pub const ALL: [SourceKind; 4] = [
+        SourceKind::Paper,
+        SourceKind::Web,
+        SourceKind::Tweet,
+        SourceKind::File,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             SourceKind::Paper => "paper",
@@ -75,6 +82,16 @@ impl ReadingStatus {
         }
     }
 
+    /// Unified lifecycle glyph matching Plane 1 `State::mark()`.
+    pub fn mark(self) -> &'static str {
+        match self {
+            ReadingStatus::Inbox | ReadingStatus::Unread => "○",
+            ReadingStatus::Reading => "◐",
+            ReadingStatus::Read => "✓",
+            ReadingStatus::Archived => "·",
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "inbox" => Ok(ReadingStatus::Inbox),
@@ -94,6 +111,9 @@ impl std::fmt::Display for ReadingStatus {
         f.write_str(self.as_str())
     }
 }
+
+/// Glyph for plain evergreen KB notes (documents with `status: None`).
+pub const PLAIN_NOTE_MARK: &str = "◇";
 
 /// Optional status for active KB work docs (research threads, experimental plans, briefs).
 /// Plain evergreen notes have `status: None`.
@@ -123,6 +143,17 @@ impl DocStatus {
             DocStatus::Pending => "pending",
             DocStatus::Done => "done",
             DocStatus::Parked => "parked",
+        }
+    }
+
+    /// Unified lifecycle glyph matching Plane 1 `State::mark()`.
+    pub fn mark(self) -> &'static str {
+        match self {
+            DocStatus::Planned => "○",
+            DocStatus::Active => "◐",
+            DocStatus::Pending => "◌",
+            DocStatus::Done => "✓",
+            DocStatus::Parked => "·",
         }
     }
 

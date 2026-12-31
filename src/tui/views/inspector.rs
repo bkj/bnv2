@@ -1249,12 +1249,12 @@ fn doc_status_visual(
     theme: &Theme,
 ) -> (&'static str, &'static str, ratatui::style::Color) {
     match status {
-        Some(DocStatus::Active) => ("●", "active", theme.ok),
-        Some(DocStatus::Planned) => ("○", "planned", theme.fg_muted),
-        Some(DocStatus::Pending) => ("◐", "pending", theme.warn),
-        Some(DocStatus::Done) => ("✓", "done", theme.fg_dim),
-        Some(DocStatus::Parked) => ("◌", "parked", theme.fg_dim),
-        None => ("◇", "note", theme.fg_dim),
+        Some(st @ DocStatus::Active) => (st.mark(), st.as_str(), theme.accent),
+        Some(st @ DocStatus::Planned) => (st.mark(), st.as_str(), theme.fg_muted),
+        Some(st @ DocStatus::Pending) => (st.mark(), st.as_str(), theme.warn),
+        Some(st @ DocStatus::Done) => (st.mark(), st.as_str(), theme.ok),
+        Some(st @ DocStatus::Parked) => (st.mark(), st.as_str(), theme.fg_dim),
+        None => (crate::kb::model::PLAIN_NOTE_MARK, "note", theme.fg_dim),
     }
 }
 
@@ -1262,12 +1262,13 @@ fn reading_status_visual(
     status: ReadingStatus,
     theme: &Theme,
 ) -> (&'static str, ratatui::style::Color) {
-    match status {
-        ReadingStatus::Unread | ReadingStatus::Inbox => ("●", theme.warn),
-        ReadingStatus::Reading => ("◐", theme.accent),
-        ReadingStatus::Read => ("✓", theme.ok),
-        ReadingStatus::Archived => ("◌", theme.fg_dim),
-    }
+    let color = match status {
+        ReadingStatus::Unread | ReadingStatus::Inbox => theme.fg_muted,
+        ReadingStatus::Reading => theme.accent,
+        ReadingStatus::Read => theme.ok,
+        ReadingStatus::Archived => theme.fg_dim,
+    };
+    (status.mark(), color)
 }
 
 #[cfg(test)]

@@ -361,3 +361,100 @@ fn cli_kb_workflow_doctor_and_error_json_envelope() {
     );
     assert!(err_json["candidates"].is_array());
 }
+
+#[test]
+fn cli_legend_reflects_live_config_and_kb_uses_unified_glyphs() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `bn legend --json` works even before a notebook is initialized (falls back to DEFAULT_CONFIG)
+    let fallback = run_json(&tmp, &["legend", "--json"]);
+    assert_eq!(fallback["using_default_config"], Value::Bool(true));
+    assert_eq!(fallback["default_type"], "task");
+    assert_eq!(fallback["kb"]["plain_note_mark"], "◇");
+
+    // 2. Initialize demo notebook -> `bn legend` switches to live config.yaml + active scopes
+    run_json(&tmp, &["demo", "--json"]);
+    let live = run_json(&tmp, &["legend", "--json"]);
+    assert_eq!(live["using_default_config"], Value::Bool(false));
+    assert!(
+        live["kb"]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["scope"] == "scify/legibility")
+    );
+
+    // Check unified glyphs across states, doc statuses, and reading statuses
+    let doc_marks: Vec<(&str, &str)> = live["kb"]["doc_statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["mark"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        doc_marks,
+        vec![
+            ("planned", "○"),
+            ("active", "◐"),
+            ("pending", "◌"),
+            ("done", "✓"),
+            ("parked", "·"),
+        ]
+    );
+    let read_marks: Vec<(&str, &str)> = live["kb"]["reading_statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["mark"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        read_marks,
+        vec![
+            ("inbox", "○"),
+            ("unread", "○"),
+            ("reading", "◐"),
+            ("read", "✓"),
+            ("archived", "·"),
+        ]
+    );
+
+    // 3. Human `bn legend` output contains all sections on one page
+    let legend_out = String::from_utf8(
+        bn_cmd(&tmp)
+            .arg("legend")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(legend_out.contains("generated from config.yaml"));
+    assert!(legend_out.contains("Lifecycle Glyphs"));
+    assert!(legend_out.contains("Plane 1 — Configured Types"));
+    assert!(legend_out.contains("Plane 2 — Knowledge Base"));
+
+    // 4. `bn kb ls` shows unified glyphs + section headers
+    let kb_ls_out = String::from_utf8(
+        bn_cmd(&tmp)
+            .args(["kb", "ls"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(kb_ls_out.contains("Notes & Docs"));
+    assert!(kb_ls_out.contains("Sources"));
+    assert!(kb_ls_out.contains("○ unread"));
+    assert!(kb_ls_out.contains("◐ reading"));
+    assert!(kb_ls_out.contains("✓ read"));
+    assert!(kb_ls_out.contains("· archived"));
+    assert!(kb_ls_out.contains("○ planned"));
+    assert!(kb_ls_out.contains("◐ active"));
+    assert!(kb_ls_out.contains("◌ pending"));
+    assert!(kb_ls_out.contains("✓ done"));
+    assert!(kb_ls_out.contains("· parked"));
+    assert!(kb_ls_out.contains("◇ note"));
+}

@@ -13,11 +13,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::bridge::{DoctorReport, KbTarget};
 use crate::error::{BnError, Result};
-use crate::kb::model::{KbEntry, ScopeSummary, SearchHit};
+use crate::kb::model::{
+    DocStatus, KbEntry, PLAIN_NOTE_MARK, ReadingStatus, ScopeSummary, SearchHit, SourceKind,
+};
 use crate::tasks::config::Config;
 use crate::tasks::dates;
 use crate::tasks::history::Commit;
-use crate::tasks::model::{AttachmentKind, Item, Priority, State};
+use crate::tasks::model::{AttachmentKind, COLORS, Item, Priority, State};
 use crate::tasks::snapshot::{Agenda, Bucket, CalendarEntry, ItemView, Snapshot};
 
 /// ANSI style helper that respects both `IsTerminal` and `NO_COLOR`.
@@ -296,17 +298,35 @@ fn format_tasks_footer(config: &Config, style: &Style) -> String {
     right_group.push("↻ repeats".to_string());
 
     let line = format!(
-        "★ focus  ! high  ↓ low  │  ○ todo  ◐ doing  ◌ waiting  ⊘ blocked  ✓ done  × dropped  │  {}",
+        "★ focus  ! high  ↓ low  │  {} todo  {} doing  {} waiting  ⊘ blocked  {} done  {} dropped  │  {}",
+        State::Open.mark(),
+        State::Active.mark(),
+        State::Waiting.mark(),
+        State::Done.mark(),
+        State::Dropped.mark(),
         right_group.join("  ")
     );
     style.dim(&line)
 }
 
-/// Crisp dim footer legend explaining every status and kind shown in `bn kb ls`.
+/// Crisp dim footer legend generated from `DocStatus::ALL`, `ReadingStatus::ALL`, and `SourceKind::ALL`.
 fn format_kb_footer(style: &Style) -> String {
-    style.dim(
-        "Docs: ● active  ◐ pending  ○ planned  ◇ note  ✓ done  ◌ parked  │  Sources: ● inbox/unread  ◐ reading  ✓ read  ◌ archived  (paper · web · tweet · file)",
-    )
+    let docs_parts: Vec<String> = DocStatus::ALL
+        .iter()
+        .map(|s| format!("{} {}", s.mark(), s.as_str()))
+        .chain(std::iter::once(format!("{PLAIN_NOTE_MARK} note")))
+        .collect();
+    let src_parts: Vec<String> = ReadingStatus::ALL
+        .iter()
+        .map(|s| format!("{} {}", s.mark(), s.as_str()))
+        .collect();
+    let kinds: Vec<&str> = SourceKind::ALL.iter().map(|k| k.as_str()).collect();
+    style.dim(&format!(
+        "Docs: {}  │  Sources: {}  ({})",
+        docs_parts.join("  "),
+        src_parts.join("  "),
+        kinds.join(" · ")
+    ))
 }
 
 /// Fixed column widths computed across all visible rows in a table-like list or tree.
@@ -407,10 +427,16 @@ impl RowColumns {
 
         let state = snap.state(item);
         let mark_raw = snap.mark(item);
+        let has_custom_type_mark =
+            !state.is_closed() && mark_raw != "⊘" && !snap.effective_type(item).mark.is_empty();
         let (mark_prefix, mark_w) = if mark_raw.is_empty() {
             (String::new(), 0usize)
         } else {
-            let styled = style.state_mark(state, &mark_raw);
+            let styled = if has_custom_type_mark {
+                style.bold(&style.named(snap.color(item).as_deref(), &mark_raw))
+            } else {
+                style.state_mark(state, &mark_raw)
+            };
             (format!("{styled} "), mark_raw.width() + 1)
         };
 
@@ -426,9 +452,11 @@ impl RowColumns {
         let title_plain = truncate_display(&item.title, title_budget);
         let title_w = title_plain.width();
 
+        // Area color tints non-terminal containers (areas & projects); leaf items (tasks,
+        // milestones, events) keep normal title text so containers vs leaves are unmistakable.
         let title_styled = if state.is_closed() {
             style.dim(&title_plain)
-        } else if snap.is_place(item) {
+        } else if mark_raw.is_empty() && snap.is_place(item) {
             style.bold(&style.named(snap.color(item).as_deref(), &title_plain))
         } else {
             title_plain
@@ -1042,10 +1070,17 @@ pub fn render_calendar(
             let gutter = format_signal_gutter(item, style);
             const GUTTER_W: usize = 4;
             let mark_raw = snap.mark(item);
+            let st = snap.state(item);
+            let has_custom_type_mark =
+                !st.is_closed() && mark_raw != "⊘" && !snap.effective_type(item).mark.is_empty();
             let (mark_prefix, mark_w) = if mark_raw.is_empty() {
                 (String::new(), 0usize)
             } else {
-                let styled = style.state_mark(snap.state(item), &mark_raw);
+                let styled = if has_custom_type_mark {
+                    style.bold(&style.named(snap.color(item).as_deref(), &mark_raw))
+                } else {
+                    style.state_mark(st, &mark_raw)
+                };
                 (format!("{styled} "), mark_raw.width() + 1)
             };
             let left_overhead = GUTTER_W + mark_w;
@@ -1455,6 +1490,274 @@ pub fn render_types(config: &Config, templates: &[String], style: &Style) -> Str
     out
 }
 
+/// Render a single-page dynamic reference of EVERY state, type, glyph, color, and KB status
+/// across both planes, generated directly from `config.yaml` and the core enums (`bn legend`).
+pub fn render_legend(
+    config: &Config,
+    templates: &[String],
+    scopes: &[ScopeSummary],
+    using_default_config: bool,
+    style: &Style,
+) -> String {
+    let mut out = String::new();
+    let cfg_note = if using_default_config {
+        "default config (no notebook initialized here)"
+    } else {
+        "generated from config.yaml"
+    };
+    let _ = writeln!(
+        out,
+        "{}  {}\n",
+        style.bold("bn v2 Legend & Reference"),
+        style.dim(&format!("({cfg_note})"))
+    );
+
+    // 1. Unified Lifecycle Glyphs (Plane 1 + Plane 2 side-by-side)
+    let _ = writeln!(out, "{}", style.bold("Lifecycle Glyphs (shared across Tasks & KB)"));
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}  {}  {}",
+        style.dim(&pad_display("Glyph", 6)),
+        style.dim(&pad_display("Plane 1 (Tasks)", 22)),
+        style.dim(&pad_display("KB Docs", 18)),
+        style.dim(&pad_display("KB Sources", 18)),
+        style.dim("Color")
+    );
+
+    let lifecycle_rows: Vec<(String, &str, &str, &str, &str)> = vec![
+        (
+            style.dim(State::Open.mark()),
+            "todo (open)",
+            "planned",
+            "unread / inbox",
+            "dim",
+        ),
+        (
+            style.bold_cyan(State::Active.mark()),
+            "doing (active)",
+            "active",
+            "reading",
+            "cyan",
+        ),
+        (
+            style.yellow(State::Waiting.mark()),
+            "waiting",
+            "pending",
+            "—",
+            "yellow",
+        ),
+        (
+            style.bold_red("⊘"),
+            "blocked (blocked_by)",
+            "—",
+            "—",
+            "red",
+        ),
+        (
+            style.green(State::Done.mark()),
+            "done",
+            "done",
+            "read",
+            "green",
+        ),
+        (
+            style.dim(State::Dropped.mark()),
+            "dropped",
+            "—",
+            "—",
+            "dim",
+        ),
+        (
+            style.dim(DocStatus::Parked.mark()),
+            "—",
+            "parked",
+            "archived",
+            "dim",
+        ),
+        (
+            style.dim(PLAIN_NOTE_MARK),
+            "—",
+            "note (no status)",
+            "—",
+            "dim",
+        ),
+    ];
+    for (glyph, p1, doc, src, color_name) in lifecycle_rows {
+        let _ = writeln!(
+            out,
+            "  {glyph}       {}  {}  {}  {}",
+            pad_display(p1, 22),
+            pad_display(doc, 18),
+            pad_display(src, 18),
+            style.dim(color_name)
+        );
+    }
+
+    // 2. Plane 1 Types & Statuses (dynamically read from config.yaml!)
+    let _ = writeln!(
+        out,
+        "\n{}  {}",
+        style.bold("Plane 1 — Configured Types"),
+        style.dim(&format!("(default: {})", config.default_type))
+    );
+    let type_rows: Vec<(_, String)> = config
+        .types
+        .iter()
+        .map(|t| {
+            let mut meta = vec![
+                format!("role={}", t.role.as_str()),
+                format!("date={}", t.date.as_str()),
+            ];
+            if t.passes {
+                meta.push("passes=true".to_string());
+            }
+            if let Some(ref tpl) = t.template {
+                meta.push(format!("template=/{tpl}"));
+            }
+            (t, meta.join(", "))
+        })
+        .collect();
+    let name_w = type_rows
+        .iter()
+        .map(|(t, _)| t.name.width())
+        .max()
+        .unwrap_or(9)
+        .max(9);
+    let meta_w = type_rows
+        .iter()
+        .map(|(_, m)| m.width())
+        .max()
+        .unwrap_or(20);
+    for (t, meta_str) in &type_rows {
+        let mark_cell = if t.mark.is_empty() {
+            style.dim("—")
+        } else {
+            style.bold_cyan(&t.mark)
+        };
+        let statuses = t
+            .statuses
+            .iter()
+            .map(|(name, st)| format!("{name} ({} {})", style.state_mark(*st, st.mark()), st.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "  {mark_cell}  {}  {}  {}",
+            style.bold(&pad_display(&t.name, name_w)),
+            style.dim(&pad_display(meta_str, meta_w)),
+            statuses
+        );
+    }
+    if !templates.is_empty() {
+        let tpls = templates
+            .iter()
+            .map(|t| format!("/{t}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let _ = writeln!(out, "  {}  {tpls}", style.dim("Templates:"));
+    }
+
+    // 3. Signals, Indicators & Color Semantics
+    let _ = writeln!(out, "\n{}", style.bold("Signals, Indicators & Color"));
+    let _ = writeln!(
+        out,
+        "  {} {}   {} {}   {} {}   {} {}   {} {}",
+        style.bold_yellow("★"),
+        "focus (left gutter)",
+        style.bold_red("!"),
+        "high priority",
+        style.dim("↓"),
+        "low priority",
+        style.magenta("≡"),
+        "linked to KB (ref:)",
+        style.dim("↻"),
+        "repeats"
+    );
+    let swatches: Vec<String> = COLORS
+        .iter()
+        .map(|c| style.bold(&style.named(Some(c), c)))
+        .collect();
+    let _ = writeln!(out, "  {}  {}", style.dim("Area colors:"), swatches.join("  "));
+    let _ = writeln!(
+        out,
+        "  {}  {}",
+        style.dim("How color is used:"),
+        "Area color tints non-terminal containers (areas & projects) and leaf type marks (◆, ◷)."
+    );
+    let _ = writeln!(
+        out,
+        "                      {}",
+        style.dim("Semantic colors (1:1 across Tasks & KB): cyan=doing/active/reading/today,")
+    );
+    let _ = writeln!(
+        out,
+        "                      {}",
+        style.dim("yellow=waiting/pending/focus, red=high/overdue/blocked, green=done/read, magenta=KB link/scope.")
+    );
+
+    // 4. Plane 2 Knowledge Base (dynamically from enums + live scopes)
+    let _ = writeln!(out, "\n{}", style.bold("Plane 2 — Knowledge Base"));
+    let doc_states: Vec<String> = DocStatus::ALL
+        .iter()
+        .map(|s| {
+            let styled_mark = match s {
+                DocStatus::Active => style.bold_cyan(s.mark()),
+                DocStatus::Pending => style.yellow(s.mark()),
+                DocStatus::Done => style.green(s.mark()),
+                DocStatus::Planned | DocStatus::Parked => style.dim(s.mark()),
+            };
+            format!("{styled_mark} {}", s.as_str())
+        })
+        .chain(std::iter::once(format!(
+            "{} note (none)",
+            style.dim(PLAIN_NOTE_MARK)
+        )))
+        .collect();
+    let read_states: Vec<String> = ReadingStatus::ALL
+        .iter()
+        .map(|s| {
+            let styled_mark = match s {
+                ReadingStatus::Reading => style.bold_cyan(s.mark()),
+                ReadingStatus::Read => style.green(s.mark()),
+                ReadingStatus::Unread | ReadingStatus::Inbox | ReadingStatus::Archived => {
+                    style.dim(s.mark())
+                }
+            };
+            format!("{styled_mark} {}", s.as_str())
+        })
+        .collect();
+    let src_kinds: Vec<&str> = SourceKind::ALL.iter().map(|k| k.as_str()).collect();
+    let _ = writeln!(
+        out,
+        "  {}  {}",
+        style.dim(&pad_display("Doc statuses:", 17)),
+        doc_states.join("   ")
+    );
+    let _ = writeln!(
+        out,
+        "  {}  {}",
+        style.dim(&pad_display("Reading statuses:", 17)),
+        read_states.join("   ")
+    );
+    let _ = writeln!(
+        out,
+        "  {}  {}",
+        style.dim(&pad_display("Source kinds:", 17)),
+        src_kinds.join("  ·  ")
+    );
+    if !scopes.is_empty() {
+        let scope_names: Vec<&str> = scopes.iter().map(|s| s.scope.as_str()).collect();
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            style.dim(&pad_display("Active scopes:", 17)),
+            style.magenta(&scope_names.join("  ·  "))
+        );
+    }
+
+    out
+}
+
 /// Render cross-plane `bn doctor` report.
 pub fn render_doctor(report: &DoctorReport, style: &Style) -> String {
     if report.is_clean() {
@@ -1641,20 +1944,19 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
         match entry {
             KbEntry::Doc(d) => {
                 let (glyph, label) = match d.status {
-                    Some(crate::kb::model::DocStatus::Active) => ("●", "active"),
-                    Some(crate::kb::model::DocStatus::Planned) => ("○", "planned"),
-                    Some(crate::kb::model::DocStatus::Pending) => ("◐", "pending"),
-                    Some(crate::kb::model::DocStatus::Done) => ("✓", "done"),
-                    Some(crate::kb::model::DocStatus::Parked) => ("◌", "parked"),
-                    None => ("◇", "note"),
+                    Some(st) => (st.mark(), st.as_str()),
+                    None => (PLAIN_NOTE_MARK, "note"),
                 };
-                let status_plain = pad_display(&truncate_display(&format!("{glyph} {label}"), STATUS_W), STATUS_W);
+                let status_plain = pad_display(
+                    &truncate_display(&format!("{glyph} {label}"), STATUS_W),
+                    STATUS_W,
+                );
                 let status_styled = match d.status {
-                    Some(crate::kb::model::DocStatus::Active) => style.bold_cyan(&status_plain),
-                    Some(crate::kb::model::DocStatus::Planned) => style.blue(&status_plain),
-                    Some(crate::kb::model::DocStatus::Pending) => style.yellow(&status_plain),
-                    Some(crate::kb::model::DocStatus::Done) => style.green(&status_plain),
-                    Some(crate::kb::model::DocStatus::Parked) | None => style.dim(&status_plain),
+                    Some(DocStatus::Active) => style.bold_cyan(&status_plain),
+                    Some(DocStatus::Planned) => style.dim(&status_plain),
+                    Some(DocStatus::Pending) => style.yellow(&status_plain),
+                    Some(DocStatus::Done) => style.green(&status_plain),
+                    Some(DocStatus::Parked) | None => style.dim(&status_plain),
                 };
 
                 let kind_raw = truncate_display(d.kind.as_deref().unwrap_or(""), kind_w);
@@ -1677,29 +1979,29 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
                     .saturating_sub(left_prefix_w + title_w + row_right_w)
                     .max(2);
 
+                let title_styled = match d.status {
+                    Some(DocStatus::Active) => style.bold(&title_plain),
+                    Some(DocStatus::Parked) => style.dim(&title_plain),
+                    _ => title_plain,
+                };
+
                 let _ = writeln!(
                     out,
-                    "{status_styled} {kind_styled}  {}{}{}",
-                    style.bold(&title_plain),
+                    "{status_styled} {kind_styled}  {title_styled}{}{}",
                     " ".repeat(gap),
                     style.dim(&path_trunc)
                 );
             }
             KbEntry::Source(s) => {
-                let (glyph, label) = match s.status {
-                    crate::kb::model::ReadingStatus::Reading => ("◐", "reading"),
-                    crate::kb::model::ReadingStatus::Unread => ("●", "unread"),
-                    crate::kb::model::ReadingStatus::Inbox => ("●", "inbox"),
-                    crate::kb::model::ReadingStatus::Read => ("✓", "read"),
-                    crate::kb::model::ReadingStatus::Archived => ("◌", "archived"),
-                };
-                let status_plain = pad_display(&truncate_display(&format!("{glyph} {label}"), STATUS_W), STATUS_W);
+                let status_plain = pad_display(
+                    &truncate_display(&format!("{} {}", s.status.mark(), s.status.as_str()), STATUS_W),
+                    STATUS_W,
+                );
                 let status_styled = match s.status {
-                    crate::kb::model::ReadingStatus::Reading => style.bold_cyan(&status_plain),
-                    crate::kb::model::ReadingStatus::Unread
-                    | crate::kb::model::ReadingStatus::Inbox => style.yellow(&status_plain),
-                    crate::kb::model::ReadingStatus::Read => style.green(&status_plain),
-                    crate::kb::model::ReadingStatus::Archived => style.dim(&status_plain),
+                    ReadingStatus::Reading => style.bold_cyan(&status_plain),
+                    ReadingStatus::Unread | ReadingStatus::Inbox => style.dim(&status_plain),
+                    ReadingStatus::Read => style.green(&status_plain),
+                    ReadingStatus::Archived => style.dim(&status_plain),
                 };
 
                 let kind_pad = pad_display(&truncate_display(s.kind.as_str(), kind_w), kind_w);
@@ -1714,6 +2016,11 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
                     .max(18);
                 let title_plain = truncate_display(&s.title, title_budget);
                 let title_w = title_plain.width();
+                let title_styled = match s.status {
+                    ReadingStatus::Reading => style.bold(&title_plain),
+                    ReadingStatus::Archived => style.dim(&title_plain),
+                    _ => title_plain,
+                };
                 let gap = line_width
                     .saturating_sub(left_prefix_w + title_w + right_w)
                     .max(2);
@@ -1742,7 +2049,7 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
                 };
 
                 let line = format!(
-                    "{status_styled} {kind_styled}  {title_plain}{}{byline_styled}  {topics_styled}{slug_tail}",
+                    "{status_styled} {kind_styled}  {title_styled}{}{byline_styled}  {topics_styled}{slug_tail}",
                     " ".repeat(gap)
                 );
                 let _ = writeln!(out, "{}", line.trim_end());
@@ -2213,5 +2520,49 @@ mod tests {
         let report = bridge.doctor().unwrap();
         let doc_txt = render_doctor(&report, &st);
         assert!(doc_txt.contains("Everything looks clean"));
+
+        // Verify area color tints non-terminal containers (Research, Scify) and leaf type marks
+        // (◆) without tinting leaf milestone titles.
+        let colored = render_tree(&snap, None, false, None, false, &Style::colored());
+        assert!(
+            colored.contains("\x1b[34mResearch\x1b[0m"),
+            "container area title should use area color"
+        );
+        assert!(
+            colored.contains("\x1b[34mScify\x1b[0m"),
+            "container project title should use area color"
+        );
+        assert!(
+            colored.contains("\x1b[34m◆\x1b[0m"),
+            "milestone glyph ◆ should use area color"
+        );
+        assert!(
+            !colored.contains("\x1b[34mICML workshop abstract deadline\x1b[0m"),
+            "leaf milestone title must NOT be tinted with area color"
+        );
+
+        // Verify dynamic legend reflects live config, all states, and KB statuses
+        let cfg = bridge.notebook().config().unwrap();
+        let tpls = bridge.notebook().template_names().unwrap();
+        let scopes = bridge.vault_mut().scopes().unwrap();
+        let legend_txt = render_legend(&cfg, &tpls, &scopes, false, &st);
+        for needle in [
+            "Lifecycle Glyphs",
+            "Plane 1 — Configured Types",
+            "area",
+            "project",
+            "task",
+            "milestone",
+            "event",
+            "Plane 2 — Knowledge Base",
+            "planned",
+            "unread / inbox",
+            "scify/legibility",
+        ] {
+            assert!(
+                legend_txt.contains(needle),
+                "legend missing `{needle}`:\n{legend_txt}"
+            );
+        }
     }
 }

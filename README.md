@@ -102,6 +102,7 @@ bn history [REF] [-n 0]                # Audit log (-n 0 shows all commits)
 bn undo [REV]                          # Undo latest Plane 1 commit (skips KB commits)
 bn restore <ID>                        # Recover a deleted item from git history
 bn types                               # Configured types, roles, marks, statuses, templates
+bn legend                              # Single-page reference of all states, types, glyphs & colors (Tasks + KB)
 bn doctor                              # Cross-plane integrity check (Plane 1 + KB + refs)
 ```
 

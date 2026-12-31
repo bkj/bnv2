@@ -15,12 +15,13 @@ use crate::bridge::{Bridge, KbTarget};
 use crate::cli::render::{self, Style};
 use crate::demo;
 use crate::error::{BnError, Result};
+use crate::kb::model::{DocStatus, PLAIN_NOTE_MARK, ReadingStatus, SourceKind};
 use crate::kb::vault::OpenTarget;
-use crate::tasks::config::DateField;
+use crate::tasks::config::{DEFAULT_CONFIG, DateField, parse_config};
 use crate::tasks::dates;
 use crate::tasks::history::Commit;
 use crate::tasks::model::{
-    AttachmentKind, Item, Priority, State, clean_flag, clean_tags_str,
+    AttachmentKind, COLORS, Item, Priority, State, clean_flag, clean_tags_str,
 };
 use crate::tasks::notebook::{AddParams, Notebook, PatchField, UpdatePatch};
 use crate::tasks::snapshot::{Agenda, CalendarEntry, Filter, ItemView, Snapshot};
@@ -1090,6 +1091,69 @@ pub fn cmd_types(ctx: &Ctx) -> Result<i32> {
     } else {
         let st = Style::stdout();
         print!("{}", render::render_types(&config, &templates, &st));
+    }
+    Ok(0)
+}
+
+pub fn cmd_legend(ctx: &Ctx) -> Result<i32> {
+    // Load live config, templates, and KB scopes if a notebook exists; otherwise fall back
+    // cleanly to DEFAULT_CONFIG so `bn legend` works anywhere.
+    let (config, templates, scopes, using_default) = match Bridge::open(&ctx.home, ctx.actor.clone())
+    {
+        Ok(mut bridge) => {
+            let cfg = bridge.notebook().config()?;
+            let tpls = bridge.notebook().template_names()?;
+            let sc = bridge.vault_mut().scopes().unwrap_or_default();
+            (cfg, tpls, sc, false)
+        }
+        Err(_) => (
+            parse_config(DEFAULT_CONFIG)?,
+            vec!["opportunity".to_string()],
+            Vec::new(),
+            true,
+        ),
+    };
+
+    if ctx.json {
+        let states: Vec<_> = State::ALL
+            .iter()
+            .map(|s| serde_json::json!({ "name": s.as_str(), "mark": s.mark(), "closed": s.is_closed() }))
+            .collect();
+        let priorities: Vec<_> = Priority::ALL
+            .iter()
+            .map(|p| serde_json::json!({ "name": p.as_str() }))
+            .collect();
+        let doc_statuses: Vec<_> = DocStatus::ALL
+            .iter()
+            .map(|s| serde_json::json!({ "name": s.as_str(), "mark": s.mark(), "live": s.is_live() }))
+            .collect();
+        let reading_statuses: Vec<_> = ReadingStatus::ALL
+            .iter()
+            .map(|s| serde_json::json!({ "name": s.as_str(), "mark": s.mark() }))
+            .collect();
+        let source_kinds: Vec<&str> = SourceKind::ALL.iter().map(|k| k.as_str()).collect();
+        render::print_json(&serde_json::json!({
+            "using_default_config": using_default,
+            "default_type": config.default_type,
+            "types": config.types,
+            "templates": templates,
+            "states": states,
+            "priorities": priorities,
+            "colors": COLORS,
+            "kb": {
+                "plain_note_mark": PLAIN_NOTE_MARK,
+                "doc_statuses": doc_statuses,
+                "reading_statuses": reading_statuses,
+                "source_kinds": source_kinds,
+                "scopes": scopes,
+            },
+        }))?;
+    } else {
+        let st = Style::stdout();
+        print!(
+            "{}",
+            render::render_legend(&config, &templates, &scopes, using_default, &st)
+        );
     }
     Ok(0)
 }
