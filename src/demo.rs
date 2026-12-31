@@ -120,7 +120,7 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
     )?;
 
     // Unfiled inbox source so the Inbox/Unread lens has something ready to triage.
-    bridge.vault_mut().add_source_from_fetched(
+    let tweet = bridge.vault_mut().add_source_from_fetched(
         FetchedSource {
             kind: SourceKind::Tweet,
             source: "https://x.com/researcher/status/1900000000000000001".into(),
@@ -138,6 +138,45 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         &sv(&["rust"]),
         None,
         false,
+    )?;
+    bridge.vault_mut().update_source_meta(
+        &tweet.source.path,
+        SourceMetaPatch {
+            reading_status: Some(ReadingStatus::Inbox),
+            ..SourceMetaPatch::default()
+        },
+    )?;
+
+    // Local archived file source so both `file` kind and `archived` reading status are demonstrated.
+    let spec_file = bridge.vault_mut().add_source_from_fetched(
+        FetchedSource {
+            kind: SourceKind::File,
+            source: "harbor-telemetry-schema.txt".into(),
+            title: "Harbor Warehouse Telemetry Schema Spec".into(),
+            authors: vec!["Harbor Infra".into()],
+            year: Some(2025),
+            raw_bytes: Some(
+                b"Warehouse Telemetry Feed v2\nfields: timestamp, site_id, sku_velocity, dock_queue\n"
+                    .to_vec(),
+            ),
+            raw_ext: Some("txt".into()),
+            extracted_text: Some(
+                "Warehouse Telemetry Feed v2: daily CSV + webhook schema covering 3 coastal depots."
+                    .into(),
+            ),
+            ..FetchedSource::default()
+        },
+        &sv(&["bizdev/harbor"]),
+        &sv(&["spec"]),
+        None,
+        false,
+    )?;
+    bridge.vault_mut().update_source_meta(
+        &spec_file.source.path,
+        SourceMetaPatch {
+            reading_status: Some(ReadingStatus::Archived),
+            ..SourceMetaPatch::default()
+        },
     )?;
 
     let ortiz_slug = &ortiz.source.slug;
@@ -240,6 +279,36 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
              operators rarely inspect raw covariance matrices; they reason in *corridors* and *clusters*.\n\
              Penalizing disconnected sensor islands aligns optimization geometry with human mental models.\n"
         )),
+    )?;
+
+    bridge.vault_mut().create_note(
+        "scify/legibility/coastal-dataset-prep.md",
+        None,
+        Some(DocStatus::Done),
+        Some("experiment"),
+        Some("~/code/scify-legibility"),
+        &[],
+        &sv(&["dataset"]),
+        Some(
+            "# 64-Node Coastal Benchmark Dataset\n\n\
+             Completed preprocessing and checksum verification for the 64-node coastal sensor grid.\n\
+             Used as the shared input to [[scify/legibility/greedy-experiment]].\n",
+        ),
+    )?;
+
+    bridge.vault_mut().create_note(
+        "scify/graph-neural-baseline.md",
+        None,
+        Some(DocStatus::Parked),
+        Some("thread"),
+        None,
+        &[],
+        &sv(&["gnn"]),
+        Some(
+            "# Graph Neural Placement Baseline\n\n\
+             Parked for now — submodular lazy greedy is far more legible and hits 98% of oracle.\n\
+             Revisit only if non-monotone objectives become necessary.\n",
+        ),
     )?;
 
     // --- Scope: bizdev/harbor ---
@@ -420,12 +489,32 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         ..AddParams::default()
     })?;
 
-    // One completed task so show-closed toggle & progress bars are immediately demonstrable.
+    // Low-priority undated task so both `↓` priority and the `No date` bucket are shown.
+    bridge.notebook().add(AddParams {
+        title: "Clean up old S3 scratch buckets".into(),
+        item_type: Some("task".into()),
+        parent: Some(ops.id.clone()),
+        priority: Some(Priority::Low),
+        tags: vec!["ops".into()],
+        ..AddParams::default()
+    })?;
+
+    // Subtask under a task to demonstrate organic task -> subtask nesting.
+    bridge.notebook().add(AddParams {
+        title: "Export variance plots for appendix".into(),
+        item_type: Some("task".into()),
+        parent: Some(baseline_task.id.clone()),
+        due: Some(fmt(2)),
+        kb_ref: Some("scify/legibility/greedy-experiment.md".into()),
+        ..AddParams::default()
+    })?;
+
+    // One completed task so `✓` done, show-closed toggle, & progress bars are demonstrable.
     let done_task = bridge.notebook().add(AddParams {
         title: "Set up 64-node coastal benchmark dataset".into(),
         item_type: Some("task".into()),
         parent: Some(scify_proj.id.clone()),
-        kb_ref: Some("scify/legibility/greedy-experiment.md".into()),
+        kb_ref: Some("scify/legibility/coastal-dataset-prep.md".into()),
         ..AddParams::default()
     })?;
     bridge.notebook().finish(
@@ -435,12 +524,30 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
         false,
     )?;
 
+    // One dropped task so `×` dropped is demonstrable with `bn tree -a` / TUI `a`.
+    let dropped_task = bridge.notebook().add(AddParams {
+        title: "Explore legacy SOAP telemetry connector".into(),
+        item_type: Some("task".into()),
+        parent: Some(harbor.id.clone()),
+        kb_ref: Some("bizdev/harbor/pilot-brief.md".into()),
+        ..AddParams::default()
+    })?;
+    bridge.notebook().finish(
+        &dropped_task.id,
+        Some("Superseded by REST webhook feed."),
+        None,
+        true,
+    )?;
+
     Ok(bridge)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kb::model::KbEntry;
+    use crate::kb::vault::KbFilter;
+    use std::collections::HashSet;
     use tempfile::TempDir;
 
     #[test]
@@ -449,10 +556,58 @@ mod tests {
         let mut bridge = create_demo(tmp.path(), Some("demo".into())).unwrap();
 
         let snap = bridge.notebook().snapshot().unwrap();
-        assert!(snap.items().len() >= 14);
+        assert!(snap.items().len() >= 17);
         let agenda = snap.agenda();
         assert!(!agenda.focus.is_empty());
         assert!(!agenda.overdue.is_empty());
+        assert!(!agenda.undated.is_empty());
+
+        // Verify all 5 default types, all 5 states, all 3 priorities, blocked, focus, and repeat.
+        let types: HashSet<&str> = snap.items().iter().map(|i| i.item_type.as_str()).collect();
+        for expected in ["area", "project", "milestone", "task", "event"] {
+            assert!(types.contains(expected), "demo missing type `{expected}`");
+        }
+        let states: HashSet<State> = snap.items().iter().map(|i| snap.state(i)).collect();
+        for expected in State::ALL {
+            assert!(states.contains(&expected), "demo missing state `{expected}`");
+        }
+        let prios: HashSet<Priority> = snap.items().iter().map(|i| i.priority).collect();
+        for expected in Priority::ALL {
+            assert!(prios.contains(&expected), "demo missing priority `{expected:?}`");
+        }
+        assert!(snap.items().iter().any(|i| snap.is_blocked(i)));
+        assert!(snap.items().iter().any(|i| i.repeat.is_some()));
+
+        // Verify all KB doc statuses (+ plain note), source kinds, and reading statuses.
+        let entries = bridge.vault_mut().list_entries(&KbFilter::default()).unwrap();
+        let mut doc_statuses = HashSet::new();
+        let mut has_plain_note = false;
+        let mut src_kinds = HashSet::new();
+        let mut read_statuses = HashSet::new();
+        for e in &entries {
+            match e {
+                KbEntry::Doc(d) => match d.status {
+                    Some(st) => {
+                        doc_statuses.insert(st);
+                    }
+                    None => has_plain_note = true,
+                },
+                KbEntry::Source(s) => {
+                    src_kinds.insert(s.kind);
+                    read_statuses.insert(s.status);
+                }
+            }
+        }
+        assert!(has_plain_note, "demo missing plain note");
+        for expected in DocStatus::ALL {
+            assert!(doc_statuses.contains(&expected), "demo missing doc status `{expected}`");
+        }
+        for expected in [SourceKind::Paper, SourceKind::Web, SourceKind::Tweet, SourceKind::File] {
+            assert!(src_kinds.contains(&expected), "demo missing source kind `{expected}`");
+        }
+        for expected in ReadingStatus::ALL {
+            assert!(read_statuses.contains(&expected), "demo missing reading status `{expected}`");
+        }
 
         let scopes = bridge.vault_mut().scopes().unwrap();
         assert!(scopes.iter().any(|s| s.scope == "scify/legibility"));

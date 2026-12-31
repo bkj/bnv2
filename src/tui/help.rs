@@ -118,14 +118,16 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
                 .fg(theme.star)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("in focus    ", theme.text()),
+        Span::styled("focus   ", theme.text()),
         Span::styled(
             "! ",
             Style::default()
                 .fg(theme.alarm)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("high priority    ", theme.text()),
+        Span::styled("high   ", theme.text()),
+        Span::styled("↓ ", theme.dim()),
+        Span::styled("low   ", theme.text()),
         Span::styled("↻ ", theme.muted()),
         Span::styled("repeats", theme.text()),
     ]));
@@ -136,9 +138,9 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
                 .fg(theme.kb_badge)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("linked to KB    ", theme.text()),
-        Span::styled("⊘ ", Style::default().fg(theme.alarm)),
-        Span::styled("blocked by open item", theme.text()),
+        Span::styled("KB link  │  ", theme.text()),
+        Span::styled("KB: ", theme.muted()),
+        Span::styled("● active/unread · ◐ pending/reading · ○ planned · ◇ note · ✓ done/read · ◌ parked/archived", theme.dim()),
     ]));
 
     if inner.width >= 70 {

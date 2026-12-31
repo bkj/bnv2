@@ -283,7 +283,7 @@ fn format_signal_gutter(item: &Item, style: &Style) -> String {
     format!("{focus_ch} {prio_ch} ")
 }
 
-/// Crisp 1-line dim footer legend explaining every symbol shown in Plane 1 CLI views.
+/// Crisp dim footer legend explaining every symbol shown in Plane 1 CLI views.
 fn format_tasks_footer(config: &Config, style: &Style) -> String {
     let mut type_parts: Vec<String> = Vec::new();
     for t in &config.types {
@@ -296,10 +296,17 @@ fn format_tasks_footer(config: &Config, style: &Style) -> String {
     right_group.push("↻ repeats".to_string());
 
     let line = format!(
-        "★ focus  ! high  │  ○ todo  ◐ doing  ◌ waiting  ⊘ blocked  ✓ done  │  {}",
+        "★ focus  ! high  ↓ low  │  ○ todo  ◐ doing  ◌ waiting  ⊘ blocked  ✓ done  × dropped  │  {}",
         right_group.join("  ")
     );
     style.dim(&line)
+}
+
+/// Crisp dim footer legend explaining every status and kind shown in `bn kb ls`.
+fn format_kb_footer(style: &Style) -> String {
+    style.dim(
+        "Docs: ● active  ◐ pending  ○ planned  ◇ note  ✓ done  ◌ parked  │  Sources: ● inbox/unread  ◐ reading  ✓ read  ◌ archived  (paper · web · tweet · file)",
+    )
 }
 
 /// Fixed column widths computed across all visible rows in a table-like list or tree.
@@ -1742,6 +1749,7 @@ pub fn render_kb_list(entries: &[KbEntry], show_ids: bool, style: &Style) -> Str
             }
         }
     }
+    let _ = writeln!(out, "\n{}", format_kb_footer(style));
     out
 }
 
