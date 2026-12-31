@@ -188,6 +188,7 @@ impl LayoutTier {
 pub enum Focus {
     #[default]
     Main,
+    TreeCellEdit,
     CalendarGrid,
     CalendarAgenda,
     HistoryDiff,
@@ -209,6 +210,10 @@ impl Focus {
             self,
             Focus::InspectorFieldSelect | Focus::InspectorFieldEdit | Focus::InspectorDropdown
         )
+    }
+
+    pub fn is_any_task_edit(self) -> bool {
+        self.is_inspector_edit() || self == Focus::TreeCellEdit
     }
 
     pub fn is_inspector(self) -> bool {
@@ -588,6 +593,10 @@ impl TaskField {
         TaskField::BlockedBy,
     ];
 
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|f| *f == self).unwrap_or(0)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Title => "Title",
@@ -618,6 +627,66 @@ impl TaskField {
 
     pub fn is_enum_or_toggle(self) -> bool {
         self.is_dropdown() || self.is_toggle()
+    }
+}
+
+/// Spreadsheet-style cells addressable left-to-right on a row in LHS Tree Direct Edit mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TreeCell {
+    Focus,
+    Priority,
+    Status,
+    #[default]
+    Title,
+    KbRef,
+    Repeat,
+    When,
+}
+
+impl TreeCell {
+    pub const ALL: [TreeCell; 7] = [
+        TreeCell::Focus,
+        TreeCell::Priority,
+        TreeCell::Status,
+        TreeCell::Title,
+        TreeCell::KbRef,
+        TreeCell::Repeat,
+        TreeCell::When,
+    ];
+
+    pub fn to_task_field(self) -> TaskField {
+        match self {
+            TreeCell::Focus => TaskField::Focus,
+            TreeCell::Priority => TaskField::Priority,
+            TreeCell::Status => TaskField::Status,
+            TreeCell::Title => TaskField::Title,
+            TreeCell::KbRef => TaskField::KbRef,
+            TreeCell::Repeat => TaskField::Repeat,
+            TreeCell::When => TaskField::When,
+        }
+    }
+
+    pub fn from_task_field(field: TaskField) -> Option<Self> {
+        match field {
+            TaskField::Focus => Some(TreeCell::Focus),
+            TaskField::Priority => Some(TreeCell::Priority),
+            TaskField::Status | TaskField::Type | TaskField::BlockedBy => Some(TreeCell::Status),
+            TaskField::Title | TaskField::Color => Some(TreeCell::Title),
+            TaskField::KbRef => Some(TreeCell::KbRef),
+            TaskField::Repeat => Some(TreeCell::Repeat),
+            TaskField::When => Some(TreeCell::When),
+            TaskField::Parent | TaskField::Tags => None,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|c| *c == self).unwrap_or(3) as isize;
+        let next = (idx + delta).clamp(0, (Self::ALL.len() - 1) as isize) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn label(self) -> &'static str {
+        self.to_task_field().label()
     }
 }
 
@@ -958,6 +1027,8 @@ pub struct InspectorState {
     pub dropdown: Option<InspectorDropdown>,
     /// Staged unsaved edits across fields until the user explicitly saves (`Ctrl-S`).
     pub draft: Option<InspectorDraft>,
+    /// When true, closing a dropdown or text edit returns to LHS `Focus::TreeCellEdit`.
+    pub return_to_tree_cell: bool,
     /// Live validation preview (e.g. parsed date span or next 2 repeats).
     pub live_hint: Option<String>,
     /// Inline validation error shown directly beneath the active field.
@@ -1051,6 +1122,8 @@ pub struct TasksState {
     pub search_query: String,
     /// Currently selected Plane 1 item ID (preserved across refreshes & workspace switches!).
     pub selected_id: Option<String>,
+    /// Active column cell when in LHS Tree Direct Cell-Edit mode (`Focus::TreeCellEdit`).
+    pub tree_cell: TreeCell,
     pub tree_scroll: usize,
     pub now_scroll: usize,
     pub undated_folded: bool,
@@ -1087,6 +1160,7 @@ impl Default for TasksState {
             focus_only: false,
             search_query: String::new(),
             selected_id: None,
+            tree_cell: TreeCell::Title,
             tree_scroll: 0,
             now_scroll: 0,
             undated_folded: true,
@@ -1267,6 +1341,7 @@ pub enum HitTarget {
     BreadcrumbRoot,
     BreadcrumbItem(String),
     ClearFilters,
+    ToggleLegend,
     Pane(Focus),
     TreeRow { id: String, on_chevron: bool },
     NowRow { idx: usize },

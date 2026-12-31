@@ -12,7 +12,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::tasks::config::Role;
 use crate::tasks::model::{Item, Priority};
 use crate::tasks::snapshot::{Bucket, Snapshot};
-use crate::tui::state::{Focus, HitTarget, LayoutRegions, TasksState, TreeRow};
+use crate::tui::state::{
+    Focus, HitTarget, InspectorState, LayoutRegions, TaskField, TasksState, TreeRow,
+};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
     item_matches_search, item_when_parts, mark_style, pane_block, pane_title, render_scrollbar,
@@ -189,6 +191,7 @@ pub fn render_tree(
     area: Rect,
     snap: &Snapshot,
     tasks: &mut TasksState,
+    inspector: &InspectorState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -198,11 +201,60 @@ pub fn render_tree(
     }
     regions.push(area, HitTarget::Pane(Focus::Main));
 
-    let focused = focus == Focus::Main;
+    let focused = matches!(focus, Focus::Main | Focus::TreeCellEdit);
     let rows = build_tree_rows(snap, tasks);
 
-    let title = format!("Tree ({})", rows.len());
-    let block = pane_block(pane_title(title, focused, theme), focused, theme);
+    let active_field: Option<TaskField> = if focus == Focus::TreeCellEdit {
+        Some(tasks.tree_cell.to_task_field())
+    } else if focus.is_inspector_edit() {
+        Some(TaskField::ALL[inspector.field_idx.min(TaskField::ALL.len() - 1)])
+    } else {
+        None
+    };
+
+    // If the user is inspecting/editing the Parent field, remember the selected item's
+    // effective parent ID so we can visually accent that parent branch in the Tree!
+    let highlighted_parent_id: Option<String> = if active_field == Some(TaskField::Parent) {
+        tasks.selected_id.as_deref().and_then(|sid| {
+            if let Some(d) = inspector.task_draft_for(sid) {
+                if let Some(ref staged_p) = d.parent {
+                    return staged_p.clone();
+                }
+            }
+            snap.parent_id(sid).map(str::to_string)
+        })
+    } else {
+        None
+    };
+
+    let title_line = if focus == Focus::TreeCellEdit {
+        let mut spans = vec![
+            Span::styled(
+                format!(" Tree ({}) ", rows.len()),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("[CELL: {}] ", tasks.tree_cell.label()),
+                Style::default()
+                    .fg(theme.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if inspector.has_unsaved_edits() {
+            spans.push(Span::styled(
+                "· unsaved ",
+                Style::default()
+                    .fg(theme.warn)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        pane_title(format!("Tree ({})", rows.len()), focused, theme)
+    };
+    let block = pane_block(title_line, focused, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -274,11 +326,30 @@ pub fn render_tree(
             width: inner.width,
             height: 1,
         };
-        let Some(item) = snap.get(&row.id) else {
+        let Some(base_item) = snap.get(&row.id) else {
             continue;
         };
 
         let is_selected = tasks.selected_id.as_deref() == Some(row.id.as_str());
+        let is_highlighted_parent = !is_selected
+            && highlighted_parent_id.as_deref() == Some(row.id.as_str());
+
+        // Overlay staged Inspector draft onto the selected row so edits preview LIVE on LHS!
+        let draft_for_row = if is_selected {
+            inspector.task_draft_for(&base_item.id)
+        } else {
+            None
+        };
+        let preview_owned = draft_for_row.map(|d| d.apply_to_item(base_item));
+        let item = preview_owned.as_ref().unwrap_or(base_item);
+        let staged_when = draft_for_row.and_then(|d| d.when_display.as_deref());
+
+        let cell_field = if is_selected { active_field } else { None };
+        let outline_style = Style::default()
+            .bg(theme.accent)
+            .fg(theme.bg)
+            .add_modifier(Modifier::BOLD);
+
         let row_bg = if is_selected {
             if focused {
                 theme.selection
@@ -306,11 +377,18 @@ pub fn render_tree(
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut left_w = 0usize;
 
-        // 1. Selection bar
+        // 1. Selection / parent-link bar
         let (bar_glyph, bar_style) = if is_selected && focused {
             ("▎", Style::default().fg(theme.accent).bg(row_bg))
         } else if is_selected {
             ("▏", Style::default().fg(theme.fg_dim).bg(row_bg))
+        } else if is_highlighted_parent {
+            (
+                "↳",
+                Style::default()
+                    .fg(theme.warn)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
             (" ", base_bg)
         };
@@ -320,7 +398,10 @@ pub fn render_tree(
         // 2. Fixed far-left signal gutter (Option A: Focus ★, Priority !/↓)
         let wide_gutter = width >= 76;
         if width >= 26 {
-            let focus_span = if item.focus {
+            let focus_outlined = cell_field == Some(TaskField::Focus);
+            let focus_span = if focus_outlined {
+                Span::styled(if item.focus { "★" } else { "☆" }, outline_style)
+            } else if item.focus {
                 Span::styled(
                     "★",
                     Style::default()
@@ -331,16 +412,27 @@ pub fn render_tree(
             } else {
                 Span::styled(" ", base_bg)
             };
-            let prio_span = match item.priority {
-                Priority::High => Span::styled(
-                    "!",
-                    Style::default()
-                        .fg(theme.alarm)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(base_bg),
-                ),
-                Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
-                Priority::Normal => Span::styled(" ", base_bg),
+
+            let prio_outlined = cell_field == Some(TaskField::Priority);
+            let prio_span = if prio_outlined {
+                let g = match item.priority {
+                    Priority::High => "!",
+                    Priority::Low => "↓",
+                    Priority::Normal => "·",
+                };
+                Span::styled(g, outline_style)
+            } else {
+                match item.priority {
+                    Priority::High => Span::styled(
+                        "!",
+                        Style::default()
+                            .fg(theme.alarm)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(base_bg),
+                    ),
+                    Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
+                    Priority::Normal => Span::styled(" ", base_bg),
+                }
             };
             spans.push(focus_span);
             if wide_gutter {
@@ -403,17 +495,28 @@ pub fn render_tree(
         ));
         left_w += 2;
 
-        // 5. Mark glyph (omitted cleanly on non-terminal containers like area/project)
+        // 5. Mark glyph (omitted cleanly on non-terminal containers unless outlined during edit)
         let mark = snap.mark(item);
-        if !mark.is_empty() {
-            let m_style = if is_selected {
+        let mark_outlined = matches!(
+            cell_field,
+            Some(TaskField::Status | TaskField::Type | TaskField::BlockedBy)
+        );
+        if !mark.is_empty() || mark_outlined {
+            let glyph_display = if mark.is_empty() {
+                snap.state(item).mark().to_string()
+            } else {
+                mark.clone()
+            };
+            let m_style = if mark_outlined {
+                outline_style
+            } else if is_selected {
                 mark_style(snap, item, theme).bg(row_bg)
             } else {
                 mark_style(snap, item, theme)
             };
-            let mark_text = format!("{mark} ");
-            left_w += mark_text.width();
-            spans.push(Span::styled(mark_text, m_style));
+            left_w += glyph_display.width() + 1;
+            spans.push(Span::styled(glyph_display, m_style));
+            spans.push(Span::styled(" ", base_bg));
         }
 
         // 6. Right-aligned tabular metadata: indicators (`≡`/`↻`) + two aligned date columns (modifier + date)
@@ -421,12 +524,18 @@ pub fn render_tree(
         let mut right_w = 0usize;
 
         // Compact fixed 2-cell indicators slot (`≡` KB link, `↻` repeat)
-        let kb_span = if item.kb_ref.is_some() {
+        let kb_outlined = cell_field == Some(TaskField::KbRef);
+        let kb_span = if kb_outlined {
+            Span::styled(if item.kb_ref.is_some() { "≡" } else { "·" }, outline_style)
+        } else if item.kb_ref.is_some() {
             Span::styled("≡", Style::default().fg(theme.kb_badge).patch(base_bg))
         } else {
             Span::styled(" ", base_bg)
         };
-        let rep_span = if item.repeat.is_some() {
+        let rep_outlined = cell_field == Some(TaskField::Repeat);
+        let rep_span = if rep_outlined {
+            Span::styled(if item.repeat.is_some() { "↻" } else { "·" }, outline_style)
+        } else if item.repeat.is_some() {
             Span::styled("↻", theme.muted().patch(base_bg))
         } else {
             Span::styled(" ", base_bg)
@@ -435,30 +544,60 @@ pub fn render_tree(
         right_spans.push(rep_span);
         right_w += 2;
 
+        let when_outlined = cell_field == Some(TaskField::When);
         let split_dates = width >= 54;
         if split_dates {
             const MOD_COL_W: usize = 9;
             const DATE_COL_W: usize = 6;
-            if let Some((mod_text, mod_style, date_text, date_style)) =
+            const FULL_WHEN_W: usize = MOD_COL_W + 2 + DATE_COL_W;
+            if let Some(staged) = staged_when {
+                let txt = if staged.is_empty() { "(no date)" } else { staged };
+                let trunc = truncate_width(txt, FULL_WHEN_W);
+                let pad_w = FULL_WHEN_W.saturating_sub(trunc.width());
+                right_spans.push(Span::styled("  ", base_bg));
+                let st = if when_outlined {
+                    outline_style
+                } else {
+                    Style::default().fg(theme.warn).patch(base_bg)
+                };
+                right_spans.push(Span::styled(format!("{}{trunc}", " ".repeat(pad_w)), st));
+                right_spans.push(Span::styled(" ", base_bg));
+            } else if let Some((mod_text, mod_style, date_text, date_style)) =
                 item_when_parts(snap, item, theme)
             {
                 let m_trunc = truncate_width(&mod_text, MOD_COL_W);
                 let m_pad = MOD_COL_W.saturating_sub(m_trunc.width());
-                right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
-                right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
-
                 let d_trunc = truncate_width(&date_text, DATE_COL_W);
                 let d_pad = DATE_COL_W.saturating_sub(d_trunc.width());
-                right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
-                right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                if when_outlined {
+                    right_spans.push(Span::styled("  ", base_bg));
+                    let combined = format!(
+                        "{}{m_trunc}  {}{d_trunc}",
+                        " ".repeat(m_pad),
+                        " ".repeat(d_pad)
+                    );
+                    right_spans.push(Span::styled(combined, outline_style));
+                    right_spans.push(Span::styled(" ", base_bg));
+                } else {
+                    right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
+                    right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
+                    right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
+                    right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                    right_spans.push(Span::styled(" ", base_bg));
+                }
+            } else if when_outlined {
+                right_spans.push(Span::styled("  ", base_bg));
+                let lbl = "(no date)";
+                let pad_w = FULL_WHEN_W.saturating_sub(lbl.width());
+                right_spans.push(Span::styled(
+                    format!("{}{lbl}", " ".repeat(pad_w)),
+                    outline_style,
+                ));
                 right_spans.push(Span::styled(" ", base_bg));
             } else {
-                right_spans.push(Span::styled(
-                    " ".repeat(2 + MOD_COL_W + 2 + DATE_COL_W + 1),
-                    base_bg,
-                ));
+                right_spans.push(Span::styled(" ".repeat(2 + FULL_WHEN_W + 1), base_bg));
             }
-            right_w += 2 + MOD_COL_W + 2 + DATE_COL_W + 1;
+            right_w += 2 + FULL_WHEN_W + 1;
         } else {
             const COMPACT_W: usize = 8;
             if let Some((mod_text, mod_style, date_text, date_style)) =
@@ -472,7 +611,18 @@ pub fn render_tree(
                 let trunc = truncate_width(&txt, COMPACT_W);
                 let pad_d = COMPACT_W.saturating_sub(trunc.width());
                 right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
-                right_spans.push(Span::styled(trunc, st.patch(base_bg)));
+                right_spans.push(Span::styled(
+                    trunc,
+                    if when_outlined {
+                        outline_style
+                    } else {
+                        st.patch(base_bg)
+                    },
+                ));
+                right_spans.push(Span::styled(" ", base_bg));
+            } else if when_outlined {
+                right_spans.push(Span::styled(" ", base_bg));
+                right_spans.push(Span::styled("  (date)", outline_style));
                 right_spans.push(Span::styled(" ", base_bg));
             } else {
                 right_spans.push(Span::styled(" ".repeat(1 + COMPACT_W + 1), base_bg));
@@ -530,7 +680,14 @@ pub fn render_tree(
 
         let state = snap.state(item);
         let role = snap.effective_type(item).role;
-        let title_style = if state.is_closed() {
+        let title_outlined = matches!(cell_field, Some(TaskField::Title | TaskField::Color));
+        let title_style = if title_outlined {
+            outline_style
+        } else if is_highlighted_parent {
+            Style::default()
+                .fg(theme.warn)
+                .add_modifier(Modifier::BOLD)
+        } else if state.is_closed() {
             theme
                 .dim()
                 .add_modifier(Modifier::CROSSED_OUT)
@@ -671,6 +828,7 @@ mod tests {
         tasks.selected_id = Some("t1".into());
         let theme = Theme::dark();
 
+        let insp = InspectorState::default();
         for (w, h) in [(0, 0), (5, 3), (40, 12), (80, 24)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -682,6 +840,7 @@ mod tests {
                         frame.area(),
                         &snap,
                         &mut tasks,
+                        &insp,
                         Focus::Main,
                         &theme,
                         &mut regions,

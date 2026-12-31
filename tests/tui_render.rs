@@ -313,7 +313,7 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     );
 
     // 1. Verify Left/Right in Tree strictly control folding (never jump to RHS or change row),
-    //    and Enter on a leaf task opens inline Edit Mode directly (never jumps to KB!).
+    //    and Enter on a leaf enters Direct Tree Cell-Edit Mode (`Focus::TreeCellEdit`) — never KB!
     app.handle_key(key(KeyCode::Char('l'))); // right on leaf -> no-op, stays in Main
     assert_eq!(app.focus(), Focus::Main);
     assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
@@ -321,26 +321,48 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_eq!(app.focus(), Focus::Main);
     assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
 
-    // Enter on leaf task -> directly enters inline Edit Mode (and stays in Tasks, NOT KB!)
+    // Enter on leaf task -> Direct Spreadsheet Cell-Edit Mode (`TreeCellEdit`) on Title cell
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.workspace(), Workspace::Tasks);
-    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
-    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.focus(), Focus::TreeCellEdit);
+    let cell_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        cell_screen.contains("[CELL: Title]"),
+        "expected `[CELL: Title]` indicator in Tree Cell-Edit mode:\n{cell_screen}"
+    );
+    // Left moves Title -> Status -> Priority; Enter opens the exact RHS Priority dropdown!
+    app.handle_key(key(KeyCode::Left)); // Status
+    app.handle_key(key(KeyCode::Left)); // Priority
+    let prio_cell_screen = render_to_string(&mut app, 120, 40);
+    assert!(prio_cell_screen.contains("[CELL: Priority]"));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    // In dropdown: Right/Down goes next, Left/Up goes previous!
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Esc)); // closes dropdown back to TreeCellEdit
+    assert_eq!(app.focus(), Focus::TreeCellEdit);
+    app.handle_key(key(KeyCode::Esc)); // exits TreeCellEdit cleanly back to Main
     assert_eq!(app.focus(), Focus::Main);
 
-    // Dropdown picker + explicit-save draft flow with dependency-first field order:
+    // Dropdown picker + Enter-saves flow with dependency-first field order:
     // Field 0 = Title, Field 1 = Type, Field 2 = Status.
+    // Browsing a dropdown or cancelling with Esc makes ZERO disk writes; Enter saves cleanly!
     let head_before = disk_nb.version().unwrap();
     app.handle_key(key(KeyCode::Char('e')));
     app.handle_key(key(KeyCode::Char('j'))); // field 1: Type
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorDropdown);
+    app.handle_key(key(KeyCode::Right)); // browse with Right -> zero writes!
+    app.handle_key(key(KeyCode::Left));  // browse back with Left -> zero writes!
+    assert_eq!(disk_nb.version().unwrap(), head_before, "browsing dropdown must not write");
     app.handle_key(key(KeyCode::Char('m'))); // jump to `milestone`
-    app.handle_key(key(KeyCode::Enter)); // stage into draft (NOT saved yet!)
+    app.handle_key(key(KeyCode::Enter)); // Enter saves directly!
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
-    assert_eq!(disk_nb.version().unwrap(), head_before, "staging must not autosave");
+    assert_eq!(app.snapshot().get(&task_id).unwrap().item_type, "milestone");
+    assert_ne!(disk_nb.version().unwrap(), head_before);
 
-    // Field 2: Status -> open dropdown, verify options, stage `waiting` (still zero disk writes!)
+    // Field 2: Status -> open dropdown, verify options, press Enter to save `waiting`!
     app.handle_key(key(KeyCode::Char('j'))); // field 2: Status
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorDropdown);
@@ -350,31 +372,34 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
         "expected Status dropdown options rendered:\n{dd_screen}"
     );
     app.handle_key(key(KeyCode::Char('w'))); // jump to `waiting`
-    app.handle_key(key(KeyCode::Enter)); // stage into draft
+    app.handle_key(key(KeyCode::Enter)); // Enter saves directly!
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
-    assert_eq!(disk_nb.version().unwrap(), head_before, "staging multiple fields must not autosave");
+    assert_eq!(app.snapshot().get(&task_id).unwrap().status, "waiting");
 
-    // Verify RHS Inspector previews staged glyphs 1:1 (`[◌ waiting]`, `[◆ milestone]`, `unsaved`)
-    let staged_screen = render_to_string(&mut app, 120, 40);
+    // Verify RHS Inspector displays 1:1 glyphs (`◌ waiting`, `◆ milestone`)
+    let rhs_screen = render_to_string(&mut app, 120, 40);
     assert!(
-        staged_screen.contains("◌ waiting")
-            && staged_screen.contains("◆ milestone")
-            && staged_screen.contains("unsaved"),
-        "RHS Inspector must preview staged 1:1 glyphs & unsaved badge:\n{staged_screen}"
+        rhs_screen.contains("◌ waiting") && rhs_screen.contains("◆ milestone"),
+        "RHS Inspector must render 1:1 glyphs:\n{rhs_screen}"
     );
 
-    // 3. Pressing Esc with unsaved changes opens confirmation instead of silently dropping edits!
+    // Esc exits cleanly with zero confirmation prompt since Enter already saved!
     app.handle_key(key(KeyCode::Esc));
-    assert!(
-        matches!(app.input_mode(), InputMode::Confirm(_)),
-        "Esc with unsaved Inspector draft must prompt Save/Discard"
-    );
-    // Press `s` in confirm -> saves BOTH staged fields atomically in 1 commit!
-    app.handle_key(key(KeyCode::Char('s')));
     assert_eq!(app.input_mode(), &InputMode::Normal);
     assert_eq!(app.focus(), Focus::Main);
-    assert_eq!(app.snapshot().get(&task_id).unwrap().status, "waiting");
-    assert_eq!(app.snapshot().get(&task_id).unwrap().item_type, "milestone");
+
+    // Verify `L` toggles the floating lower-right Legend popup and Esc closes it!
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(app.is_legend_open());
+    let legend_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        legend_screen.contains("Legend (L / Esc)")
+            && legend_screen.contains("Lifecycle")
+            && legend_screen.contains("blocked"),
+        "expected lower-right Legend popup:\n{legend_screen}"
+    );
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.is_legend_open());
 
     // Verify clear bottom-bar filter labels (`a show closed`, `f only focus`) and top-bar `(Tab)` cue
     let main_screen = render_to_string(&mut app, 120, 40);

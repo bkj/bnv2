@@ -11,6 +11,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
+use crate::kb::model::{DocStatus, PLAIN_NOTE_MARK, ReadingStatus};
+use crate::tasks::config::Config;
+use crate::tasks::model::State;
 use crate::tasks::snapshot::{Bucket, Snapshot};
 use crate::tui::help::centered_rect;
 use crate::tui::state::{
@@ -62,6 +65,7 @@ pub fn render_top_bar(
     snap: &Snapshot,
     bg_job: Option<&BgJob>,
     spinner_tick: usize,
+    legend_open: bool,
     theme: &Theme,
     regions: &mut LayoutRegions,
 ) {
@@ -280,14 +284,48 @@ pub fn render_top_bar(
         }
     }
 
-    // Trailing `?` help hint
-    let help_text = if right_parts.is_empty() { "? " } else { "  ? " };
-    if right_w + help_text.width() <= budget {
+    // Trailing clickable `L` legend toggle + `?` help cue
+    let legend_text = if right_parts.is_empty() {
+        "L"
+    } else {
+        "  L"
+    };
+    let help_text = "  ? ";
+    let mut legend_x_offset: Option<(usize, usize)> = None;
+    if right_w + legend_text.width() + help_text.width() <= budget {
+        let l_style = if legend_open {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.dim().bg(theme.surface)
+        };
+        legend_x_offset = Some((right_w, legend_text.width()));
+        right_parts.push(Span::styled(legend_text, l_style));
+        right_w += legend_text.width();
         right_parts.push(Span::styled(help_text, theme.dim().bg(theme.surface)));
         right_w += help_text.width();
+    } else if right_w + 2 <= budget {
+        right_parts.push(Span::styled("? ", theme.dim().bg(theme.surface)));
+        right_w += 2;
     }
 
     let pad_w = total_w.saturating_sub(left_used.saturating_add(right_w));
+    if let Some((offset_in_right, l_w)) = legend_x_offset {
+        let lx = area
+            .x
+            .saturating_add((left_used + pad_w + offset_in_right) as u16);
+        regions.push(
+            Rect {
+                x: lx,
+                y: area.y,
+                width: l_w as u16,
+                height: 1,
+            },
+            HitTarget::ToggleLegend,
+        );
+    }
     let mut all_spans = left_spans;
     if pad_w > 0 {
         all_spans.push(Span::styled(" ".repeat(pad_w), bg_style));
@@ -295,6 +333,154 @@ pub fn render_top_bar(
     all_spans.extend(right_parts);
 
     frame.render_widget(Paragraph::new(Line::from(all_spans)).style(bg_style), area);
+}
+
+/// Render a compact, config-driven Legend popup anchored to the lower-right corner above the status bar.
+pub fn render_legend_popup(
+    frame: &mut Frame,
+    area: Rect,
+    config: &Config,
+    theme: &Theme,
+    regions: &mut LayoutRegions,
+) {
+    if area.width < 32 || area.height < 12 {
+        return;
+    }
+
+    let default_spec = config.type_or_fallback(&config.default_type);
+    let label_for = |st: State, doc: DocStatus| -> String {
+        let tw = default_spec.status_for(st).unwrap_or(doc.as_str());
+        if tw == doc.as_str() {
+            tw.to_string()
+        } else {
+            format!("{tw}/{}", doc.as_str())
+        }
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            " Lifecycle (Tasks/Docs · Sources)",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(format!("  {} ", State::Open.mark()), theme.dim()),
+            Span::styled(format!("{:<10}", label_for(State::Open, DocStatus::Todo)), theme.text()),
+            Span::styled("· ", theme.dim()),
+            Span::styled(ReadingStatus::Unread.as_str(), theme.muted()),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("  {} ", State::Active.mark()),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{:<10}", label_for(State::Active, DocStatus::Active)), theme.text()),
+            Span::styled("· ", theme.dim()),
+            Span::styled(ReadingStatus::Reading.as_str(), Style::default().fg(theme.accent)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {} ", State::Waiting.mark()), Style::default().fg(theme.warn)),
+            Span::styled(label_for(State::Waiting, DocStatus::Waiting), theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {} ", State::Done.mark()), Style::default().fg(theme.ok)),
+            Span::styled(format!("{:<10}", label_for(State::Done, DocStatus::Done)), theme.text()),
+            Span::styled("· ", theme.dim()),
+            Span::styled(ReadingStatus::Read.as_str(), Style::default().fg(theme.ok)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {} ", State::Dropped.mark()), theme.dim()),
+            Span::styled(format!("{:<10}", label_for(State::Dropped, DocStatus::Archived)), theme.text()),
+            Span::styled("· ", theme.dim()),
+            Span::styled(ReadingStatus::Archived.as_str(), theme.dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {PLAIN_NOTE_MARK} "), theme.dim()),
+            Span::styled("note (evergreen, no status)", theme.muted()),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            " Signals & Types",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("  ★ ", Style::default().fg(theme.star).add_modifier(Modifier::BOLD)),
+            Span::styled("focus  ", theme.text()),
+            Span::styled("! ", Style::default().fg(theme.alarm).add_modifier(Modifier::BOLD)),
+            Span::styled("high  ", theme.text()),
+            Span::styled("↓ ", theme.dim()),
+            Span::styled("low  ", theme.text()),
+            Span::styled("⊘ ", Style::default().fg(theme.alarm).add_modifier(Modifier::BOLD)),
+            Span::styled("blocked", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled("  ≡ ", Style::default().fg(theme.kb_badge)),
+            Span::styled("KB link  ", theme.text()),
+            Span::styled("↻ ", theme.muted()),
+            Span::styled("repeats", theme.text()),
+        ]),
+    ];
+
+    let mut type_spans = vec![Span::raw("  ")];
+    let mut has_marked = false;
+    for t in &config.types {
+        if !t.mark.is_empty() {
+            if has_marked {
+                type_spans.push(Span::raw("  "));
+            }
+            type_spans.push(Span::styled(
+                format!("{} ", t.mark),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            type_spans.push(Span::styled(t.label.to_lowercase(), theme.text()));
+            has_marked = true;
+        }
+    }
+    if has_marked {
+        lines.push(Line::from(type_spans));
+    }
+    lines.push(Line::from(Span::styled(
+        "  Area color: containers & ◆/◷",
+        theme.dim(),
+    )));
+
+    let content_w = lines.iter().map(|l| l.width()).max().unwrap_or(32);
+    let popup_w = ((content_w + 3) as u16).clamp(32, area.width.saturating_sub(2));
+    let popup_h = ((lines.len() + 2) as u16).min(area.height.saturating_sub(2));
+
+    // Anchor cleanly in the lower-right corner just above the 1-row bottom status bar.
+    let popup_x = area.x.saturating_add(area.width).saturating_sub(popup_w + 1).max(area.x);
+    let popup_y = area.y.saturating_add(area.height).saturating_sub(popup_h + 1).max(area.y);
+    let popup = Rect {
+        x: popup_x,
+        y: popup_y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup);
+    regions.push(popup, HitTarget::ToggleLegend);
+
+    let block = pane_block(
+        pane_title("Legend (L / Esc)", true, theme),
+        true,
+        theme,
+    )
+    .style(Style::default().bg(theme.surface));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.surface)),
+        inner,
+    );
 }
 
 /// Render conditional Row 1 Breadcrumb & Active Filter Pills bar.
@@ -699,14 +885,18 @@ pub fn render_status_bar(
                 .bg(theme.surface)
                 .add_modifier(Modifier::BOLD),
         )
-    } else if focus.is_inspector_edit() && inspector_unsaved {
+    } else if focus.is_any_task_edit() && inspector_unsaved {
         (
             match focus {
                 Focus::InspectorDropdown => {
-                    "UNSAVED · j/k choose · Enter stage · Ctrl-S save · Esc back".to_string()
+                    "UNSAVED · ↑/↓/←/→ choose · Enter stage · Ctrl-S save · Esc back".to_string()
                 }
                 Focus::InspectorFieldEdit => {
                     "UNSAVED · Enter stage · Ctrl-S save all · Tab complete · Esc cancel"
+                        .to_string()
+                }
+                Focus::TreeCellEdit => {
+                    "UNSAVED · ←/→ cell · ↑/↓ save & row · Enter edit · Ctrl-S save · Esc discard"
                         .to_string()
                 }
                 _ => {
@@ -753,14 +943,17 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         "f only focus"
     };
     match focus {
-        Focus::InspectorDropdown => "j/k choose · Enter stage · Ctrl-S save · Esc cancel".into(),
+        Focus::TreeCellEdit => {
+            "←/→ cell · ↑/↓ row · Enter edit · e card · L legend · Esc exit".into()
+        }
+        Focus::InspectorDropdown => "↑/↓/←/→ choose · Enter save · Esc cancel".into(),
         Focus::InspectorFieldEdit => {
-            "Enter stage · Ctrl-S save · Tab complete · Esc cancel".into()
+            "Enter save · Tab complete · Esc cancel".into()
         }
         Focus::InspectorFieldSelect => {
-            "j/k field · Enter/Space pick or edit · Ctrl-S / s save · Esc back".into()
+            "j/k field · Enter pick/edit · L legend · Esc done".into()
         }
-        Focus::InspectorView => "e edit · E vim · x done · * focus · L log · o open · Esc back".into(),
+        Focus::InspectorView => "e edit · E vim · x done · * focus · g log · o open · Esc back".into(),
         Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits".into(),
         Focus::CalendarGrid => "hjkl day · [/] month · t today · Enter agenda · n add on day".into(),
         Focus::CalendarAgenda => "j/k item · e edit · x done · * focus · n add · h/Esc grid".into(),
@@ -782,7 +975,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         Focus::Main => match workspace {
             Workspace::Tasks => match tasks.view {
                 TasksView::Tree => format!(
-                    "n new · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"
+                    "n new · e edit · x done · * focus · {closed_hint} · {focus_hint} · L legend"
                 ),
                 TasksView::Now => format!(
                     "j/k item · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"
@@ -984,6 +1177,7 @@ mod tests {
                         &snap,
                         None,
                         0,
+                        false,
                         &theme,
                         &mut regions,
                     );

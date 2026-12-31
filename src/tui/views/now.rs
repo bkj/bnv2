@@ -9,7 +9,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::tasks::model::Priority;
 use crate::tasks::snapshot::{Bucket, Snapshot};
-use crate::tui::state::{Focus, HitTarget, LayoutRegions, NowRow, TasksState};
+use crate::tui::state::{
+    Focus, HitTarget, InspectorState, LayoutRegions, NowRow, TaskField, TasksState,
+};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
     is_within_zoom, item_matches_search, item_when_parts, mark_style, pane_block, pane_title,
@@ -78,6 +80,7 @@ pub fn render_now(
     area: Rect,
     snap: &Snapshot,
     tasks: &mut TasksState,
+    inspector: &InspectorState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -184,10 +187,27 @@ pub fn render_now(
                 frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
             }
             NowRow::Item { id, .. } => {
-                let Some(item) = snap.get(id) else {
+                let Some(base_item) = snap.get(id) else {
                     continue;
                 };
                 let is_selected = tasks.selected_id.as_deref() == Some(id.as_str());
+                let draft_for_row = if is_selected {
+                    inspector.task_draft_for(&base_item.id)
+                } else {
+                    None
+                };
+                let preview_owned = draft_for_row.map(|d| d.apply_to_item(base_item));
+                let item = preview_owned.as_ref().unwrap_or(base_item);
+                let cell_field = if is_selected && focus.is_inspector_edit() {
+                    Some(TaskField::ALL[inspector.field_idx.min(TaskField::ALL.len() - 1)])
+                } else {
+                    None
+                };
+                let outline_style = Style::default()
+                    .bg(theme.accent)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::BOLD);
+
                 let row_bg = if is_selected {
                     if focused {
                         theme.selection
@@ -219,7 +239,9 @@ pub fn render_now(
                 // Fixed far-left signal gutter (Option A: ★, !/↓)
                 let wide_gutter = width >= 76;
                 if width >= 26 {
-                    let focus_span = if item.focus {
+                    let focus_span = if cell_field == Some(TaskField::Focus) {
+                        Span::styled(if item.focus { "★" } else { "☆" }, outline_style)
+                    } else if item.focus {
                         Span::styled(
                             "★",
                             Style::default()
@@ -230,16 +252,25 @@ pub fn render_now(
                     } else {
                         Span::styled(" ", base_bg)
                     };
-                    let prio_span = match item.priority {
-                        Priority::High => Span::styled(
-                            "!",
-                            Style::default()
-                                .fg(theme.alarm)
-                                .add_modifier(Modifier::BOLD)
-                                .patch(base_bg),
-                        ),
-                        Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
-                        Priority::Normal => Span::styled(" ", base_bg),
+                    let prio_span = if cell_field == Some(TaskField::Priority) {
+                        let g = match item.priority {
+                            Priority::High => "!",
+                            Priority::Low => "↓",
+                            Priority::Normal => "·",
+                        };
+                        Span::styled(g, outline_style)
+                    } else {
+                        match item.priority {
+                            Priority::High => Span::styled(
+                                "!",
+                                Style::default()
+                                    .fg(theme.alarm)
+                                    .add_modifier(Modifier::BOLD)
+                                    .patch(base_bg),
+                            ),
+                            Priority::Low => Span::styled("↓", theme.dim().patch(base_bg)),
+                            Priority::Normal => Span::styled(" ", base_bg),
+                        }
                     };
                     spans.push(focus_span);
                     if wide_gutter {
@@ -251,10 +282,26 @@ pub fn render_now(
                 }
 
                 let mark_raw = snap.mark(item);
-                if !mark_raw.is_empty() {
-                    let mark = format!("{mark_raw} ");
-                    left_w += mark.width();
-                    spans.push(Span::styled(mark, mark_style(snap, item, theme).patch(base_bg)));
+                let mark_outlined = matches!(
+                    cell_field,
+                    Some(TaskField::Status | TaskField::Type | TaskField::BlockedBy)
+                );
+                if !mark_raw.is_empty() || mark_outlined {
+                    let g = if mark_raw.is_empty() {
+                        snap.state(item).mark().to_string()
+                    } else {
+                        mark_raw
+                    };
+                    left_w += g.width() + 1;
+                    spans.push(Span::styled(
+                        g,
+                        if mark_outlined {
+                            outline_style
+                        } else {
+                            mark_style(snap, item, theme).patch(base_bg)
+                        },
+                    ));
+                    spans.push(Span::styled(" ", base_bg));
                 }
 
                 // Right-aligned tabular metadata: optional path + indicators (`≡`/`↻`) + date
@@ -267,17 +314,26 @@ pub fn render_now(
                     let joined = ancestors.join(" › ");
                     let trunc = truncate_width(&joined, crumb_col_w);
                     let pad_c = crumb_col_w.saturating_sub(trunc.width());
-                    right_spans.push(Span::styled(trunc, theme.dim().patch(base_bg)));
+                    let crumb_style = if cell_field == Some(TaskField::Parent) {
+                        outline_style
+                    } else {
+                        theme.dim().patch(base_bg)
+                    };
+                    right_spans.push(Span::styled(trunc, crumb_style));
                     right_spans.push(Span::styled(" ".repeat(pad_c + 2), base_bg));
                     right_w += crumb_col_w + 2;
                 }
 
-                let kb_span = if item.kb_ref.is_some() {
+                let kb_span = if cell_field == Some(TaskField::KbRef) {
+                    Span::styled(if item.kb_ref.is_some() { "≡" } else { "·" }, outline_style)
+                } else if item.kb_ref.is_some() {
                     Span::styled("≡", Style::default().fg(theme.kb_badge).patch(base_bg))
                 } else {
                     Span::styled(" ", base_bg)
                 };
-                let rep_span = if item.repeat.is_some() {
+                let rep_span = if cell_field == Some(TaskField::Repeat) {
+                    Span::styled(if item.repeat.is_some() { "↻" } else { "·" }, outline_style)
+                } else if item.repeat.is_some() {
                     Span::styled("↻", theme.muted().patch(base_bg))
                 } else {
                     Span::styled(" ", base_bg)
@@ -286,30 +342,46 @@ pub fn render_now(
                 right_spans.push(rep_span);
                 right_w += 2;
 
+                let when_outlined = cell_field == Some(TaskField::When);
                 let split_dates = width >= 54;
                 if split_dates {
                     const MOD_COL_W: usize = 9;
                     const DATE_COL_W: usize = 6;
+                    const FULL_WHEN_W: usize = MOD_COL_W + 2 + DATE_COL_W;
                     if let Some((mod_text, mod_style, date_text, date_style)) =
                         item_when_parts(snap, item, theme)
                     {
                         let m_trunc = truncate_width(&mod_text, MOD_COL_W);
                         let m_pad = MOD_COL_W.saturating_sub(m_trunc.width());
-                        right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
-                        right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
-
                         let d_trunc = truncate_width(&date_text, DATE_COL_W);
                         let d_pad = DATE_COL_W.saturating_sub(d_trunc.width());
-                        right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
-                        right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                        if when_outlined {
+                            right_spans.push(Span::styled("  ", base_bg));
+                            right_spans.push(Span::styled(
+                                format!("{}{m_trunc}  {}{d_trunc}", " ".repeat(m_pad), " ".repeat(d_pad)),
+                                outline_style,
+                            ));
+                            right_spans.push(Span::styled(" ", base_bg));
+                        } else {
+                            right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
+                            right_spans.push(Span::styled(m_trunc, mod_style.patch(base_bg)));
+                            right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
+                            right_spans.push(Span::styled(d_trunc, date_style.patch(base_bg)));
+                            right_spans.push(Span::styled(" ", base_bg));
+                        }
+                    } else if when_outlined {
+                        right_spans.push(Span::styled("  ", base_bg));
+                        let lbl = "(no date)";
+                        let pad_w = FULL_WHEN_W.saturating_sub(lbl.width());
+                        right_spans.push(Span::styled(
+                            format!("{}{lbl}", " ".repeat(pad_w)),
+                            outline_style,
+                        ));
                         right_spans.push(Span::styled(" ", base_bg));
                     } else {
-                        right_spans.push(Span::styled(
-                            " ".repeat(2 + MOD_COL_W + 2 + DATE_COL_W + 1),
-                            base_bg,
-                        ));
+                        right_spans.push(Span::styled(" ".repeat(2 + FULL_WHEN_W + 1), base_bg));
                     }
-                    right_w += 2 + MOD_COL_W + 2 + DATE_COL_W + 1;
+                    right_w += 2 + FULL_WHEN_W + 1;
                 } else {
                     const COMPACT_W: usize = 8;
                     if let Some((mod_text, mod_style, date_text, date_style)) =
@@ -323,7 +395,10 @@ pub fn render_now(
                         let trunc = truncate_width(&txt, COMPACT_W);
                         let pad_d = COMPACT_W.saturating_sub(trunc.width());
                         right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
-                        right_spans.push(Span::styled(trunc, st.patch(base_bg)));
+                        right_spans.push(Span::styled(
+                            trunc,
+                            if when_outlined { outline_style } else { st.patch(base_bg) },
+                        ));
                         right_spans.push(Span::styled(" ", base_bg));
                     } else {
                         right_spans.push(Span::styled(" ".repeat(1 + COMPACT_W + 1), base_bg));
@@ -340,7 +415,9 @@ pub fn render_now(
                 let title_budget = width.saturating_sub(left_w + reserve_right + 1);
                 let title_text = truncate_width(&item.title, title_budget);
                 let title_w = title_text.width();
-                let title_style = if is_selected {
+                let title_style = if matches!(cell_field, Some(TaskField::Title | TaskField::Color)) {
+                    outline_style
+                } else if is_selected {
                     theme.bold().patch(base_bg)
                 } else {
                     theme.text()
@@ -474,6 +551,7 @@ mod tests {
         tasks.selected_id = Some("f1".into());
         let theme = Theme::dark();
 
+        let insp = InspectorState::default();
         for (w, h) in [(0, 0), (6, 3), (80, 24)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -485,6 +563,7 @@ mod tests {
                         frame.area(),
                         &snap,
                         &mut tasks,
+                        &insp,
                         Focus::Main,
                         &theme,
                         &mut regions,

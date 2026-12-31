@@ -45,7 +45,7 @@ use crate::tui::state::{
     InputMode, InspectorDraft, InspectorDropdown, InspectorState, KbInspectorDraft, KbLens,
     KbMetaField, KbScopeFilter, KbState, LayoutRegions, LayoutTier, NowRow, PinnedPane,
     ScopeRow, SplitState, TaskField, TaskInspectorDraft, TasksState, TasksView, Toast,
-    ToastLevel, Workspace,
+    ToastLevel, TreeCell, Workspace,
 };
 use crate::tui::theme::Theme;
 use crate::tui::views;
@@ -103,6 +103,7 @@ pub struct App {
     toast: Option<Toast>,
     regions: LayoutRegions,
     last_area: Rect,
+    show_legend: bool,
 
     should_quit: bool,
     pending_editor: Option<ExternalEditorRequest>,
@@ -163,6 +164,7 @@ impl App {
             toast: None,
             regions: LayoutRegions::default(),
             last_area: Rect::new(0, 0, 120, 30),
+            show_legend: false,
             should_quit: false,
             pending_editor: None,
             pending_open: None,
@@ -187,6 +189,10 @@ impl App {
     // =========================================================================
     // Public Getters & Lifecycle Hooks
     // =========================================================================
+
+    pub fn is_legend_open(&self) -> bool {
+        self.show_legend
+    }
 
     pub fn should_quit(&self) -> bool {
         self.should_quit
@@ -848,6 +854,7 @@ impl App {
             &self.snap,
             self.bg_job.as_ref(),
             self.spinner_tick,
+            self.show_legend,
             &self.theme,
             &mut self.regions,
         );
@@ -915,6 +922,16 @@ impl App {
             );
         }
 
+        if self.show_legend && self.input_mode == InputMode::Normal {
+            views::chrome::render_legend_popup(
+                frame,
+                area,
+                self.snap.config(),
+                &self.theme,
+                &mut self.regions,
+            );
+        }
+
         match &self.input_mode {
             InputMode::Help => {
                 help::render_help(frame, area, self.snap.config(), &self.theme);
@@ -939,7 +956,7 @@ impl App {
 
         match self.tasks.view {
             TasksView::Tree | TasksView::Now => {
-                let show_insp = self.inspector.visible || self.focus.is_inspector();
+                let show_insp = self.inspector.visible || self.focus.is_any_task_edit();
                 match tier {
                     LayoutTier::Compact => {
                         if self.focus.is_inspector() {
@@ -950,6 +967,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -960,6 +978,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -982,6 +1001,7 @@ impl App {
                                     cols[0],
                                     &self.snap,
                                     &mut self.tasks,
+                                    &self.inspector,
                                     self.focus,
                                     &self.theme,
                                     &mut self.regions,
@@ -992,6 +1012,7 @@ impl App {
                                     cols[0],
                                     &self.snap,
                                     &mut self.tasks,
+                                    &self.inspector,
                                     self.focus,
                                     &self.theme,
                                     &mut self.regions,
@@ -1018,6 +1039,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1028,6 +1050,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1712,7 +1735,7 @@ impl App {
             return;
         }
 
-        // Inline Inspector Dropdown, Field Edit & Field Select modes.
+        // Inline Inspector Dropdown, Field Edit, Field Select, and LHS Tree Direct Cell-Edit modes.
         if self.focus == Focus::InspectorDropdown {
             self.handle_inspector_dropdown_key(key);
             return;
@@ -1723,6 +1746,10 @@ impl App {
         }
         if self.focus == Focus::InspectorFieldSelect {
             self.handle_inspector_field_select_key(key);
+            return;
+        }
+        if self.focus == Focus::TreeCellEdit {
+            self.handle_tree_cell_edit_key(key);
             return;
         }
 
@@ -1750,6 +1777,18 @@ impl App {
         // 1. Close Help / Doctor overlays.
         if matches!(self.input_mode, InputMode::Help | InputMode::Doctor { .. }) {
             self.input_mode = InputMode::Normal;
+            return;
+        }
+
+        // 1b. Close floating lower-right Legend popup when not actively editing a dropdown/field.
+        if self.show_legend
+            && !matches!(
+                self.focus,
+                Focus::InspectorDropdown | Focus::InspectorFieldEdit
+            )
+            && self.input_mode == InputMode::Normal
+        {
+            self.show_legend = false;
             return;
         }
 
@@ -1794,24 +1833,24 @@ impl App {
             return;
         }
 
-        // 4. In Inspector Dropdown: close dropdown without saving -> return to Field Select.
+        // 4. In Inspector Dropdown: close dropdown without saving -> return to Field Select or TreeCellEdit.
         if self.focus == Focus::InspectorDropdown {
             self.inspector.dropdown = None;
-            self.focus = Focus::InspectorFieldSelect;
+            self.focus = self.inspector_return_focus();
             return;
         }
 
-        // 5. In Inspector Field Edit: revert current field draft -> return to Field Select.
+        // 5. In Inspector Field Edit: revert current field draft -> return to Field Select or TreeCellEdit.
         if self.focus == Focus::InspectorFieldEdit {
             self.inspector.editor.clear();
             self.inspector.field_error = None;
             self.inspector.live_hint = None;
-            self.focus = Focus::InspectorFieldSelect;
+            self.focus = self.inspector_return_focus();
             return;
         }
 
-        // 6. In Inspector Field Select: exit Edit Mode (prompting if unsaved edits exist).
-        if self.focus == Focus::InspectorFieldSelect {
+        // 6. In Inspector Field Select or LHS Tree Cell Edit: exit Edit Mode (prompting if unsaved edits exist).
+        if matches!(self.focus, Focus::InspectorFieldSelect | Focus::TreeCellEdit) {
             self.request_exit_inspector_edit();
             return;
         }
@@ -1975,6 +2014,10 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.input_mode = InputMode::Help;
+                true
+            }
+            KeyCode::Char('L') => {
+                self.show_legend = !self.show_legend;
                 true
             }
             KeyCode::Char('~') => {
@@ -2299,9 +2342,12 @@ impl App {
                     if self.snap.is_place(&item) {
                         self.zoom_into(&item.id);
                     } else {
-                        self.enter_inspector_edit(0);
+                        self.enter_tree_cell_edit(TreeCell::Title);
                     }
                 }
+            }
+            KeyCode::Char('c') => {
+                self.enter_tree_cell_edit(self.tasks.tree_cell);
             }
             KeyCode::Backspace | KeyCode::Char('Z') => {
                 self.zoom_out_one_level();
@@ -3024,7 +3070,7 @@ impl App {
                 }
                 Err(e) => self.set_toast(e.to_string(), ToastLevel::Warn),
             },
-            KeyCode::Char('L') => {
+            KeyCode::Char('g') => {
                 self.open_capture(
                     CaptureKind::TaskLog {
                         item_id: item.id,
@@ -4616,7 +4662,114 @@ impl App {
     // Zero-Modal Inline Inspector (`docs/tui-ux.md` §6)
     // =========================================================================
 
+    fn inspector_return_focus(&self) -> Focus {
+        if self.inspector.return_to_tree_cell
+            && self.workspace == Workspace::Tasks
+            && self.tasks.view == TasksView::Tree
+        {
+            Focus::TreeCellEdit
+        } else {
+            Focus::InspectorFieldSelect
+        }
+    }
+
+    fn enter_tree_cell_edit(&mut self, cell: TreeCell) {
+        let Some(item_id) = self.current_task().map(|i| i.id.clone()) else {
+            return;
+        };
+        self.inspector.visible = true;
+        self.tasks.tree_cell = cell;
+        self.inspector.field_idx = cell.to_task_field().index();
+        self.inspector.return_to_tree_cell = true;
+        if self.inspector.task_draft_for(&item_id).is_none() {
+            self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(item_id)));
+        }
+        self.inspector.dropdown = None;
+        self.inspector.field_error = None;
+        self.inspector.live_hint = None;
+        self.inspector.editor.clear();
+        self.focus = Focus::TreeCellEdit;
+    }
+
+    fn handle_tree_cell_edit_key(&mut self, key: KeyEvent) {
+        if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')))
+            || (key.modifiers.is_empty() && key.code == KeyCode::Char('s'))
+        {
+            self.save_inspector_draft();
+            return;
+        }
+
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.tasks.tree_cell = self.tasks.tree_cell.step(-1);
+                self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.field_error = None;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.tasks.tree_cell = self.tasks.tree_cell.step(1);
+                self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.field_error = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.step_tree_cell_row(1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.step_tree_cell_row(-1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.return_to_tree_cell = true;
+                self.activate_inspector_field();
+            }
+            KeyCode::Tab | KeyCode::Char('e') => {
+                self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.return_to_tree_cell = false;
+                self.focus = Focus::InspectorFieldSelect;
+            }
+            _ => {}
+        }
+    }
+
+    fn step_tree_cell_row(&mut self, delta: isize) {
+        // Spreadsheet ergonomics: if current row has staged edits, commit them cleanly
+        // in 1 atomic commit before moving to the next row (keeping the same column!).
+        if self.inspector.has_unsaved_edits() {
+            if !self.save_inspector_draft_for_cell_step() {
+                return;
+            }
+        }
+        let rows = views::tree::build_tree_rows(&self.snap, &self.tasks);
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self
+            .tasks
+            .selected_id
+            .as_deref()
+            .and_then(|id| rows.iter().position(|r| r.id == id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
+        let next_id = rows[next].id.clone();
+        self.tasks.selected_id = Some(next_id.clone());
+        self.inspector.scroll = 0;
+        self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(next_id)));
+        self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+        self.inspector.return_to_tree_cell = true;
+        self.focus = Focus::TreeCellEdit;
+    }
+
+    fn save_inspector_draft_for_cell_step(&mut self) -> bool {
+        let ok = self.save_inspector_draft();
+        if ok {
+            self.inspector.return_to_tree_cell = true;
+            self.focus = Focus::TreeCellEdit;
+        }
+        ok
+    }
+
     fn enter_inspector_edit(&mut self, field_idx: usize) {
+        self.inspector.return_to_tree_cell = false;
         if self.workspace == Workspace::Tasks {
             let Some(item_id) = self.current_task().map(|i| i.id.clone()) else {
                 return;
@@ -4703,6 +4856,7 @@ impl App {
         }
         self.inspector.draft = None;
         self.inspector.dropdown = None;
+        self.inspector.return_to_tree_cell = false;
         self.inspector.editor.clear();
         self.inspector.field_error = None;
         self.inspector.live_hint = None;
@@ -4712,6 +4866,7 @@ impl App {
     fn save_inspector_draft(&mut self) -> bool {
         let Some(draft) = self.inspector.draft.clone() else {
             self.inspector.dropdown = None;
+            self.inspector.return_to_tree_cell = false;
             self.inspector.editor.clear();
             self.focus = self.primary_focus_for_current_view();
             return true;
@@ -4719,6 +4874,7 @@ impl App {
         if !draft.is_dirty() {
             self.inspector.draft = None;
             self.inspector.dropdown = None;
+            self.inspector.return_to_tree_cell = false;
             self.inspector.editor.clear();
             self.inspector.field_error = None;
             self.inspector.live_hint = None;
@@ -4767,6 +4923,7 @@ impl App {
                     Ok(updated) => {
                         self.inspector.draft = None;
                         self.inspector.dropdown = None;
+                        self.inspector.return_to_tree_cell = false;
                         self.inspector.editor.clear();
                         self.inspector.field_error = None;
                         self.inspector.live_hint = None;
@@ -4938,6 +5095,39 @@ impl App {
         }
     }
 
+    fn save_inspector_draft_in_place(&mut self) -> bool {
+        let return_focus = self.inspector_return_focus();
+        let was_tree_cell = self.inspector.return_to_tree_cell;
+        let edited_id = match &self.inspector.draft {
+            Some(InspectorDraft::Task(d)) => Some(d.item_id.clone()),
+            _ => None,
+        };
+        let ok = self.save_inspector_draft();
+        if ok {
+            // Stay in edit mode unless the saved item was hidden (e.g. marked done/archived).
+            let still_visible = match (&edited_id, self.workspace) {
+                (Some(id), Workspace::Tasks) => {
+                    self.tasks.selected_id.as_deref() == Some(id.as_str())
+                }
+                _ => true,
+            };
+            if still_visible {
+                self.inspector.return_to_tree_cell = was_tree_cell;
+                self.focus = return_focus;
+                if let Some(id) = edited_id {
+                    self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(id)));
+                } else if self.workspace == Workspace::Kb {
+                    if let Some(path) = self.kb.current_entry.as_ref().map(|e| e.path().to_string())
+                    {
+                        self.inspector.draft =
+                            Some(InspectorDraft::Kb(KbInspectorDraft::new(path)));
+                    }
+                }
+            }
+        }
+        ok
+    }
+
     fn toggle_task_focus_field(&mut self) {
         let Some(base) = self.current_task().cloned() else {
             return;
@@ -4954,6 +5144,7 @@ impl App {
             Some(next_focus)
         };
         self.inspector.field_error = None;
+        self.save_inspector_draft_in_place();
     }
 
     fn open_task_field_dropdown(&mut self, field: TaskField) {
@@ -5209,10 +5400,10 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => {
                 dd.selected = (dd.selected + 1) % len;
             }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab => {
                 dd.selected = (dd.selected + len - 1) % len;
             }
             KeyCode::Home | KeyCode::Char('g') => {
@@ -5220,10 +5411,6 @@ impl App {
             }
             KeyCode::End | KeyCode::Char('G') => {
                 dd.selected = len - 1;
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.inspector.dropdown = None;
-                self.focus = Focus::InspectorFieldSelect;
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.commit_inspector_dropdown();
@@ -5260,7 +5447,7 @@ impl App {
         };
 
         if opt.is_current {
-            self.focus = Focus::InspectorFieldSelect;
+            self.focus = self.inspector_return_focus();
             return;
         }
 
@@ -5331,7 +5518,7 @@ impl App {
                     _ => {}
                 }
                 self.inspector.field_error = None;
-                self.focus = Focus::InspectorFieldSelect;
+                self.save_inspector_draft_in_place();
             }
             Workspace::Kb => {
                 let Some(base) = self.kb.current_entry.clone() else {
@@ -5377,7 +5564,7 @@ impl App {
                     }
                 }
                 self.inspector.field_error = None;
-                self.focus = Focus::InspectorFieldSelect;
+                self.save_inspector_draft_in_place();
             }
         }
     }
@@ -5479,7 +5666,7 @@ impl App {
                 return;
             }
             if self.commit_inspector_field_edit() {
-                self.focus = Focus::InspectorFieldSelect;
+                self.save_inspector_draft_in_place();
             }
             return;
         }
@@ -6166,6 +6353,7 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.inspector.draft = None;
                     self.inspector.dropdown = None;
+                    self.inspector.return_to_tree_cell = false;
                     self.inspector.editor.clear();
                     self.inspector.field_error = None;
                     self.inspector.live_hint = None;
@@ -7679,7 +7867,7 @@ impl App {
                 let step = delta.signum() as isize;
                 self.move_kb_entry(step);
             }
-            Focus::Main => match self.tasks.view {
+            Focus::Main | Focus::TreeCellEdit => match self.tasks.view {
                 TasksView::Tree => {
                     let step = delta.signum() as isize;
                     self.move_tree_selection(step);
@@ -7797,6 +7985,9 @@ impl App {
                 if self.clear_active_filters() {
                     self.set_toast("Filters cleared", ToastLevel::Info);
                 }
+            }
+            HitTarget::ToggleLegend => {
+                self.show_legend = !self.show_legend;
             }
             HitTarget::Pane(pane_focus) => {
                 if pane_focus == Focus::KbEditor && self.editor.is_none() {

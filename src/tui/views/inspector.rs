@@ -76,7 +76,7 @@ pub fn render_task_inspector(
 
     // All 12 editable TaskField rows (Parent field already displays full ancestor path)
     for (idx, field) in TaskField::ALL.iter().copied().enumerate() {
-        let is_selected = focus.is_inspector_edit() && inspector.field_idx == idx;
+        let is_selected = focus.is_any_task_edit() && inspector.field_idx == idx;
         let is_editing = focus == Focus::InspectorFieldEdit && inspector.field_idx == idx;
         let is_dirty = draft.is_some_and(|d| d.is_field_dirty(field));
         field_lines.push((lines.len(), idx));
@@ -157,10 +157,10 @@ pub fn render_task_inspector(
     }
 
     // Log section (newest first, up to 6 entries)
-    lines.push(section_divider("Log (L add)", width, theme));
+    lines.push(section_divider("Log (g add)", width, theme));
     if item.notes.is_empty() {
         lines.push(Line::from(Span::styled(
-            truncate_width(" (no log entries — press L to add)", width),
+            truncate_width(" (no log entries — press g to add)", width),
             theme.dim(),
         )));
     } else {
@@ -503,12 +503,19 @@ fn build_inspector_title(
             Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
         ));
     }
-    if focus.is_inspector_edit() {
+    if focus.is_any_task_edit() {
         if inspector.has_unsaved_edits() {
             spans.push(Span::styled(
                 "  [EDIT · unsaved · Ctrl-S save]",
                 Style::default()
                     .fg(theme.warn)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if focus == Focus::TreeCellEdit {
+            spans.push(Span::styled(
+                "  [CELL EDIT]",
+                Style::default()
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
