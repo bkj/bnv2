@@ -873,8 +873,55 @@ pub fn render_status_bar(
         (summary, theme.dim().bg(theme.surface))
     };
 
+    let (mode_pill_text, mode_pill_style) = match focus {
+        Focus::TreeCellEdit => (
+            " CELL EDIT ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Focus::InspectorFieldSelect => (
+            " EDIT ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Focus::InspectorDropdown => (
+            " EDIT · PICK ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Focus::InspectorFieldEdit => (
+            " EDIT · TYPE ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Focus::KbEditor => (
+            " MD EDIT ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.warn)
+                .add_modifier(Modifier::BOLD),
+        ),
+        _ => (
+            " NORMAL ",
+            Style::default()
+                .fg(theme.fg_muted)
+                .bg(theme.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+    };
+
     let right_w = right_text.width();
-    let left_budget = total_w.saturating_sub(right_w.saturating_add(2));
+    let show_pill = mode_pill_text.width() + right_w + 4 <= total_w;
+    let pill_w = if show_pill { mode_pill_text.width() } else { 0 };
+    let left_budget = total_w.saturating_sub(pill_w.saturating_add(right_w).saturating_add(2));
 
     let (hints, left_style) = if workspace == Workspace::Kb && split.awaiting_ctrl_w {
         (
@@ -889,10 +936,10 @@ pub fn render_status_bar(
         (
             match focus {
                 Focus::InspectorDropdown => {
-                    "UNSAVED · ↑/↓/←/→ choose · Enter stage · Ctrl-S save · Esc back".to_string()
+                    "UNSAVED · ↑/↓/←/→ choose · Enter save · Ctrl-S save · Esc back".to_string()
                 }
                 Focus::InspectorFieldEdit => {
-                    "UNSAVED · Enter stage · Ctrl-S save all · Tab complete · Esc cancel"
+                    "UNSAVED · Enter save · Ctrl-S save all · Tab complete · Esc cancel"
                         .to_string()
                 }
                 Focus::TreeCellEdit => {
@@ -921,12 +968,15 @@ pub fn render_status_bar(
     };
     let left_w = left_text.width();
 
-    let pad = total_w.saturating_sub(left_w.saturating_add(right_w));
-    let line = Line::from(vec![
-        Span::styled(left_text, left_style),
-        Span::styled(" ".repeat(pad), bg_style),
-        Span::styled(right_text, right_style),
-    ]);
+    let pad = total_w.saturating_sub(pill_w.saturating_add(left_w).saturating_add(right_w));
+    let mut spans = Vec::with_capacity(4);
+    if show_pill {
+        spans.push(Span::styled(mode_pill_text, mode_pill_style));
+    }
+    spans.push(Span::styled(left_text, left_style));
+    spans.push(Span::styled(" ".repeat(pad), bg_style));
+    spans.push(Span::styled(right_text, right_style));
+    let line = Line::from(spans);
 
     frame.render_widget(Paragraph::new(line).style(bg_style), area);
 }
@@ -951,7 +1001,11 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
             "Enter save · Tab complete · Esc cancel".into()
         }
         Focus::InspectorFieldSelect => {
-            "j/k field · Enter pick/edit · L legend · Esc done".into()
+            if workspace == Workspace::Tasks && tasks.view == TasksView::Tree {
+                "j/k field · Enter edit · c cells · L legend · Esc done".into()
+            } else {
+                "j/k field · Enter edit · L legend · Esc done".into()
+            }
         }
         Focus::InspectorView => "e edit · E vim · x done · * focus · g log · o open · Esc back".into(),
         Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits".into(),
@@ -975,7 +1029,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         Focus::Main => match workspace {
             Workspace::Tasks => match tasks.view {
                 TasksView::Tree => format!(
-                    "n new · e edit · x done · * focus · {closed_hint} · {focus_hint} · L legend"
+                    "n new · c cells · e edit · x done · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::Now => format!(
                     "j/k item · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"

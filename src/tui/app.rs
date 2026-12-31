@@ -4727,6 +4727,9 @@ impl App {
                 self.inspector.return_to_tree_cell = false;
                 self.focus = Focus::InspectorFieldSelect;
             }
+            KeyCode::Char('L') => {
+                self.show_legend = !self.show_legend;
+            }
             _ => {}
         }
     }
@@ -5045,6 +5048,17 @@ impl App {
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 self.request_exit_inspector_edit();
+            }
+            KeyCode::Char('c')
+                if self.workspace == Workspace::Tasks && self.tasks.view == TasksView::Tree =>
+            {
+                let cur_field =
+                    TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
+                let cell = TreeCell::from_task_field(cur_field).unwrap_or(self.tasks.tree_cell);
+                self.enter_tree_cell_edit(cell);
+            }
+            KeyCode::Char('L') => {
+                self.show_legend = !self.show_legend;
             }
             KeyCode::Char('o') if self.workspace == Workspace::Tasks => {
                 if let Some(item) = self.current_task().cloned() {

@@ -327,9 +327,23 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_eq!(app.focus(), Focus::TreeCellEdit);
     let cell_screen = render_to_string(&mut app, 120, 40);
     assert!(
-        cell_screen.contains("[CELL: Title]"),
-        "expected `[CELL: Title]` indicator in Tree Cell-Edit mode:\n{cell_screen}"
+        cell_screen.contains("[CELL: Title]") && cell_screen.contains(" CELL EDIT "),
+        "expected `[CELL: Title]` and bottom `CELL EDIT` mode pill:\n{cell_screen}"
     );
+    // `L` works while inside edit mode, and `e` <-> `c` cleanly flip between EDIT and CELL EDIT!
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(app.is_legend_open());
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(!app.is_legend_open());
+    app.handle_key(key(KeyCode::Char('e')));
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    let card_edit_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        card_edit_screen.contains(" EDIT ") && card_edit_screen.contains("[EDIT]"),
+        "expected `EDIT` mode pill and `[EDIT]` title badge:\n{card_edit_screen}"
+    );
+    app.handle_key(key(KeyCode::Char('c')));
+    assert_eq!(app.focus(), Focus::TreeCellEdit);
     // Left moves Title -> Status -> Priority; Enter opens the exact RHS Priority dropdown!
     app.handle_key(key(KeyCode::Left)); // Status
     app.handle_key(key(KeyCode::Left)); // Priority

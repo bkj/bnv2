@@ -515,14 +515,14 @@ fn build_inspector_title(
             spans.push(Span::styled(
                 "  [CELL EDIT]",
                 Style::default()
-                    .fg(theme.accent)
+                    .fg(theme.warn)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
             spans.push(Span::styled(
                 "  [EDIT]",
                 Style::default()
-                    .fg(theme.accent)
+                    .fg(theme.warn)
                     .add_modifier(Modifier::BOLD),
             ));
         }
