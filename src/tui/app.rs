@@ -1555,7 +1555,7 @@ impl App {
                                     .fg(self.theme.accent)
                                     .add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled("   ([ or h to open Scopes)", self.theme.dim()),
+                            Span::styled("   ([ or ← to open Scopes)", self.theme.dim()),
                         ]);
                         frame.render_widget(
                             Paragraph::new(chip_line)
@@ -1627,7 +1627,7 @@ impl App {
                         Span::styled(views::truncate_width(scope_lbl, 24), e_style),
                         Span::styled(" › ", self.theme.dim()),
                         Span::styled(views::truncate_width(entry_lbl, 24), p_style),
-                        Span::styled("  (h/l panes)", self.theme.dim()),
+                        Span::styled("  (←/→ panes)", self.theme.dim()),
                     ]);
                     frame.render_widget(
                         Paragraph::new(nav_line).style(Style::default().bg(self.theme.panel)),
@@ -1978,11 +1978,11 @@ impl App {
                     self.scroll_right_pane(-8);
                     return true;
                 }
-                KeyCode::Char('h') | KeyCode::Char('H') => {
+                KeyCode::Left => {
                     self.shift_pane_focus(-1);
                     return true;
                 }
-                KeyCode::Char('l') | KeyCode::Char('L') => {
+                KeyCode::Right => {
                     self.shift_pane_focus(1);
                     return true;
                 }
@@ -2016,7 +2016,7 @@ impl App {
                 self.input_mode = InputMode::Help;
                 true
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
                 true
             }
@@ -2232,15 +2232,15 @@ impl App {
         // Inspector View Mode navigation when focused on Inspector.
         if self.focus == Focus::InspectorView {
             match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
+                KeyCode::Down => {
                     self.inspector.scroll = self.inspector.scroll.saturating_add(1);
                     return;
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
+                KeyCode::Up => {
                     self.inspector.scroll = self.inspector.scroll.saturating_sub(1);
                     return;
                 }
-                KeyCode::Char('h') | KeyCode::Left => {
+                KeyCode::Left => {
                     self.focus = self.primary_focus_for_current_view();
                     return;
                 }
@@ -2279,6 +2279,20 @@ impl App {
     }
 
     fn handle_tree_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::Down => {
+                    self.reorder_selected_task(1);
+                    return;
+                }
+                KeyCode::Up => {
+                    self.reorder_selected_task(-1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let rows = views::tree::build_tree_rows(&self.snap, &self.tasks);
         let cur_idx = self
             .tasks
@@ -2287,7 +2301,7 @@ impl App {
             .and_then(|id| rows.iter().position(|r| r.id == id));
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 if let Some(idx) = cur_idx {
                     if idx + 1 < rows.len() {
                         self.tasks.selected_id = Some(rows[idx + 1].id.clone());
@@ -2297,7 +2311,7 @@ impl App {
                     self.tasks.selected_id = Some(first.id.clone());
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if let Some(idx) = cur_idx {
                     if idx > 0 {
                         self.tasks.selected_id = Some(rows[idx - 1].id.clone());
@@ -2307,15 +2321,7 @@ impl App {
                     self.tasks.selected_id = Some(first.id.clone());
                 }
             }
-            KeyCode::Char(' ') => {
-                if let Some(idx) = cur_idx {
-                    let row = &rows[idx];
-                    if row.has_children {
-                        toggle_set(&mut self.tasks.folded, &row.id);
-                    }
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 // Left/Right strictly control folding on the LHS tree (up/down navigate rows).
                 if let Some(idx) = cur_idx {
                     let row = &rows[idx];
@@ -2324,7 +2330,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Right => {
                 if let Some(idx) = cur_idx {
                     let row = &rows[idx];
                     if row.has_children && row.is_folded {
@@ -2338,12 +2344,11 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if let Some(item) = self.current_task().cloned() {
-                    if self.snap.is_place(&item) {
-                        self.zoom_into(&item.id);
-                    } else {
-                        self.enter_tree_cell_edit(TreeCell::Title);
-                    }
+                // Consistent across all Tasks views (Tree, Now, Board, Cal Agenda):
+                // Enter opens the selected row in the RHS Inspector card (`EDIT` mode).
+                // Zoom is strictly `z`, and table/cell edit is strictly `c`.
+                if self.current_task().is_some() {
+                    self.enter_inspector_edit(0);
                 }
             }
             KeyCode::Char('c') => {
@@ -2354,12 +2359,6 @@ impl App {
             }
             KeyCode::Char('0') => {
                 self.zoom_to_root();
-            }
-            KeyCode::Char('J') => {
-                self.reorder_selected_task(1);
-            }
-            KeyCode::Char('K') => {
-                self.reorder_selected_task(-1);
             }
             KeyCode::Char('i') => {
                 if LayoutTier::from_width(self.last_area.width) == LayoutTier::Compact {
@@ -2427,7 +2426,7 @@ impl App {
             .and_then(|id| item_ids.iter().position(|x| x == id));
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 if let Some(idx) = cur_idx {
                     if idx + 1 < item_ids.len() {
                         self.tasks.selected_id = Some(item_ids[idx + 1].clone());
@@ -2437,7 +2436,7 @@ impl App {
                     self.tasks.selected_id = Some(first.clone());
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if let Some(idx) = cur_idx {
                     if idx > 0 {
                         self.tasks.selected_id = Some(item_ids[idx - 1].clone());
@@ -2447,17 +2446,13 @@ impl App {
                     self.tasks.selected_id = Some(first.clone());
                 }
             }
-            KeyCode::Char(' ') => {
-                self.tasks.undated_folded = !self.tasks.undated_folded;
-                self.ensure_valid_task_selection();
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 if !self.tasks.undated_folded {
                     self.tasks.undated_folded = true;
                     self.ensure_valid_task_selection();
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Right => {
                 if self.tasks.undated_folded {
                     self.tasks.undated_folded = false;
                     self.ensure_valid_task_selection();
@@ -2562,21 +2557,21 @@ impl App {
                 self.tasks.cal_date,
             );
             match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
+                KeyCode::Down => {
                     if self.tasks.cal_agenda_idx + 1 < entries.len() {
                         self.tasks.cal_agenda_idx += 1;
                         self.sync_calendar_selected_id();
                         self.inspector.scroll = 0;
                     }
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
+                KeyCode::Up => {
                     if self.tasks.cal_agenda_idx > 0 {
                         self.tasks.cal_agenda_idx -= 1;
                         self.sync_calendar_selected_id();
                         self.inspector.scroll = 0;
                     }
                 }
-                KeyCode::Char('h') | KeyCode::Left => {
+                KeyCode::Left => {
                     self.focus = Focus::CalendarGrid;
                 }
                 KeyCode::Enter => {
@@ -2601,22 +2596,22 @@ impl App {
         } else {
             // Calendar Month Grid focused.
             match key.code {
-                KeyCode::Char('h') | KeyCode::Left => {
+                KeyCode::Left => {
                     if let Some(d) = self.tasks.cal_date.checked_sub_signed(TimeDelta::days(1)) {
                         self.set_calendar_date(d);
                     }
                 }
-                KeyCode::Char('l') | KeyCode::Right => {
+                KeyCode::Right => {
                     if let Some(d) = self.tasks.cal_date.checked_add_signed(TimeDelta::days(1)) {
                         self.set_calendar_date(d);
                     }
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
+                KeyCode::Up => {
                     if let Some(d) = self.tasks.cal_date.checked_sub_signed(TimeDelta::days(7)) {
                         self.set_calendar_date(d);
                     }
                 }
-                KeyCode::Char('j') | KeyCode::Down => {
+                KeyCode::Down => {
                     if let Some(d) = self.tasks.cal_date.checked_add_signed(TimeDelta::days(7)) {
                         self.set_calendar_date(d);
                     }
@@ -2658,7 +2653,7 @@ impl App {
         self.sync_board_selected_id();
 
         match key.code {
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 if self.tasks.board_col > 0 {
                     self.tasks.board_col -= 1;
                     if self.tasks.board_col < self.tasks.board_col_offset {
@@ -2668,7 +2663,7 @@ impl App {
                     self.inspector.scroll = 0;
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Right => {
                 if self.tasks.board_col + 1 < cols_len {
                     self.tasks.board_col += 1;
                     if self.tasks.board_col >= self.tasks.board_col_offset + 2 {
@@ -2678,7 +2673,7 @@ impl App {
                     self.inspector.scroll = 0;
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 let col_items_len = views::board::board_columns(&self.snap, &self.tasks)
                     .get(self.tasks.board_col)
                     .map(|(_, list)| list.len())
@@ -2689,7 +2684,7 @@ impl App {
                     self.inspector.scroll = 0;
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if self.tasks.board_row > 0 {
                     self.tasks.board_row -= 1;
                     self.sync_board_selected_id();
@@ -2840,17 +2835,17 @@ impl App {
     fn handle_history_key(&mut self, key: KeyEvent) {
         if self.focus == Focus::HistoryDiff {
             match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
+                KeyCode::Down => {
                     self.tasks.history_diff_scroll =
                         self.tasks.history_diff_scroll.saturating_add(1);
                     return;
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
+                KeyCode::Up => {
                     self.tasks.history_diff_scroll =
                         self.tasks.history_diff_scroll.saturating_sub(1);
                     return;
                 }
-                KeyCode::Char('h') | KeyCode::Left => {
+                KeyCode::Left => {
                     self.focus = Focus::Main;
                     return;
                 }
@@ -2860,21 +2855,21 @@ impl App {
 
         let filtered_len = views::history::filtered_commits(&self.tasks).len();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 if self.tasks.history_idx + 1 < filtered_len {
                     self.tasks.history_idx += 1;
                     self.tasks.history_diff_scroll = 0;
                     self.refresh_selected_history_diff();
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if self.tasks.history_idx > 0 {
                     self.tasks.history_idx -= 1;
                     self.tasks.history_diff_scroll = 0;
                     self.refresh_selected_history_diff();
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Right | KeyCode::Enter => {
                 if filtered_len > 0 {
                     self.focus = Focus::HistoryDiff;
                 }
@@ -3238,7 +3233,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 let mut next = self.kb.scope_idx + 1;
                 while next < len && matches!(self.kb.scope_rows[next], ScopeRow::Divider) {
                     next += 1;
@@ -3247,7 +3242,7 @@ impl App {
                     self.select_kb_scope_row(next, false);
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 let mut prev = self.kb.scope_idx;
                 while prev > 0 {
                     prev -= 1;
@@ -3257,18 +3252,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(' ') => {
-                if let Some(ScopeRow::Scope {
-                    scope,
-                    has_children: true,
-                    ..
-                }) = self.kb.scope_rows.get(self.kb.scope_idx).cloned()
-                {
-                    toggle_set(&mut self.kb.folded_scopes, &scope);
-                    let _ = self.refresh_kb();
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 if let Some(ScopeRow::Scope {
                     scope,
                     has_children,
@@ -3288,7 +3272,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Right | KeyCode::Enter => {
                 if key.code != KeyCode::Enter {
                     if let Some(ScopeRow::Scope {
                         scope,
@@ -3361,7 +3345,7 @@ impl App {
             .and_then(|p| paths.iter().position(|x| x == p));
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 if let Some(idx) = cur_idx {
                     if idx + 1 < paths.len() {
                         self.select_kb_entry(&paths[idx + 1]);
@@ -3370,7 +3354,7 @@ impl App {
                     self.select_kb_entry(first);
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if let Some(idx) = cur_idx {
                     if idx > 0 {
                         self.select_kb_entry(&paths[idx - 1]);
@@ -3379,13 +3363,13 @@ impl App {
                     self.select_kb_entry(first);
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 if self.last_area.width < 100 {
                     self.kb.scopes_drawer_open = true;
                 }
                 self.focus = Focus::KbScopes;
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Right | KeyCode::Enter => {
                 if self.kb.current_entry.is_some() {
                     self.focus = Focus::KbPreview;
                 }
@@ -3402,13 +3386,13 @@ impl App {
 
     fn handle_kb_preview_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 self.kb.preview_scroll = self.kb.preview_scroll.saturating_add(1);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 self.kb.preview_scroll = self.kb.preview_scroll.saturating_sub(1);
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 self.focus = Focus::KbEntries;
             }
             KeyCode::Backspace => {
@@ -3424,19 +3408,19 @@ impl App {
     fn handle_kb_connections_key(&mut self, key: KeyEvent) {
         let len = self.kb.connections.len();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 if self.kb.connection_idx + 1 < len {
                     self.kb.connection_idx += 1;
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 if self.kb.connection_idx > 0 {
                     self.kb.connection_idx -= 1;
                 } else {
                     self.focus = Focus::KbPreview;
                 }
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 self.focus = Focus::KbEntries;
             }
             KeyCode::Enter => {
@@ -3710,7 +3694,7 @@ impl App {
                     self.focus = self.kb_right_focus();
                 }
             }
-            KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Left => {
+            KeyCode::Left => {
                 if self.split.zen_maximized {
                     self.split.zen_maximized = false;
                 }
@@ -3720,7 +3704,7 @@ impl App {
                     Focus::KbEntries
                 };
             }
-            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Right => {
+            KeyCode::Right => {
                 self.focus = self.kb_right_focus();
             }
             KeyCode::Char('z') | KeyCode::Char('Z') => {
@@ -3809,10 +3793,10 @@ impl App {
 
     fn handle_pinned_pane_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 self.scroll_pinned_pane(1);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 self.scroll_pinned_pane(-1);
             }
             KeyCode::Char('v') => {
@@ -3859,7 +3843,7 @@ impl App {
                 }
                 None => {}
             },
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Right => {
                 self.focus = self.kb_right_focus();
             }
             _ => {}
@@ -4701,20 +4685,20 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left => {
                 self.tasks.tree_cell = self.tasks.tree_cell.step(-1);
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
                 self.inspector.field_error = None;
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right => {
                 self.tasks.tree_cell = self.tasks.tree_cell.step(1);
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
                 self.inspector.field_error = None;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down => {
                 self.step_tree_cell_row(1);
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 self.step_tree_cell_row(-1);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -4727,7 +4711,7 @@ impl App {
                 self.inspector.return_to_tree_cell = false;
                 self.focus = Focus::InspectorFieldSelect;
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
             }
             _ => {}
@@ -5032,21 +5016,21 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Down | KeyCode::Tab => {
                 self.inspector.field_idx = (self.inspector.field_idx + 1) % field_count;
                 self.inspector.field_error = None;
                 self.inspector.live_hint = None;
             }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+            KeyCode::Up | KeyCode::BackTab => {
                 self.inspector.field_idx =
                     (self.inspector.field_idx + field_count - 1) % field_count;
                 self.inspector.field_error = None;
                 self.inspector.live_hint = None;
             }
-            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
                 self.activate_inspector_field();
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Left => {
                 self.request_exit_inspector_edit();
             }
             KeyCode::Char('c')
@@ -5057,7 +5041,7 @@ impl App {
                 let cell = TreeCell::from_task_field(cur_field).unwrap_or(self.tasks.tree_cell);
                 self.enter_tree_cell_edit(cell);
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
             }
             KeyCode::Char('o') if self.workspace == Workspace::Tasks => {
@@ -5414,16 +5398,16 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => {
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
                 dd.selected = (dd.selected + 1) % len;
             }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab => {
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
                 dd.selected = (dd.selected + len - 1) % len;
             }
-            KeyCode::Home | KeyCode::Char('g') => {
+            KeyCode::Home => {
                 dd.selected = 0;
             }
-            KeyCode::End | KeyCode::Char('G') => {
+            KeyCode::End => {
                 dd.selected = len - 1;
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -6464,10 +6448,10 @@ impl App {
         };
         let max_scroll = lines.len().saturating_sub(1) as u16;
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Down => {
                 *scroll = (*scroll + 1).min(max_scroll);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 *scroll = scroll.saturating_sub(1);
             }
             KeyCode::PageDown => {

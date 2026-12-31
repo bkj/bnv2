@@ -160,7 +160,7 @@ pub fn render_board(
                     theme.muted(),
                 ),
                 right_arrow,
-                Span::styled("  (h/l switch · </> move card)", theme.dim()),
+                Span::styled("  (←/→ switch · </> move card)", theme.dim()),
             ]);
             frame.render_widget(Paragraph::new(indicator), chunks[0]);
             (chunks[1], start..end)

@@ -178,7 +178,7 @@ pub fn render_now(
                 let label = format!(" {glyph} {} ({count})", bucket.title());
                 let mut spans = vec![Span::styled(truncate_width(&label, width), style)];
                 if *foldable && *folded {
-                    let hint = " · Space expand";
+                    let hint = " · → expand";
                     let used = label.width();
                     if used + hint.width() < width {
                         spans.push(Span::styled(hint, theme.dim()));

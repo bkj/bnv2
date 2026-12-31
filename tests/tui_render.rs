@@ -52,25 +52,25 @@ fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
     buffer_text(terminal.backend().buffer())
 }
 
-/// Navigate to a specific KB entry path using real keyboard input (`1` All lens, `k` to top, `j` down).
+/// Navigate to a specific KB entry path using real arrow-key input (`1` All lens, `↑` to top, `↓` down).
 fn select_kb_path_via_keys(app: &mut App, target_path: &str) {
     assert_eq!(app.workspace(), Workspace::Kb);
     app.handle_key(key(KeyCode::Char('1')));
     // Ensure focus is on KbEntries
     while app.focus() != Focus::KbEntries {
         match app.focus() {
-            Focus::KbScopes => app.handle_key(key(KeyCode::Char('l'))),
-            _ => app.handle_key(key(KeyCode::Char('h'))),
+            Focus::KbScopes => app.handle_key(key(KeyCode::Right)),
+            _ => app.handle_key(key(KeyCode::Left)),
         }
     }
     for _ in 0..30 {
-        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Up));
     }
     for _ in 0..40 {
         if app.selected_kb_path() == Some(target_path) {
             return;
         }
-        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Down));
     }
     assert_eq!(
         app.selected_kb_path(),
@@ -190,7 +190,7 @@ fn renders_all_tasks_views_help_and_kb_at_responsive_breakpoints_and_tiny_guard(
                 preview_compact.contains("Preview"),
                 "Compact KB Preview at {w}×{h} missing Preview:\n{preview_compact}"
             );
-            app.handle_key(key(KeyCode::Char('h'))); // back to Entries
+            app.handle_key(key(KeyCode::Left)); // back to Entries
         }
 
         // Return to Tasks workspace for next breakpoint iteration
@@ -210,13 +210,20 @@ fn tree_zoom_hoist_breadcrumbs_and_unwind() {
 
     // Ensure selection starts on `Research` area at top of Tree
     for _ in 0..20 {
-        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Up));
     }
     let first_id = app.selected_task_id().unwrap().to_string();
     assert_eq!(app.snapshot().get(&first_id).unwrap().title, "Research");
 
-    // `Enter` on container (`Research`) zooms/hoists into it and shows Breadcrumb bar
+    // `Enter` on container (`Research`) opens RHS Inspector EDIT mode (never surprises with zoom!)
     app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    assert_eq!(app.tasks_state().zoom_root, None);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.focus(), Focus::Main);
+
+    // `z` explicitly zooms/hoists into `Research` and shows Breadcrumb bar
+    app.handle_key(key(KeyCode::Char('z')));
     assert_eq!(app.tasks_state().zoom_root.as_deref(), Some(first_id.as_str()));
     let zoomed_area = render_to_string(&mut app, 120, 40);
     assert!(
@@ -265,13 +272,13 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
     let mut app = App::new(bridge).unwrap();
 
-    // Move down in Tree to a concrete task under Research / Scify
+    // Move down in Tree to a concrete task under Research / Scify using arrow keys
     app.handle_key(key(KeyCode::Char('1')));
     for _ in 0..20 {
-        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Up));
     }
-    app.handle_key(key(KeyCode::Char('j'))); // Scify
-    app.handle_key(key(KeyCode::Char('j'))); // first task under Scify
+    app.handle_key(key(KeyCode::Down)); // Scify
+    app.handle_key(key(KeyCode::Down)); // first task under Scify
     let task_id = app.selected_task_id().unwrap().to_string();
 
     // Press `e` -> focuses inline Inspector fields (`InputMode::Normal`, NO modal!)
@@ -312,17 +319,29 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
         "Zero-Modal Inline Edited Task"
     );
 
-    // 1. Verify Left/Right in Tree strictly control folding (never jump to RHS or change row),
-    //    and Enter on a leaf enters Direct Tree Cell-Edit Mode (`Focus::TreeCellEdit`) — never KB!
-    app.handle_key(key(KeyCode::Char('l'))); // right on leaf -> no-op, stays in Main
+    // 1. Verify Arrow-Only navigation (`h`/`j`/`k` no longer move or fold; Left/Right only fold),
+    //    `Enter` on a leaf opens RHS EDIT (never Cell Edit!), and `c` explicitly enters Cell Edit!
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Char('k')));
+    app.handle_key(key(KeyCode::Char('h')));
     assert_eq!(app.focus(), Focus::Main);
     assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
-    app.handle_key(key(KeyCode::Char('h'))); // left on leaf -> no-op, stays on same leaf
+    app.handle_key(key(KeyCode::Right)); // right on leaf -> no-op, stays in Main
+    assert_eq!(app.focus(), Focus::Main);
+    assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
+    app.handle_key(key(KeyCode::Left)); // left on leaf -> no-op, stays on same leaf
     assert_eq!(app.focus(), Focus::Main);
     assert_eq!(app.selected_task_id(), Some(task_id.as_str()));
 
-    // Enter on leaf task -> Direct Spreadsheet Cell-Edit Mode (`TreeCellEdit`) on Title cell
+    // Enter on leaf -> consistent RHS Inspector EDIT mode (never enters Cell Edit unexpectedly)
     app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.workspace(), Workspace::Tasks);
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.focus(), Focus::Main);
+
+    // Explicit `c` -> Direct Spreadsheet Cell-Edit Mode (`TreeCellEdit`) on Title cell
+    app.handle_key(key(KeyCode::Char('c')));
     assert_eq!(app.workspace(), Workspace::Tasks);
     assert_eq!(app.focus(), Focus::TreeCellEdit);
     let cell_screen = render_to_string(&mut app, 120, 40);
@@ -330,10 +349,10 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
         cell_screen.contains("[CELL: Title]") && cell_screen.contains(" CELL EDIT "),
         "expected `[CELL: Title]` and bottom `CELL EDIT` mode pill:\n{cell_screen}"
     );
-    // `L` works while inside edit mode, and `e` <-> `c` cleanly flip between EDIT and CELL EDIT!
-    app.handle_key(key(KeyCode::Char('L')));
+    // `l` / `L` works while inside edit mode, and `e` <-> `c` cleanly flip between EDIT and CELL EDIT!
+    app.handle_key(key(KeyCode::Char('l')));
     assert!(app.is_legend_open());
-    app.handle_key(key(KeyCode::Char('L')));
+    app.handle_key(key(KeyCode::Char('l')));
     assert!(!app.is_legend_open());
     app.handle_key(key(KeyCode::Char('e')));
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
@@ -364,7 +383,7 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     // Browsing a dropdown or cancelling with Esc makes ZERO disk writes; Enter saves cleanly!
     let head_before = disk_nb.version().unwrap();
     app.handle_key(key(KeyCode::Char('e')));
-    app.handle_key(key(KeyCode::Char('j'))); // field 1: Type
+    app.handle_key(key(KeyCode::Down)); // field 1: Type
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorDropdown);
     app.handle_key(key(KeyCode::Right)); // browse with Right -> zero writes!
@@ -377,7 +396,7 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_ne!(disk_nb.version().unwrap(), head_before);
 
     // Field 2: Status -> open dropdown, verify options, press Enter to save `waiting`!
-    app.handle_key(key(KeyCode::Char('j'))); // field 2: Status
+    app.handle_key(key(KeyCode::Down)); // field 2: Status
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorDropdown);
     let dd_screen = render_to_string(&mut app, 120, 40);
@@ -402,12 +421,12 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_eq!(app.input_mode(), &InputMode::Normal);
     assert_eq!(app.focus(), Focus::Main);
 
-    // Verify `L` toggles the floating lower-right Legend popup and Esc closes it!
-    app.handle_key(key(KeyCode::Char('L')));
+    // Verify `l` (and `L`) toggles the floating lower-right Legend popup and Esc closes it!
+    app.handle_key(key(KeyCode::Char('l')));
     assert!(app.is_legend_open());
     let legend_screen = render_to_string(&mut app, 120, 40);
     assert!(
-        legend_screen.contains("Legend (L / Esc)")
+        legend_screen.contains("Legend (l / Esc)")
             && legend_screen.contains("Lifecycle")
             && legend_screen.contains("blocked"),
         "expected lower-right Legend popup:\n{legend_screen}"
@@ -420,18 +439,49 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert!(
         main_screen.contains("a show closed")
             && main_screen.contains("f only focus")
-            && main_screen.contains("(Tab)"),
-        "expected `a show closed`, `f only focus`, and `(Tab)` cue:\n{main_screen}"
+            && main_screen.contains("(Tab)")
+            && main_screen.contains(" NORMAL "),
+        "expected `a show closed`, `f only focus`, `(Tab)` cue, and `NORMAL` pill:\n{main_screen}"
     );
 
-    // 4. Select `Scify` container and verify Left folds, Right unfolds, and `x` prompts confirmation!
-    app.handle_key(key(KeyCode::Char('k'))); // Scify
+    // 4. Select `Scify` container and verify Space does NOT fold, Left folds, Right unfolds, and `x` prompts confirmation!
+    app.handle_key(key(KeyCode::Up)); // Scify
     let scify_id = app.selected_task_id().unwrap().to_string();
     assert_eq!(app.snapshot().get(&scify_id).unwrap().title, "Scify");
-    app.handle_key(key(KeyCode::Char('h')));
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert!(!app.tasks_state().folded.contains(&scify_id), "Space must not fold branches");
+    app.handle_key(key(KeyCode::Left));
     assert!(app.tasks_state().folded.contains(&scify_id));
-    app.handle_key(key(KeyCode::Char('l')));
+    app.handle_key(key(KeyCode::Right));
     assert!(!app.tasks_state().folded.contains(&scify_id));
+
+    // Verify Shift+Down / Shift+Up reorders siblings (replacing J/K)
+    app.handle_key(key(KeyCode::Down)); // first task under Scify
+    let first_child_id = app.selected_task_id().unwrap().to_string();
+    let order_before: Vec<String> = app
+        .snapshot()
+        .children(Some(&scify_id))
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    let order_after: Vec<String> = app
+        .snapshot()
+        .children(Some(&scify_id))
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(order_after[1], first_child_id);
+    assert_ne!(order_after, order_before);
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+    let order_restored: Vec<String> = app
+        .snapshot()
+        .children(Some(&scify_id))
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    assert_eq!(order_restored, order_before);
+    app.handle_key(key(KeyCode::Up)); // back to Scify for the `x` container-close check below
 
     app.handle_key(key(KeyCode::Char('x')));
     assert!(
@@ -456,25 +506,25 @@ fn calendar_navigation_and_predated_iso_capture() {
     let today = app.snapshot().today();
     assert_eq!(app.tasks_state().cal_date, today);
 
-    // `hjkl` day & week movement
-    app.handle_key(key(KeyCode::Char('l')));
+    // Arrow-key day & week movement
+    app.handle_key(key(KeyCode::Right));
     assert_eq!(app.tasks_state().cal_date, today + TimeDelta::days(1));
 
-    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Down));
     assert_eq!(app.tasks_state().cal_date, today + TimeDelta::days(8));
 
-    app.handle_key(key(KeyCode::Char('h')));
+    app.handle_key(key(KeyCode::Left));
     assert_eq!(app.tasks_state().cal_date, today + TimeDelta::days(7));
 
-    app.handle_key(key(KeyCode::Char('k')));
+    app.handle_key(key(KeyCode::Up));
     assert_eq!(app.tasks_state().cal_date, today);
 
-    // Continuous week-by-week rolling scroll: stepping down 6 weeks shifts `cal_top_week`
+    // Continuous week-by-week rolling scroll: stepping down 5 weeks shifts `cal_top_week`
     // smoothly by 1 week at a time rather than snapping to a whole month boundary.
     let _ = render_to_string(&mut app, 120, 40);
     let top_before = app.tasks_state().cal_top_week;
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Down));
     }
     assert_eq!(
         app.tasks_state().cal_top_week,
@@ -492,7 +542,7 @@ fn calendar_navigation_and_predated_iso_capture() {
     assert_eq!(app.tasks_state().cal_date, today);
 
     app.handle_key(key(KeyCode::Char(']')));
-    app.handle_key(key(KeyCode::Char('l')));
+    app.handle_key(key(KeyCode::Right));
     let target_date = app.tasks_state().cal_date;
     let target_iso = target_date.format("%Y-%m-%d").to_string();
 
@@ -501,7 +551,7 @@ fn calendar_navigation_and_predated_iso_capture() {
 
     // Navigate back to `target_date` and press `n` for pre-dated ISO `YYYY-MM-DD` capture
     app.handle_key(key(KeyCode::Char(']')));
-    app.handle_key(key(KeyCode::Char('l')));
+    app.handle_key(key(KeyCode::Right));
     assert_eq!(app.tasks_state().cal_date, target_date);
 
     app.handle_key(key(KeyCode::Char('n')));

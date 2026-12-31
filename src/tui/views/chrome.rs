@@ -469,7 +469,7 @@ pub fn render_legend_popup(
     regions.push(popup, HitTarget::ToggleLegend);
 
     let block = pane_block(
-        pane_title("Legend (L / Esc)", true, theme),
+        pane_title("Legend (l / Esc)", true, theme),
         true,
         theme,
     )
@@ -925,7 +925,7 @@ pub fn render_status_bar(
 
     let (hints, left_style) = if workspace == Workspace::Kb && split.awaiting_ctrl_w {
         (
-            "[Ctrl-w…] w/h/l switch · s sources · t tasks · p pin · z zen · q close · Esc cancel"
+            "[Ctrl-w…] w/←/→ switch · s sources · t tasks · p pin · z zen · q close · Esc cancel"
                 .to_string(),
             Style::default()
                 .fg(theme.warn)
@@ -947,7 +947,7 @@ pub fn render_status_bar(
                         .to_string()
                 }
                 _ => {
-                    "UNSAVED · Ctrl-S / s save · j/k field · Enter edit · Esc discard".to_string()
+                    "UNSAVED · Ctrl-S / s save · ↑/↓ field · Enter edit · Esc discard".to_string()
                 }
             },
             Style::default()
@@ -994,7 +994,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
     };
     match focus {
         Focus::TreeCellEdit => {
-            "←/→ cell · ↑/↓ row · Enter edit · e card · L legend · Esc exit".into()
+            "←/→ cell · ↑/↓ row · Enter edit · e card · l legend · Esc exit".into()
         }
         Focus::InspectorDropdown => "↑/↓/←/→ choose · Enter save · Esc cancel".into(),
         Focus::InspectorFieldEdit => {
@@ -1002,51 +1002,50 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         }
         Focus::InspectorFieldSelect => {
             if workspace == Workspace::Tasks && tasks.view == TasksView::Tree {
-                "j/k field · Enter edit · c cells · L legend · Esc done".into()
+                "↑/↓ field · Enter edit · c cells · l legend · Esc done".into()
             } else {
-                "j/k field · Enter edit · L legend · Esc done".into()
+                "↑/↓ field · Enter edit · l legend · Esc done".into()
             }
         }
         Focus::InspectorView => "e edit · E vim · x done · * focus · g log · o open · Esc back".into(),
-        Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits".into(),
-        Focus::CalendarGrid => "hjkl day · [/] month · t today · Enter agenda · n add on day".into(),
-        Focus::CalendarAgenda => "j/k item · e edit · x done · * focus · n add · h/Esc grid".into(),
-        Focus::KbScopes => "j/k scope · Space fold · l/Enter entries · n note · A source · / fts".into(),
+        Focus::HistoryDiff => "↑/↓ scroll · Ctrl-d/u page · ←/Esc back to commits".into(),
+        Focus::CalendarGrid => "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into(),
+        Focus::CalendarAgenda => "↑/↓ item · Enter/e edit · x done · * focus · n add · ←/Esc grid".into(),
+        Focus::KbScopes => "↑/↓ scope · ←/→ fold/entries · Enter entries · n note · A source · / fts".into(),
         Focus::KbEntries => {
             "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts".into()
         }
         Focus::KbPreview => {
-            "i edit · j/k scroll · e meta · E vim · v text · P pin · F zen · c links".into()
+            "i edit · ↑/↓ scroll · e meta · E vim · v text · P pin · F zen · c links".into()
         }
-        Focus::KbConnections => "j/k link · Enter jump · Ctrl-o back · Esc preview".into(),
+        Focus::KbConnections => "↑/↓ link · Enter jump · Ctrl-o back · Esc preview".into(),
         Focus::KbEditor => {
             "[[ link · Ctrl-S save · Ctrl-] cite pin · Ctrl-w w switch · Ctrl-w z zen · Esc done"
                 .into()
         }
         Focus::PinnedPane => {
-            "j/k scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close".into()
+            "↑/↓ scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close".into()
         }
         Focus::Main => match workspace {
             Workspace::Tasks => match tasks.view {
                 TasksView::Tree => format!(
-                    "n new · c cells · e edit · x done · {closed_hint} · {focus_hint}"
+                    "n new · e edit · c cells · z zoom · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::Now => format!(
-                    "j/k item · e edit · x done · * focus · {closed_hint} · {focus_hint} · ? help"
+                    "↑/↓ item · Enter/e edit · x done · * focus · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::Calendar => {
-                    "hjkl day · [/] month · t today · Enter agenda · n add on day".into()
+                    "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into()
                 }
                 TasksView::Board => format!(
-                    "h/l col · j/k card · </> move · e edit · {closed_hint} · {focus_hint} · ? help"
+                    "←/→ col · ↑/↓ card · </> move · Enter/e edit · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::History => {
-                    "j/k commit · Enter diff · u undo · r restore · f plane · / find · ? help"
-                        .into()
+                    "↑/↓ commit · Enter diff · u undo · r restore · f plane · / find".into()
                 }
             },
             Workspace::Kb => {
-                "h/l panes · Enter read · e meta · E vim · o open · T task · A source".into()
+                "←/→ panes · Enter read · e meta · E vim · o open · T task · A source".into()
             }
         },
     }
@@ -1107,7 +1106,7 @@ pub fn render_doctor_overlay(
     frame.render_widget(Clear, popup);
 
     let block = pane_block(
-        pane_title("bn doctor (j/k scroll · Esc close)", true, theme),
+        pane_title("bn doctor (↑/↓ scroll · Esc close)", true, theme),
         true,
         theme,
     )
