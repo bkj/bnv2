@@ -191,22 +191,19 @@ pub fn render_now(
                     continue;
                 };
                 let is_selected = tasks.selected_id.as_deref() == Some(id.as_str());
-                let draft_for_row = if is_selected {
-                    inspector.task_draft_for(&base_item.id)
+                let preview_owned = if is_selected {
+                    inspector.live_preview_task(snap, base_item, focus)
                 } else {
                     None
                 };
-                let preview_owned = draft_for_row.map(|d| d.apply_to_item(base_item));
                 let item = preview_owned.as_ref().unwrap_or(base_item);
                 let cell_field = if is_selected && focus.is_inspector_edit() {
                     Some(TaskField::ALL[inspector.field_idx.min(TaskField::ALL.len() - 1)])
                 } else {
                     None
                 };
-                let outline_style = Style::default()
-                    .bg(theme.accent)
-                    .fg(theme.bg)
-                    .add_modifier(Modifier::BOLD);
+                let is_live_editing = is_selected
+                    && matches!(focus, Focus::InspectorDropdown | Focus::InspectorFieldEdit);
 
                 let row_bg = if is_selected {
                     if focused {
@@ -222,6 +219,13 @@ pub fn render_now(
                 } else {
                     Style::default()
                 };
+                let cell_underline = Style::default()
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    .patch(base_bg);
+                let placeholder_underline = Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::UNDERLINED)
+                    .patch(base_bg);
 
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 let mut left_w = 0usize;
@@ -240,7 +244,11 @@ pub fn render_now(
                 let wide_gutter = width >= 76;
                 if width >= 26 {
                     let focus_span = if cell_field == Some(TaskField::Focus) {
-                        Span::styled(if item.focus { "★" } else { "☆" }, outline_style)
+                        if item.focus {
+                            Span::styled("★", Style::default().fg(theme.star).patch(cell_underline))
+                        } else {
+                            Span::styled("☆", placeholder_underline)
+                        }
                     } else if item.focus {
                         Span::styled(
                             "★",
@@ -253,12 +261,17 @@ pub fn render_now(
                         Span::styled(" ", base_bg)
                     };
                     let prio_span = if cell_field == Some(TaskField::Priority) {
-                        let g = match item.priority {
-                            Priority::High => "!",
-                            Priority::Low => "↓",
-                            Priority::Normal => "·",
-                        };
-                        Span::styled(g, outline_style)
+                        match item.priority {
+                            Priority::High => Span::styled(
+                                "!",
+                                Style::default().fg(theme.alarm).patch(cell_underline),
+                            ),
+                            Priority::Low => Span::styled(
+                                "↓",
+                                Style::default().fg(theme.fg_muted).patch(cell_underline),
+                            ),
+                            Priority::Normal => Span::styled("·", placeholder_underline),
+                        }
                     } else {
                         match item.priority {
                             Priority::High => Span::styled(
@@ -296,7 +309,7 @@ pub fn render_now(
                     spans.push(Span::styled(
                         g,
                         if mark_outlined {
-                            outline_style
+                            mark_style(snap, item, theme).patch(cell_underline)
                         } else {
                             mark_style(snap, item, theme).patch(base_bg)
                         },
@@ -308,14 +321,31 @@ pub fn render_now(
                 let mut right_spans: Vec<Span<'static>> = Vec::new();
                 let mut right_w = 0usize;
 
-                let ancestors = snap.path_titles(&item.id);
+                let ancestors = if item.parent != base_item.parent {
+                    match item.parent.as_deref() {
+                        Some(pid) => {
+                            let mut parts = snap.path_titles(pid);
+                            if let Some(p) = snap.get(pid) {
+                                parts.push(p.title.clone());
+                            }
+                            parts
+                        }
+                        None => Vec::new(),
+                    }
+                } else {
+                    snap.path_titles(&item.id)
+                };
                 if width >= 66 {
                     let crumb_col_w = 16usize;
-                    let joined = ancestors.join(" › ");
+                    let joined = if ancestors.is_empty() && cell_field == Some(TaskField::Parent) {
+                        "(root)".to_string()
+                    } else {
+                        ancestors.join(" › ")
+                    };
                     let trunc = truncate_width(&joined, crumb_col_w);
                     let pad_c = crumb_col_w.saturating_sub(trunc.width());
                     let crumb_style = if cell_field == Some(TaskField::Parent) {
-                        outline_style
+                        Style::default().fg(theme.warn).patch(cell_underline)
                     } else {
                         theme.dim().patch(base_bg)
                     };
@@ -325,14 +355,22 @@ pub fn render_now(
                 }
 
                 let kb_span = if cell_field == Some(TaskField::KbRef) {
-                    Span::styled(if item.kb_ref.is_some() { "≡" } else { "·" }, outline_style)
+                    if item.kb_ref.is_some() {
+                        Span::styled("≡", Style::default().fg(theme.kb_badge).patch(cell_underline))
+                    } else {
+                        Span::styled("·", placeholder_underline)
+                    }
                 } else if item.kb_ref.is_some() {
                     Span::styled("≡", Style::default().fg(theme.kb_badge).patch(base_bg))
                 } else {
                     Span::styled(" ", base_bg)
                 };
                 let rep_span = if cell_field == Some(TaskField::Repeat) {
-                    Span::styled(if item.repeat.is_some() { "↻" } else { "·" }, outline_style)
+                    if item.repeat.is_some() {
+                        Span::styled("↻", Style::default().fg(theme.accent).patch(cell_underline))
+                    } else {
+                        Span::styled("·", placeholder_underline)
+                    }
                 } else if item.repeat.is_some() {
                     Span::styled("↻", theme.muted().patch(base_bg))
                 } else {
@@ -356,11 +394,10 @@ pub fn render_now(
                         let d_trunc = truncate_width(&date_text, DATE_COL_W);
                         let d_pad = DATE_COL_W.saturating_sub(d_trunc.width());
                         if when_outlined {
-                            right_spans.push(Span::styled("  ", base_bg));
-                            right_spans.push(Span::styled(
-                                format!("{}{m_trunc}  {}{d_trunc}", " ".repeat(m_pad), " ".repeat(d_pad)),
-                                outline_style,
-                            ));
+                            right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
+                            right_spans.push(Span::styled(m_trunc, mod_style.patch(cell_underline)));
+                            right_spans.push(Span::styled(" ".repeat(2 + d_pad), base_bg));
+                            right_spans.push(Span::styled(d_trunc, date_style.patch(cell_underline)));
                             right_spans.push(Span::styled(" ", base_bg));
                         } else {
                             right_spans.push(Span::styled(" ".repeat(2 + m_pad), base_bg));
@@ -373,10 +410,8 @@ pub fn render_now(
                         right_spans.push(Span::styled("  ", base_bg));
                         let lbl = "(no date)";
                         let pad_w = FULL_WHEN_W.saturating_sub(lbl.width());
-                        right_spans.push(Span::styled(
-                            format!("{}{lbl}", " ".repeat(pad_w)),
-                            outline_style,
-                        ));
+                        right_spans.push(Span::styled(" ".repeat(pad_w), base_bg));
+                        right_spans.push(Span::styled(lbl, placeholder_underline));
                         right_spans.push(Span::styled(" ", base_bg));
                     } else {
                         right_spans.push(Span::styled(" ".repeat(2 + FULL_WHEN_W + 1), base_bg));
@@ -397,7 +432,11 @@ pub fn render_now(
                         right_spans.push(Span::styled(" ".repeat(1 + pad_d), base_bg));
                         right_spans.push(Span::styled(
                             trunc,
-                            if when_outlined { outline_style } else { st.patch(base_bg) },
+                            if when_outlined {
+                                st.patch(cell_underline)
+                            } else {
+                                st.patch(base_bg)
+                            },
                         ));
                         right_spans.push(Span::styled(" ", base_bg));
                     } else {
@@ -415,12 +454,32 @@ pub fn render_now(
                 let title_budget = width.saturating_sub(left_w + reserve_right + 1);
                 let title_text = truncate_width(&item.title, title_budget);
                 let title_w = title_text.width();
-                let title_style = if matches!(cell_field, Some(TaskField::Title | TaskField::Color)) {
-                    outline_style
+                let base_title_style = if snap.state(item).is_closed() {
+                    theme
+                        .dim()
+                        .add_modifier(Modifier::CROSSED_OUT)
+                        .patch(base_bg)
                 } else if is_selected {
                     theme.bold().patch(base_bg)
                 } else {
                     theme.text()
+                };
+                let title_style = if cell_field == Some(TaskField::Color) {
+                    if let Some(c) = snap.color(item) {
+                        Style::default()
+                            .fg(theme.area_color(&c))
+                            .patch(cell_underline)
+                    } else {
+                        base_title_style.patch(cell_underline)
+                    }
+                } else if cell_field == Some(TaskField::Title) {
+                    if is_live_editing {
+                        Style::default().fg(theme.warn).patch(cell_underline)
+                    } else {
+                        base_title_style.patch(cell_underline)
+                    }
+                } else {
+                    base_title_style
                 };
 
                 spans.push(Span::styled(title_text, title_style));

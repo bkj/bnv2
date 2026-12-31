@@ -994,7 +994,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
     };
     match focus {
         Focus::TreeCellEdit => {
-            "←/→ cell · ↑/↓ row · Enter edit · e card · l legend · Esc exit".into()
+            "←/→ cell · ↑/↓ row · Enter edit · Tab card · l legend · Esc exit".into()
         }
         Focus::InspectorDropdown => "↑/↓/←/→ choose · Enter save · Esc cancel".into(),
         Focus::InspectorFieldEdit => {
@@ -1007,10 +1007,10 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
                 "↑/↓ field · Enter edit · l legend · Esc done".into()
             }
         }
-        Focus::InspectorView => "e edit · E vim · x done · * focus · g log · o open · Esc back".into(),
+        Focus::InspectorView => "Enter edit · E vim · x done · * focus · g log · o open · Esc back".into(),
         Focus::HistoryDiff => "↑/↓ scroll · Ctrl-d/u page · ←/Esc back to commits".into(),
         Focus::CalendarGrid => "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into(),
-        Focus::CalendarAgenda => "↑/↓ item · Enter/e edit · x done · * focus · n add · ←/Esc grid".into(),
+        Focus::CalendarAgenda => "↑/↓ item · Enter edit · x done · * focus · n add · ←/Esc grid".into(),
         Focus::KbScopes => "↑/↓ scope · ←/→ fold/entries · Enter entries · n note · A source · / fts".into(),
         Focus::KbEntries => {
             "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts".into()
@@ -1029,16 +1029,16 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         Focus::Main => match workspace {
             Workspace::Tasks => match tasks.view {
                 TasksView::Tree => format!(
-                    "n new · e edit · c cells · z zoom · {closed_hint} · {focus_hint}"
+                    "n new · Enter edit · c cells · z zoom · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::Now => format!(
-                    "↑/↓ item · Enter/e edit · x done · * focus · {closed_hint} · {focus_hint}"
+                    "↑/↓ item · Enter edit · x done · * focus · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::Calendar => {
                     "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into()
                 }
                 TasksView::Board => format!(
-                    "←/→ col · ↑/↓ card · </> move · Enter/e edit · {closed_hint} · {focus_hint}"
+                    "←/→ col · ↑/↓ card · </> move · Enter edit · {closed_hint} · {focus_hint}"
                 ),
                 TasksView::History => {
                     "↑/↓ commit · Enter diff · u undo · r restore · f plane · / find".into()

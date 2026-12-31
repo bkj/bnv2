@@ -68,9 +68,10 @@ pub fn render_task_inspector(
     // Maps (virtual_line_index, field_idx) so mouse clicks hit the exact field after scrolling.
     let mut field_lines: Vec<(usize, usize)> = Vec::new();
 
-    // Overlay any active staged draft so RHS previews unsaved edits live before `Ctrl-S`.
+    // Overlay live ephemeral preview (draft + active dropdown highlight / text buffer)
+    // so RHS and LHS stay 100% in sync while browsing/typing, reverting cleanly on Esc.
     let draft = inspector.task_draft_for(&item.id);
-    let preview_owned = draft.map(|d| d.apply_to_item(item));
+    let preview_owned = inspector.live_preview_task(snap, item, focus);
     let display_item = preview_owned.as_ref().unwrap_or(item);
     let staged_when = draft.and_then(|d| d.when_display.as_deref());
 
@@ -494,15 +495,6 @@ fn build_inspector_title(
         },
     )];
 
-    if inspector
-        .saved_flash
-        .is_some_and(|t| t.elapsed() < SAVED_FLASH_TTL)
-    {
-        spans.push(Span::styled(
-            "  ✓ saved",
-            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
-        ));
-    }
     if focus.is_any_task_edit() {
         if inspector.has_unsaved_edits() {
             spans.push(Span::styled(
@@ -526,6 +518,15 @@ fn build_inspector_title(
                     .add_modifier(Modifier::BOLD),
             ));
         }
+    }
+    if inspector
+        .saved_flash
+        .is_some_and(|t| t.elapsed() < SAVED_FLASH_TTL)
+    {
+        spans.push(Span::styled(
+            "  ✓ saved",
+            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+        ));
     }
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -1094,7 +1095,7 @@ pub fn render_kb_meta_card(
 
     if focus.is_inspector_edit() {
         let kb_draft = inspector.kb_draft_for(entry.path());
-        let preview_owned = kb_draft.map(|d| d.apply_to_entry(entry));
+        let preview_owned = inspector.live_preview_kb(entry, focus);
         let display_entry = preview_owned.as_ref().unwrap_or(entry);
         let fields: &[KbMetaField] = match display_entry {
             KbEntry::Doc(_) => &KbMetaField::DOC_FIELDS,

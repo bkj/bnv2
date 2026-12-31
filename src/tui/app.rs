@@ -1092,6 +1092,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1137,6 +1138,7 @@ impl App {
                                 cols[1],
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1160,6 +1162,7 @@ impl App {
                                 right_rows[0],
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1194,6 +1197,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 tier,
                                 &self.theme,
@@ -1216,6 +1220,7 @@ impl App {
                                 cols[0],
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 tier,
                                 &self.theme,
@@ -1242,6 +1247,7 @@ impl App {
                                 area,
                                 &self.snap,
                                 &mut self.tasks,
+                                &self.inspector,
                                 self.focus,
                                 tier,
                                 &self.theme,
@@ -1480,6 +1486,7 @@ impl App {
                     frame,
                     cols[1],
                     &mut self.kb,
+                    &self.inspector,
                     self.focus,
                     compact_rows,
                     &self.theme,
@@ -1497,6 +1504,7 @@ impl App {
                         frame,
                         cols[0],
                         &mut self.kb,
+                        &self.inspector,
                         self.focus,
                         compact_rows,
                         &self.theme,
@@ -1532,6 +1540,7 @@ impl App {
                         frame,
                         cols[1],
                         &mut self.kb,
+                        &self.inspector,
                         self.focus,
                         compact_rows,
                         &self.theme,
@@ -1577,6 +1586,7 @@ impl App {
                         frame,
                         cols[0],
                         &mut self.kb,
+                        &self.inspector,
                         self.focus,
                         compact_rows,
                         &self.theme,
@@ -1658,6 +1668,7 @@ impl App {
                         frame,
                         pane_area,
                         &mut self.kb,
+                        &self.inspector,
                         self.focus,
                         true,
                         &self.theme,
@@ -2253,10 +2264,6 @@ impl App {
                     self.focus = self.primary_focus_for_current_view();
                     return;
                 }
-                KeyCode::Char('e') => {
-                    self.enter_inspector_edit(0);
-                    return;
-                }
                 KeyCode::Enter => {
                     if self.current_task().is_some() {
                         self.enter_inspector_edit(0);
@@ -2715,12 +2722,6 @@ impl App {
                     self.enter_inspector_edit(0);
                 }
             }
-            KeyCode::Char('e') => {
-                if self.current_task().is_some() {
-                    self.board_inspector_open = true;
-                    self.enter_inspector_edit(0);
-                }
-            }
             KeyCode::Char('n') => {
                 let col_status = views::board::board_columns(&self.snap, &self.tasks)
                     .get(self.tasks.board_col)
@@ -2918,9 +2919,6 @@ impl App {
         };
 
         match key.code {
-            KeyCode::Char('e') => {
-                self.enter_inspector_edit(0);
-            }
             KeyCode::Char('E') => {
                 self.pending_editor = Some(ExternalEditorRequest::TaskDescription {
                     item_id: item.id.clone(),
@@ -4706,7 +4704,7 @@ impl App {
                 self.inspector.return_to_tree_cell = true;
                 self.activate_inspector_field();
             }
-            KeyCode::Tab | KeyCode::Char('e') => {
+            KeyCode::Tab => {
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
                 self.inspector.return_to_tree_cell = false;
                 self.focus = Focus::InspectorFieldSelect;
@@ -8719,8 +8717,8 @@ mod tests {
             "Verify submodular bound"
         );
 
-        // 2. Inline Inspector edit Title via `e` -> `Enter` -> edit -> `Ctrl-S`
-        app.handle_key(key(KeyCode::Char('e')));
+        // 2. Inline Inspector edit Title via `Enter` -> `Enter` -> edit -> `Ctrl-S`
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.focus(), Focus::InspectorFieldSelect);
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.focus(), Focus::InspectorFieldEdit);

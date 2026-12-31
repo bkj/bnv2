@@ -54,8 +54,8 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
         section_header("Tasks Mode (1 Tree · 2 Now · 3 Cal · 4 Board · 5 Hist)", theme),
         key_line("↑ / ↓", "Navigate rows (Tree·Now·Cal·Hist) / cards (Board)", theme),
         key_line("← / →", "Fold / unfold branches (Tree·Now·Scopes) · cols (Board) · days (Cal)", theme),
-        key_line("Enter / e", "Edit selected item in RHS card (`EDIT` mode)", theme),
-        key_line("c", "Direct LHS Tree table/cell edit (`CELL EDIT` mode; e/c switch)", theme),
+        key_line("Enter", "Edit selected item in RHS card (`EDIT` mode)", theme),
+        key_line("c", "Direct LHS Tree table/cell edit (`CELL EDIT` mode; Tab → card)", theme),
         key_line("←→ ↑↓ (cell)", "In Cell-Edit: ←→ move column · ↑↓ move row · Enter edit cell", theme),
         key_line("z / Z Bksp 0", "Zoom into branch / Zoom out 1 level / Reset to Everything", theme),
         key_line("n / N", "New task (or Cal day / Board col) / New child task", theme),
@@ -72,7 +72,7 @@ pub fn render_help(frame: &mut Frame, area: Rect, config: &Config, theme: &Theme
     ];
 
     let mut right_lines = vec![
-        section_header("Inline Inspector (zero-modal editing with Enter / e)", theme),
+        section_header("Inline Inspector (zero-modal editing with Enter)", theme),
         key_line("↑ ↓ / Tab", "Move between editable fields (`c` flips to Tree Cell-Edit)", theme),
         key_line("Enter/Space", "Open dropdown picker, toggle, or edit text", theme),
         key_line("↑↓←→ + Enter", "Pick & save option in dropdown (`Esc` cancels without saving)", theme),

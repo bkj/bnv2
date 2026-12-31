@@ -460,10 +460,12 @@ pub fn render_kb_scopes(
 }
 
 /// Render the Middle KB Entries / FTS5 Search Hits pane (`docs/tui-ux.md` §7.2).
+#[allow(clippy::too_many_arguments)]
 pub fn render_kb_entries(
     frame: &mut Frame,
     area: Rect,
     kb: &mut KbState,
+    inspector: &InspectorState,
     focus: Focus,
     compact_rows: bool,
     theme: &Theme,
@@ -514,7 +516,17 @@ pub fn render_kb_entries(
     if in_search {
         render_search_hits_list(frame, inner, kb, focused, compact_rows, theme, regions);
     } else {
-        render_entries_list(frame, inner, kb, focused, compact_rows, theme, regions);
+        render_entries_list(
+            frame,
+            inner,
+            kb,
+            inspector,
+            focus,
+            focused,
+            compact_rows,
+            theme,
+            regions,
+        );
     }
 }
 
@@ -808,10 +820,13 @@ fn push_highlighted_snippet(
     used
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_entries_list(
     frame: &mut Frame,
     inner: Rect,
     kb: &mut KbState,
+    inspector: &InspectorState,
+    focus: Focus,
     focused: bool,
     compact_rows: bool,
     theme: &Theme,
@@ -887,13 +902,19 @@ fn render_entries_list(
         );
 
         let is_selected = idx == selected_idx;
+        let preview_owned = if is_selected {
+            inspector.live_preview_kb(entry, focus)
+        } else {
+            None
+        };
+        let display_entry = preview_owned.as_ref().unwrap_or(entry);
         let task_count = kb
             .task_counts
             .get(entry.path())
             .copied()
             .unwrap_or(0);
         let lines = format_entry_card(
-            entry,
+            display_entry,
             task_count,
             kb.lens == KbLens::Active,
             is_selected,
@@ -2511,6 +2532,7 @@ mod tests {
                     f,
                     Rect::new(26, 0, 40, 28),
                     &mut kb,
+                    &inspector,
                     Focus::KbEntries,
                     false,
                     &theme,
@@ -2565,6 +2587,7 @@ mod tests {
                     f,
                     Rect::new(0, 0, 1, 1),
                     &mut kb,
+                    &inspector,
                     Focus::KbEntries,
                     true,
                     &theme,

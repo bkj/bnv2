@@ -281,8 +281,11 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     app.handle_key(key(KeyCode::Down)); // first task under Scify
     let task_id = app.selected_task_id().unwrap().to_string();
 
-    // Press `e` -> focuses inline Inspector fields (`InputMode::Normal`, NO modal!)
+    // Press `Enter` -> focuses inline Inspector fields (`InputMode::Normal`, NO modal!)
+    // (`e` is removed in Tasks since `Enter` is the single edit entry key.)
     app.handle_key(key(KeyCode::Char('e')));
+    assert_eq!(app.focus(), Focus::Main, "`e` must be a no-op in Tasks normal mode");
+    app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
     assert_eq!(app.input_mode(), &InputMode::Normal);
 
@@ -349,17 +352,19 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
         cell_screen.contains("[CELL: Title]") && cell_screen.contains(" CELL EDIT "),
         "expected `[CELL: Title]` and bottom `CELL EDIT` mode pill:\n{cell_screen}"
     );
-    // `l` / `L` works while inside edit mode, and `e` <-> `c` cleanly flip between EDIT and CELL EDIT!
+    // `l` / `L` works while inside edit mode, and `Tab` <-> `c` cleanly flip between CELL EDIT and EDIT!
     app.handle_key(key(KeyCode::Char('l')));
     assert!(app.is_legend_open());
     app.handle_key(key(KeyCode::Char('l')));
     assert!(!app.is_legend_open());
-    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_key(key(KeyCode::Tab));
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
     let card_edit_screen = render_to_string(&mut app, 120, 40);
     assert!(
-        card_edit_screen.contains(" EDIT ") && card_edit_screen.contains("[EDIT]"),
-        "expected `EDIT` mode pill and `[EDIT]` title badge:\n{card_edit_screen}"
+        card_edit_screen.contains(" EDIT ")
+            && card_edit_screen.contains("[EDIT]")
+            && !card_edit_screen.contains('█'),
+        "expected `EDIT` mode pill, `[EDIT]` title badge, and NO progress bars:\n{card_edit_screen}"
     );
     app.handle_key(key(KeyCode::Char('c')));
     assert_eq!(app.focus(), Focus::TreeCellEdit);
@@ -378,12 +383,63 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     app.handle_key(key(KeyCode::Esc)); // exits TreeCellEdit cleanly back to Main
     assert_eq!(app.focus(), Focus::Main);
 
-    // Dropdown picker + Enter-saves flow with dependency-first field order:
+    // Dropdown picker + live LHS preview + Esc-revert + Enter-saves flow!
     // Field 0 = Title, Field 1 = Type, Field 2 = Status.
-    // Browsing a dropdown or cancelling with Esc makes ZERO disk writes; Enter saves cleanly!
+    // Browsing a dropdown OR typing in RHS previews LIVE on the LHS pane with ZERO disk writes;
+    // pressing Esc reverts LHS instantaneously; pressing Enter persists cleanly!
     let head_before = disk_nb.version().unwrap();
-    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_key(key(KeyCode::Enter));
+
+    // Live Title preview on LHS as you type, and instant revert on Esc!
+    app.handle_key(key(KeyCode::Enter)); // open Title text edit
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "LIVE_LHS_TITLE_PREVIEW");
+    let live_title_screen = render_to_string(&mut app, 120, 40);
+    // Count occurrences: must appear on BOTH LHS Tree AND RHS Inspector!
+    let occurrences = live_title_screen.matches("LIVE_LHS_TITLE_PREVIEW").count();
+    assert!(
+        occurrences >= 2,
+        "typed Title must live-preview on LHS AND RHS before saving (found {occurrences}):\n{live_title_screen}"
+    );
+    assert_eq!(disk_nb.version().unwrap(), head_before, "live typing must not write to disk");
+    app.handle_key(key(KeyCode::Esc)); // cancel -> LHS reverts immediately!
+    let reverted_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        !reverted_screen.contains("LIVE_LHS_TITLE_PREVIEW")
+            && reverted_screen.contains("Zero-Modal Inline Edited Task"),
+        "Esc must revert live LHS preview cleanly:\n{reverted_screen}"
+    );
+
+    // Live Type dropdown preview on LHS (`milestone` -> `◆`), revert on Esc, then save on Enter!
     app.handle_key(key(KeyCode::Down)); // field 1: Type
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    app.handle_key(key(KeyCode::Char('m'))); // highlight `milestone` (unsaved!)
+    let live_type_screen = render_to_string(&mut app, 120, 40);
+    let lhs_task_line = live_type_screen
+        .lines()
+        .filter_map(|l| l.split("││").next())
+        .find(|lhs| lhs.contains("Zero-Modal Inline"))
+        .unwrap_or("");
+    assert!(
+        lhs_task_line.contains('◆'),
+        "hovering `milestone` in Type dropdown must live-preview `◆` on LHS row:\n{lhs_task_line}"
+    );
+    assert_eq!(disk_nb.version().unwrap(), head_before, "hovering dropdown must not write");
+    app.handle_key(key(KeyCode::Esc)); // cancel -> LHS reverts away from `◆`!
+    let reverted_type_screen = render_to_string(&mut app, 120, 40);
+    let lhs_reverted_line = reverted_type_screen
+        .lines()
+        .filter_map(|l| l.split("││").next())
+        .find(|lhs| lhs.contains("Zero-Modal Inline"))
+        .unwrap_or("");
+    assert!(
+        !lhs_reverted_line.contains('◆'),
+        "Esc must revert live `◆` preview on LHS row:\n{lhs_reverted_line}"
+    );
+
+    // Now actually pick `milestone` and save with Enter!
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.focus(), Focus::InspectorDropdown);
     app.handle_key(key(KeyCode::Right)); // browse with Right -> zero writes!
@@ -394,6 +450,12 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     assert_eq!(app.focus(), Focus::InspectorFieldSelect);
     assert_eq!(app.snapshot().get(&task_id).unwrap().item_type, "milestone");
     assert_ne!(disk_nb.version().unwrap(), head_before);
+    // Verify `✓ saved` renders to the RIGHT of `[EDIT]` so `[EDIT]` never shifts!
+    let saved_hdr_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        saved_hdr_screen.contains("[EDIT]  ✓ saved"),
+        "expected `✓ saved` to appear to the right of `[EDIT]`:\n{saved_hdr_screen}"
+    );
 
     // Field 2: Status -> open dropdown, verify options, press Enter to save `waiting`!
     app.handle_key(key(KeyCode::Down)); // field 2: Status

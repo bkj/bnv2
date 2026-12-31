@@ -13,6 +13,8 @@ use ratatui::layout::Rect;
 use crate::kb::model::{DocStatus, KbEntry, ReadingStatus, ScopeSummary, SearchHit};
 use crate::kb::vault::AddSourceOutcome;
 use crate::tasks::capture::Captured;
+use crate::tasks::config::DateField;
+use crate::tasks::dates;
 use crate::tasks::history::Commit;
 use crate::tasks::model::{Item, Priority};
 use crate::tasks::snapshot::Snapshot;
@@ -1053,6 +1055,258 @@ impl InspectorState {
         match &self.draft {
             Some(InspectorDraft::Kb(d)) if d.path == path => Some(d),
             _ => None,
+        }
+    }
+
+    /// Build a live, ephemeral preview `Item` combining any staged draft AND any in-flight
+    /// RHS dropdown highlight (`Focus::InspectorDropdown`) or inline text buffer
+    /// (`Focus::InspectorFieldEdit`). Zero disk writes — cancelling with `Esc` reverts cleanly.
+    pub fn live_preview_task(&self, snap: &Snapshot, base: &Item, focus: Focus) -> Option<Item> {
+        let draft = self.task_draft_for(&base.id)?;
+        let mut out = draft.apply_to_item(base);
+        if let Some(ref staged_when) = draft.when {
+            apply_when_str_preview(snap, &mut out, staged_when);
+        }
+
+        if focus == Focus::InspectorDropdown {
+            if let Some(ref dd) = self.dropdown {
+                if let Some(opt) = dd.options.get(dd.selected) {
+                    let field = TaskField::ALL[self.field_idx.min(TaskField::ALL.len() - 1)];
+                    match field {
+                        TaskField::Status => {
+                            out.status = opt.value.clone();
+                        }
+                        TaskField::Type => {
+                            let new_type = opt.value.clone();
+                            let cfg = snap.config();
+                            let new_spec = cfg.type_or_fallback(&new_type);
+                            let prev_type = out.item_type.clone();
+                            let prev_status = snap.status(&out);
+                            out.item_type = new_type;
+                            if !new_spec.has_status(&prev_status) {
+                                let cur_state = cfg.state(&prev_type, &prev_status);
+                                out.status = new_spec
+                                    .status_for(cur_state)
+                                    .unwrap_or_else(|| new_spec.default_status())
+                                    .to_string();
+                            }
+                        }
+                        TaskField::Priority => {
+                            if let Ok(p) = Priority::parse(&opt.value) {
+                                out.priority = p;
+                            }
+                        }
+                        TaskField::Color => {
+                            out.color = if opt.value.is_empty() {
+                                None
+                            } else {
+                                Some(opt.value.clone())
+                            };
+                        }
+                        TaskField::Parent => {
+                            out.parent = if opt.value.is_empty() {
+                                None
+                            } else {
+                                Some(opt.value.clone())
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if focus == Focus::InspectorFieldEdit {
+            let raw = self.editor.input.as_str();
+            let trimmed = raw.trim();
+            let field = TaskField::ALL[self.field_idx.min(TaskField::ALL.len() - 1)];
+            match field {
+                TaskField::Title => {
+                    out.title = raw.to_string();
+                }
+                TaskField::When => {
+                    apply_when_str_preview(snap, &mut out, trimmed);
+                }
+                TaskField::Repeat => {
+                    out.repeat = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                TaskField::KbRef => {
+                    let cleaned = trimmed
+                        .trim_start_matches("[[")
+                        .trim_end_matches("]]")
+                        .trim();
+                    out.kb_ref = (!cleaned.is_empty()).then(|| cleaned.to_string());
+                }
+                TaskField::Tags => {
+                    out.tags = trimmed
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                TaskField::Parent => {
+                    let q = trimmed.trim_start_matches('@').trim();
+                    if q.is_empty()
+                        || q == "/"
+                        || q.eq_ignore_ascii_case("root")
+                        || q.eq_ignore_ascii_case("none")
+                    {
+                        out.parent = None;
+                    } else if let Ok(place) = snap.place(q) {
+                        out.parent = Some(place.id.clone());
+                    }
+                }
+                TaskField::BlockedBy => {
+                    if trimmed.is_empty() {
+                        out.blocked_by.clear();
+                    } else {
+                        let mut ids = Vec::new();
+                        for tok in trimmed.split(|c: char| c == ',' || c.is_whitespace()) {
+                            let tok = tok.trim();
+                            if tok.is_empty() {
+                                continue;
+                            }
+                            if let Ok(found) = snap.resolve(tok, true) {
+                                if found.id != base.id && !ids.contains(&found.id) {
+                                    ids.push(found.id.clone());
+                                }
+                            }
+                        }
+                        if !ids.is_empty() {
+                            out.blocked_by = ids;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Some(out)
+    }
+
+    /// Build a live, ephemeral preview `KbEntry` combining staged draft + active RHS
+    /// dropdown highlight or text buffer (zero disk writes; `Esc` reverts cleanly).
+    pub fn live_preview_kb(&self, base: &KbEntry, focus: Focus) -> Option<KbEntry> {
+        let draft = self.kb_draft_for(base.path())?;
+        let mut out = draft.apply_to_entry(base);
+
+        if focus == Focus::InspectorDropdown {
+            if let Some(ref dd) = self.dropdown {
+                if let Some(opt) = dd.options.get(dd.selected) {
+                    match &mut out {
+                        KbEntry::Doc(d) => {
+                            d.status = if opt.value.is_empty() {
+                                None
+                            } else {
+                                DocStatus::parse(&opt.value).ok()
+                            };
+                        }
+                        KbEntry::Source(s) => {
+                            if let Ok(rs) = ReadingStatus::parse(&opt.value) {
+                                s.status = rs;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if focus == Focus::InspectorFieldEdit {
+            let raw = self.editor.input.as_str();
+            let trimmed = raw.trim();
+            let fields: &[KbMetaField] = match &out {
+                KbEntry::Doc(_) => &KbMetaField::DOC_FIELDS,
+                KbEntry::Source(_) => &KbMetaField::SOURCE_FIELDS,
+            };
+            let field = fields[self.field_idx.min(fields.len() - 1)];
+            match (&mut out, field) {
+                (KbEntry::Doc(d), KbMetaField::Title) => d.title = raw.to_string(),
+                (KbEntry::Source(s), KbMetaField::Title) => s.title = raw.to_string(),
+                (KbEntry::Doc(d), KbMetaField::Kind) => {
+                    d.kind = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                (KbEntry::Doc(d), KbMetaField::Repo) => {
+                    d.repo = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                (KbEntry::Source(s), KbMetaField::Venue) => {
+                    s.venue = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                (KbEntry::Source(s), KbMetaField::Url) => {
+                    s.url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                (KbEntry::Source(s), KbMetaField::Year) => {
+                    if trimmed.is_empty() {
+                        s.year = None;
+                    } else if let Ok(y) = trimmed.parse::<i32>() {
+                        s.year = Some(y);
+                    }
+                }
+                (KbEntry::Doc(d), KbMetaField::Topics) => {
+                    d.topics = trimmed
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                (KbEntry::Source(s), KbMetaField::Topics) => {
+                    s.topics = trimmed
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                (KbEntry::Doc(d), KbMetaField::Tags) => {
+                    d.tags = trimmed
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                (KbEntry::Source(s), KbMetaField::Tags) => {
+                    s.tags = trimmed
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                (KbEntry::Source(s), KbMetaField::Authors) => {
+                    let sep = if trimmed.contains(';') { ';' } else { ',' };
+                    s.authors = trimmed
+                        .split(sep)
+                        .map(|a| a.trim().to_string())
+                        .filter(|a| !a.is_empty())
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+
+        Some(out)
+    }
+}
+
+fn apply_when_str_preview(snap: &Snapshot, item: &mut Item, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        item.due = None;
+        item.start = None;
+        item.end = None;
+        return;
+    }
+    if let Ok((s, e)) = dates::parse_span(trimmed, snap.now().naive_local()) {
+        match snap.effective_type(item).date {
+            DateField::Start => {
+                item.start = Some(s);
+                item.end = e;
+                item.due = None;
+            }
+            DateField::Due => {
+                if e.is_some() {
+                    item.start = Some(s);
+                    item.end = e;
+                    item.due = None;
+                } else {
+                    item.due = Some(s);
+                    item.start = None;
+                    item.end = None;
+                }
+            }
         }
     }
 }

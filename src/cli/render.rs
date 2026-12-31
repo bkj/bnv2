@@ -460,19 +460,11 @@ impl RowColumns {
         let left_overhead = GUTTER_W + prefix_plain_w + mark_w;
         let right_w = self.right_total_width();
 
-        let prog = snap.progress(&item.id);
-        let prog_plain = if prog.total > 0 {
-            format!("  {}/{}", prog.done, prog.total)
-        } else {
-            String::new()
-        };
-        let prog_w = prog_plain.width();
-
-        // Ensure at least 2 spaces between title (+ inline progress) and right-aligned columns.
+        // Ensure at least 2 spaces between title and right-aligned columns.
         let min_gap = if right_w > 0 { 2 } else { 0 };
         let title_budget = self
             .line_width
-            .saturating_sub(left_overhead + prog_w + right_w + min_gap)
+            .saturating_sub(left_overhead + right_w + min_gap)
             .max(14);
         let title_plain = truncate_display(&item.title, title_budget);
         let title_w = title_plain.width();
@@ -486,20 +478,13 @@ impl RowColumns {
         } else {
             title_plain
         };
-        let prog_styled = if prog_plain.is_empty() {
-            String::new()
-        } else if prog.done == prog.total {
-            style.green(&prog_plain)
-        } else {
-            style.dim(&prog_plain)
-        };
 
-        let left_str = format!("{gutter}{prefix_styled}{mark_prefix}{title_styled}{prog_styled}");
+        let left_str = format!("{gutter}{prefix_styled}{mark_prefix}{title_styled}");
         if right_w == 0 {
             return left_str;
         }
 
-        let left_total_w = left_overhead + title_w + prog_w;
+        let left_total_w = left_overhead + title_w;
         let gap = self
             .line_width
             .saturating_sub(left_total_w + right_w)

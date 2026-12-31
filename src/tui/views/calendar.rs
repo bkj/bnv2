@@ -14,7 +14,7 @@ use crate::tasks::config::Role;
 use crate::tasks::dates;
 use crate::tasks::model::Priority;
 use crate::tasks::snapshot::{Bucket, CalendarEntry, Snapshot};
-use crate::tui::state::{Focus, HitTarget, LayoutRegions, TasksState};
+use crate::tui::state::{Focus, HitTarget, InspectorState, LayoutRegions, TasksState};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
     is_item_overdue, is_within_zoom, item_matches_search, mark_style, pane_block, pane_title,
@@ -531,6 +531,7 @@ pub fn render_calendar_agenda(
     area: Rect,
     snap: &Snapshot,
     tasks: &mut TasksState,
+    inspector: &InspectorState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -604,10 +605,16 @@ pub fn render_calendar_agenda(
         };
         regions.push(row_rect, HitTarget::CalendarAgendaRow { idx: abs_idx });
 
-        let Some(item) = snap.get(&entry.id) else {
+        let Some(base_item) = snap.get(&entry.id) else {
             continue;
         };
         let is_selected = abs_idx == tasks.cal_agenda_idx;
+        let preview_owned = if is_selected {
+            inspector.live_preview_task(snap, base_item, focus)
+        } else {
+            None
+        };
+        let item = preview_owned.as_ref().unwrap_or(base_item);
         let row_bg = if is_selected {
             if focused {
                 theme.selection
@@ -816,6 +823,7 @@ mod tests {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).unwrap();
             let mut regions = LayoutRegions::default();
+            let inspector = InspectorState::default();
             terminal
                 .draw(|frame| {
                     render_calendar_grid(
@@ -832,6 +840,7 @@ mod tests {
                         frame.area(),
                         &snap,
                         &mut tasks,
+                        &inspector,
                         Focus::CalendarAgenda,
                         &theme,
                         &mut regions,
