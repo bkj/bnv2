@@ -1,0 +1,966 @@
+//! Global TUI chrome: Top Bar, conditional Breadcrumb & Filter Bar, Bottom Status Bar,
+//! tiny-terminal guard, and `bn doctor` overlay.
+
+use std::time::Duration;
+
+use chrono::Datelike;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+use crate::tasks::snapshot::{Bucket, Snapshot};
+use crate::tui::help::centered_rect;
+use crate::tui::state::{
+    BgJob, Focus, HistoryPlaneFilter, HitTarget, KbLens, KbScopeFilter, KbState, LayoutRegions,
+    PinnedPane, SplitState, TasksState, TasksView, Toast, ToastLevel, Workspace, zoom_breadcrumbs,
+};
+use crate::tui::theme::Theme;
+use crate::tui::views::{is_item_overdue, pane_block, pane_title, render_scrollbar, truncate_width};
+
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const TOAST_TTL: Duration = Duration::from_secs(4);
+
+/// Whether the conditional Row 1 Breadcrumb & Filter Bar should be shown.
+pub fn has_breadcrumb_bar(
+    workspace: Workspace,
+    tasks: &TasksState,
+    kb: &KbState,
+    split: &SplitState,
+) -> bool {
+    match workspace {
+        Workspace::Tasks => {
+            tasks.zoom_root.is_some()
+                || !tasks.search_query.trim().is_empty()
+                || tasks.focus_only
+                || tasks.show_closed
+                || (tasks.view == TasksView::History
+                    && tasks.history_plane != HistoryPlaneFilter::All)
+        }
+        Workspace::Kb => {
+            kb.selected_scope.is_some()
+                || !kb.search_query.trim().is_empty()
+                || kb.scope_filter != KbScopeFilter::All
+                || !kb.include_full_text
+                || split.pinned.is_some()
+                || split.zen_maximized
+                || split.awaiting_ctrl_w
+        }
+    }
+}
+
+/// Render Row 0 Top Bar: workspace pills, view/lens tabs, spinner, overdue count, date, and `?`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_top_bar(
+    frame: &mut Frame,
+    area: Rect,
+    workspace: Workspace,
+    tasks: &TasksState,
+    kb: &KbState,
+    snap: &Snapshot,
+    bg_job: Option<&BgJob>,
+    spinner_tick: usize,
+    theme: &Theme,
+    regions: &mut LayoutRegions,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bg_style = Style::default().bg(theme.surface);
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = area.x;
+
+    let push_clickable = |spans: &mut Vec<Span<'static>>,
+                          cx: &mut u16,
+                          text: String,
+                          style: Style,
+                          target: Option<HitTarget>,
+                          regions: &mut LayoutRegions| {
+        let w = text.width() as u16;
+        if let Some(t) = target {
+            if *cx < area.x.saturating_add(area.width) && w > 0 {
+                let avail = area.x.saturating_add(area.width).saturating_sub(*cx);
+                regions.push(
+                    Rect {
+                        x: *cx,
+                        y: area.y,
+                        width: w.min(avail),
+                        height: 1,
+                    },
+                    t,
+                );
+            }
+        }
+        *cx = cx.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    };
+
+    // Leading pad
+    push_clickable(&mut left_spans, &mut cursor_x, " ".into(), bg_style, None, regions);
+
+    // Workspace pills
+    let tasks_style = if workspace == Workspace::Tasks {
+        theme.tab_active()
+    } else {
+        theme.tab_inactive().bg(theme.surface)
+    };
+    let kb_style = if workspace == Workspace::Kb {
+        theme.tab_active()
+    } else {
+        theme.tab_inactive().bg(theme.surface)
+    };
+    push_clickable(
+        &mut left_spans,
+        &mut cursor_x,
+        " Tasks ".into(),
+        tasks_style,
+        Some(HitTarget::WorkspaceTab(Workspace::Tasks)),
+        regions,
+    );
+    push_clickable(&mut left_spans, &mut cursor_x, " ".into(), bg_style, None, regions);
+    push_clickable(
+        &mut left_spans,
+        &mut cursor_x,
+        " KB ".into(),
+        kb_style,
+        Some(HitTarget::WorkspaceTab(Workspace::Kb)),
+        regions,
+    );
+
+    // Separator
+    push_clickable(
+        &mut left_spans,
+        &mut cursor_x,
+        " │ ".into(),
+        theme.dim().bg(theme.surface),
+        None,
+        regions,
+    );
+
+    // View tabs (Tasks) or Lens tabs (KB)
+    match workspace {
+        Workspace::Tasks => {
+            for (idx, view) in TasksView::ALL.iter().copied().enumerate() {
+                if idx > 0 {
+                    push_clickable(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        " ".into(),
+                        bg_style,
+                        None,
+                        regions,
+                    );
+                }
+                let active = tasks.view == view;
+                let style = if active {
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    theme.muted().bg(theme.surface)
+                };
+                let label = format!("{} {}", view.number(), view.label());
+                push_clickable(
+                    &mut left_spans,
+                    &mut cursor_x,
+                    label,
+                    style,
+                    Some(HitTarget::TasksViewTab(view)),
+                    regions,
+                );
+            }
+        }
+        Workspace::Kb => {
+            for (idx, lens) in KbLens::ALL.iter().copied().enumerate() {
+                if idx > 0 {
+                    push_clickable(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        " ".into(),
+                        bg_style,
+                        None,
+                        regions,
+                    );
+                }
+                let active = kb.selected_scope.is_none() && kb.lens == lens;
+                let style = if active {
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    theme.muted().bg(theme.surface)
+                };
+                let label = format!("{} {}", lens.number(), lens.label());
+                push_clickable(
+                    &mut left_spans,
+                    &mut cursor_x,
+                    label,
+                    style,
+                    Some(HitTarget::KbLensTab(lens)),
+                    regions,
+                );
+            }
+        }
+    }
+
+    let left_used = cursor_x.saturating_sub(area.x) as usize;
+    let total_w = area.width as usize;
+
+    // Build right-side items with progressive auto-elision for narrow widths (<100 or tight space).
+    let overdue_count = snap
+        .items()
+        .iter()
+        .filter(|i| is_item_overdue(snap, i))
+        .count();
+
+    let today = snap.today();
+    let date_str = format!("{} {}", today.format("%a %b"), today.day());
+
+    let mut right_parts: Vec<Span<'static>> = Vec::new();
+    let mut right_w = 0usize;
+    let budget = total_w.saturating_sub(left_used.saturating_add(2));
+
+    // Always try to show active spinner first if a background job is running.
+    if let Some(job) = bg_job {
+        let frame_glyph = SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()];
+        let max_job_w = budget.saturating_sub(14).min(32);
+        if max_job_w >= 6 {
+            let text = format!("{frame_glyph} {}", truncate_width(&job.label, max_job_w));
+            let w = text.width();
+            if right_w + w <= budget {
+                right_parts.push(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                right_w += w;
+            }
+        }
+    }
+
+    if overdue_count > 0 {
+        let sep = if right_parts.is_empty() { "" } else { "  " };
+        let text = format!("{sep}{overdue_count} late");
+        let w = text.width();
+        if right_w + w <= budget {
+            right_parts.push(Span::styled(
+                text,
+                Style::default()
+                    .fg(theme.alarm)
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            right_w += w;
+        }
+    }
+
+    // Show today's date when >= 92 cols (or plenty of space)
+    if total_w >= 92 {
+        let sep = if right_parts.is_empty() { "" } else { "  " };
+        let text = format!("{sep}{date_str}");
+        let w = text.width();
+        if right_w + w + 3 <= budget {
+            right_parts.push(Span::styled(text, theme.muted().bg(theme.surface)));
+            right_w += w;
+        }
+    }
+
+    // Trailing `?` help hint
+    let help_text = if right_parts.is_empty() { "? " } else { "  ? " };
+    if right_w + help_text.width() <= budget {
+        right_parts.push(Span::styled(help_text, theme.dim().bg(theme.surface)));
+        right_w += help_text.width();
+    }
+
+    let pad_w = total_w.saturating_sub(left_used.saturating_add(right_w));
+    let mut all_spans = left_spans;
+    if pad_w > 0 {
+        all_spans.push(Span::styled(" ".repeat(pad_w), bg_style));
+    }
+    all_spans.extend(right_parts);
+
+    frame.render_widget(Paragraph::new(Line::from(all_spans)).style(bg_style), area);
+}
+
+/// Render conditional Row 1 Breadcrumb & Active Filter Pills bar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_breadcrumb_bar(
+    frame: &mut Frame,
+    area: Rect,
+    workspace: Workspace,
+    tasks: &TasksState,
+    kb: &KbState,
+    split: &SplitState,
+    pinned_entry_title: Option<&str>,
+    snap: &Snapshot,
+    theme: &Theme,
+    regions: &mut LayoutRegions,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bg_style = Style::default().bg(theme.panel);
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = area.x;
+    let right_limit = area.x.saturating_add(area.width);
+
+    let push_seg = |spans: &mut Vec<Span<'static>>,
+                    cx: &mut u16,
+                    text: String,
+                    style: Style,
+                    target: Option<HitTarget>,
+                    regions: &mut LayoutRegions| {
+        if *cx >= right_limit {
+            return;
+        }
+        let avail = right_limit.saturating_sub(*cx) as usize;
+        let fitted = truncate_width(&text, avail);
+        let w = fitted.width() as u16;
+        if w == 0 {
+            return;
+        }
+        if let Some(t) = target {
+            regions.push(
+                Rect {
+                    x: *cx,
+                    y: area.y,
+                    width: w,
+                    height: 1,
+                },
+                t,
+            );
+        }
+        *cx = cx.saturating_add(w);
+        spans.push(Span::styled(fitted, style));
+    };
+
+    push_seg(&mut left_spans, &mut cursor_x, " ".into(), bg_style, None, regions);
+
+    let mut has_crumbs = false;
+
+    match workspace {
+        Workspace::Tasks => {
+            if tasks.zoom_root.is_some() {
+                has_crumbs = true;
+                let dimmed = tasks.view == TasksView::History;
+                let root_style = if dimmed {
+                    theme.dim().bg(theme.panel)
+                } else {
+                    theme.muted().bg(theme.panel)
+                };
+                push_seg(
+                    &mut left_spans,
+                    &mut cursor_x,
+                    "Everything".into(),
+                    root_style,
+                    Some(HitTarget::BreadcrumbRoot),
+                    regions,
+                );
+                let crumbs = zoom_breadcrumbs(snap, tasks.zoom_root.as_deref());
+                let last_idx = crumbs.len().saturating_sub(1);
+                for (idx, (id, title)) in crumbs.into_iter().enumerate() {
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        " › ".into(),
+                        theme.dim().bg(theme.panel),
+                        None,
+                        regions,
+                    );
+                    let st = if dimmed {
+                        theme.dim().bg(theme.panel)
+                    } else if idx == last_idx {
+                        theme.bold().bg(theme.panel)
+                    } else {
+                        theme.muted().bg(theme.panel)
+                    };
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        truncate_width(&title, 24),
+                        st,
+                        Some(HitTarget::BreadcrumbItem(id)),
+                        regions,
+                    );
+                }
+            }
+
+            // Active filter pills
+            let mut pills: Vec<(String, Style)> = Vec::new();
+            if !tasks.search_query.trim().is_empty() {
+                pills.push((
+                    format!("[/ {} ×]", truncate_width(tasks.search_query.trim(), 18)),
+                    Style::default().fg(theme.accent).bg(theme.panel),
+                ));
+            }
+            if tasks.focus_only {
+                pills.push((
+                    "[★ focus ×]".into(),
+                    Style::default().fg(theme.star).bg(theme.panel),
+                ));
+            }
+            if tasks.show_closed {
+                pills.push((
+                    "[+done ×]".into(),
+                    theme.muted().bg(theme.panel),
+                ));
+            }
+            if tasks.view == TasksView::History && tasks.history_plane != HistoryPlaneFilter::All {
+                pills.push((
+                    format!("[plane: {} ×]", tasks.history_plane.label()),
+                    Style::default().fg(theme.kb_badge).bg(theme.panel),
+                ));
+            }
+
+            if !pills.is_empty() {
+                if has_crumbs {
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        "  │ ".into(),
+                        theme.dim().bg(theme.panel),
+                        None,
+                        regions,
+                    );
+                }
+                for (idx, (label, style)) in pills.into_iter().enumerate() {
+                    if idx > 0 {
+                        push_seg(&mut left_spans, &mut cursor_x, " ".into(), bg_style, None, regions);
+                    }
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        label,
+                        style,
+                        Some(HitTarget::ClearFilters),
+                        regions,
+                    );
+                }
+            }
+        }
+        Workspace::Kb => {
+            if let Some(ref scope) = kb.selected_scope {
+                has_crumbs = true;
+                push_seg(
+                    &mut left_spans,
+                    &mut cursor_x,
+                    "Scopes".into(),
+                    theme.muted().bg(theme.panel),
+                    Some(HitTarget::BreadcrumbRoot),
+                    regions,
+                );
+                let parts: Vec<&str> = scope.split('/').filter(|s| !s.is_empty()).collect();
+                let mut acc = String::new();
+                for (idx, seg) in parts.iter().enumerate() {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        " › ".into(),
+                        theme.dim().bg(theme.panel),
+                        None,
+                        regions,
+                    );
+                    let st = if idx + 1 == parts.len() {
+                        theme.bold().bg(theme.panel)
+                    } else {
+                        theme.muted().bg(theme.panel)
+                    };
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        truncate_width(seg, 24),
+                        st,
+                        Some(HitTarget::BreadcrumbItem(acc.clone())),
+                        regions,
+                    );
+                }
+            }
+
+            let mut pills: Vec<(String, Style, Option<HitTarget>)> = Vec::new();
+            if !kb.search_query.trim().is_empty() {
+                pills.push((
+                    format!("[/ {} ×]", truncate_width(kb.search_query.trim(), 18)),
+                    Style::default().fg(theme.accent).bg(theme.panel),
+                    Some(HitTarget::ClearFilters),
+                ));
+            }
+            if kb.scope_filter != KbScopeFilter::All {
+                pills.push((
+                    format!("[type: {} ×]", kb.scope_filter.label()),
+                    Style::default().fg(theme.kb_badge).bg(theme.panel),
+                    Some(HitTarget::ClearFilters),
+                ));
+            }
+            if !kb.include_full_text {
+                pills.push((
+                    "[notes only ×]".into(),
+                    Style::default().fg(theme.warn).bg(theme.panel),
+                    Some(HitTarget::ClearFilters),
+                ));
+            }
+            if let Some(ref pin) = split.pinned {
+                let split_label = match pin {
+                    PinnedPane::Sources { .. } => "[SPLIT: Sources]".to_string(),
+                    PinnedPane::Tasks { .. } => "[SPLIT: Tasks]".to_string(),
+                    PinnedPane::Entry { path, .. } => {
+                        let fallback = path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(path)
+                            .strip_suffix(".md")
+                            .unwrap_or(path);
+                        let lbl = pinned_entry_title.unwrap_or(fallback);
+                        format!("[SPLIT: {}]", truncate_width(lbl, 18))
+                    }
+                };
+                pills.push((
+                    split_label,
+                    Style::default()
+                        .fg(theme.kb_badge)
+                        .bg(theme.panel)
+                        .add_modifier(Modifier::BOLD),
+                    None,
+                ));
+            }
+            if split.zen_maximized {
+                pills.push((
+                    "[ZEN]".into(),
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.panel)
+                        .add_modifier(Modifier::BOLD),
+                    None,
+                ));
+            }
+            if split.awaiting_ctrl_w {
+                pills.push((
+                    "[Ctrl-w…]".into(),
+                    Style::default()
+                        .fg(theme.warn)
+                        .bg(theme.panel)
+                        .add_modifier(Modifier::BOLD),
+                    None,
+                ));
+            }
+
+            if !pills.is_empty() {
+                if has_crumbs {
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        "  │ ".into(),
+                        theme.dim().bg(theme.panel),
+                        None,
+                        regions,
+                    );
+                }
+                for (idx, (label, style, target)) in pills.into_iter().enumerate() {
+                    if idx > 0 {
+                        push_seg(&mut left_spans, &mut cursor_x, " ".into(), bg_style, None, regions);
+                    }
+                    push_seg(
+                        &mut left_spans,
+                        &mut cursor_x,
+                        label,
+                        style,
+                        target,
+                        regions,
+                    );
+                }
+            }
+        }
+    }
+
+    // Far-right `Esc clear` button
+    let left_used = cursor_x.saturating_sub(area.x) as usize;
+    let total_w = area.width as usize;
+    let esc_label = "Esc clear ";
+    let esc_w = esc_label.width();
+
+    let mut all_spans = left_spans;
+    if left_used + esc_w + 1 <= total_w {
+        let pad = total_w.saturating_sub(left_used + esc_w);
+        if pad > 0 {
+            all_spans.push(Span::styled(" ".repeat(pad), bg_style));
+        }
+        let esc_x = area.x.saturating_add((left_used + pad) as u16);
+        regions.push(
+            Rect {
+                x: esc_x,
+                y: area.y,
+                width: esc_w as u16,
+                height: 1,
+            },
+            HitTarget::ClearFilters,
+        );
+        all_spans.push(Span::styled(esc_label, theme.dim().bg(theme.panel)));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(all_spans)).style(bg_style), area);
+}
+
+/// Render Bottom Status Bar (1 row): contextual key hints on left, Toast or count summary on right.
+#[allow(clippy::too_many_arguments)]
+pub fn render_status_bar(
+    frame: &mut Frame,
+    area: Rect,
+    workspace: Workspace,
+    tasks: &TasksState,
+    kb: &KbState,
+    split: &SplitState,
+    focus: Focus,
+    snap: &Snapshot,
+    toast: Option<&Toast>,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bg_style = Style::default().bg(theme.surface);
+    let total_w = area.width as usize;
+
+    // Right side: active toast (within 4s) or count summary
+    let active_toast = toast.filter(|t| t.created.elapsed() < TOAST_TTL);
+    let (right_text, right_style) = if let Some(t) = active_toast {
+        let (glyph, color) = match t.level {
+            ToastLevel::Ok => ("✓", theme.ok),
+            ToastLevel::Warn => ("!", theme.warn),
+            ToastLevel::Error => ("✗", theme.alarm),
+            ToastLevel::Info => ("·", theme.accent),
+        };
+        let max_toast_w = (total_w / 2).max(16).min(total_w.saturating_sub(2));
+        let msg = truncate_width(&format!("{glyph} {}", t.text), max_toast_w);
+        (
+            format!("{msg} "),
+            Style::default()
+                .fg(color)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        let summary = match workspace {
+            Workspace::Tasks => {
+                let live_count = snap.items().iter().filter(|i| snap.is_live(i)).count();
+                let focus_count = snap
+                    .items()
+                    .iter()
+                    .filter(|i| snap.bucket(i) == Some(Bucket::Focus))
+                    .count();
+                if focus_count > 0 {
+                    format!("{live_count} items · {focus_count} focus ")
+                } else {
+                    format!("{live_count} items ")
+                }
+            }
+            Workspace::Kb => {
+                let count = if !kb.search_query.trim().is_empty() {
+                    kb.search_hits.len()
+                } else {
+                    kb.entries.len()
+                };
+                let noun = if count == 1 { "entry" } else { "entries" };
+                format!("{count} {noun} ")
+            }
+        };
+        (summary, theme.dim().bg(theme.surface))
+    };
+
+    let right_w = right_text.width();
+    let left_budget = total_w.saturating_sub(right_w.saturating_add(2));
+
+    let (hints, left_style) = if workspace == Workspace::Kb && split.awaiting_ctrl_w {
+        (
+            "[Ctrl-w…] w/h/l switch · s sources · t tasks · p pin · z zen · q close · Esc cancel",
+            Style::default()
+                .fg(theme.warn)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (
+            contextual_hints(workspace, tasks.view, focus),
+            theme.muted().bg(theme.surface),
+        )
+    };
+    let left_text = if left_budget > 0 {
+        format!(" {}", truncate_width(hints, left_budget.saturating_sub(1)))
+    } else {
+        String::new()
+    };
+    let left_w = left_text.width();
+
+    let pad = total_w.saturating_sub(left_w.saturating_add(right_w));
+    let line = Line::from(vec![
+        Span::styled(left_text, left_style),
+        Span::styled(" ".repeat(pad), bg_style),
+        Span::styled(right_text, right_style),
+    ]);
+
+    frame.render_widget(Paragraph::new(line).style(bg_style), area);
+}
+
+fn contextual_hints(workspace: Workspace, view: TasksView, focus: Focus) -> &'static str {
+    match focus {
+        Focus::InspectorFieldEdit => "Enter save · Ctrl-S save & exit · Tab complete · Esc cancel",
+        Focus::InspectorFieldSelect => {
+            "j/k field · Enter edit · ←/→ cycle · Ctrl-S done · Esc back"
+        }
+        Focus::InspectorView => "e edit · E vim · x done · * focus · L log · o open · Esc back",
+        Focus::HistoryDiff => "j/k scroll · Ctrl-d/u page · h/Esc back to commits",
+        Focus::CalendarGrid => "hjkl day · [/] month · t today · Enter agenda · n add on day",
+        Focus::CalendarAgenda => "j/k item · e edit · x done · * focus · n add · h/Esc grid",
+        Focus::KbScopes => "j/k scope · Space fold · l/Enter entries · n note · A source · / fts",
+        Focus::KbEntries => "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts",
+        Focus::KbPreview => "i edit · j/k scroll · e meta · E vim · v text · P pin · F zen · c links",
+        Focus::KbConnections => "j/k link · Enter jump · Ctrl-o back · Esc preview",
+        Focus::KbEditor => "[[ link · Ctrl-S save · Ctrl-] cite pin · Ctrl-w w switch · Ctrl-w z zen · Esc done",
+        Focus::PinnedPane => "j/k scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close",
+        Focus::Main => match workspace {
+            Workspace::Tasks => match view {
+                TasksView::Tree => {
+                    "n new · N child · e edit · x done · * focus · z zoom · a done · f focus · ? help"
+                }
+                TasksView::Now => {
+                    "j/k item · e edit · x done · * focus · Space fold · n new · / find · ? help"
+                }
+                TasksView::Calendar => {
+                    "hjkl day · [/] month · t today · Enter agenda · n add on day"
+                }
+                TasksView::Board => {
+                    "h/l col · j/k card · </> move · i/e insp · n add · x done · ? help"
+                }
+                TasksView::History => {
+                    "j/k commit · Enter diff · u undo · r restore · f plane · / find · ? help"
+                }
+            },
+            Workspace::Kb => "h/l panes · Enter read · e meta · E vim · o open · T task · A source",
+        },
+    }
+}
+
+/// Render centered guard card when terminal is below the `40×12` minimum size.
+pub fn render_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bg = Style::default().bg(theme.bg);
+    let msg = if area.width >= 32 {
+        format!(
+            "Terminal too small (min 40×12)\nCurrent: {}×{}",
+            area.width, area.height
+        )
+    } else {
+        format!("{}×{} < 40×12", area.width, area.height)
+    };
+    let y_pad = area.height.saturating_sub(2) / 2;
+    let mut lines = Vec::new();
+    for _ in 0..y_pad {
+        lines.push(Line::default());
+    }
+    for (idx, part) in msg.lines().enumerate() {
+        let st = if idx == 0 {
+            Style::default()
+                .fg(theme.warn)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted()
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_width(part, area.width as usize),
+            st,
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .style(bg),
+        area,
+    );
+}
+
+/// Render centered scrollable `bn doctor` report overlay.
+pub fn render_doctor_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    lines: &[String],
+    scroll: u16,
+    theme: &Theme,
+) {
+    if area.width < 10 || area.height < 6 {
+        return;
+    }
+    let popup = centered_rect(82, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let block = pane_block(
+        pane_title("bn doctor (j/k scroll · Esc close)", true, theme),
+        true,
+        theme,
+    )
+    .style(Style::default().bg(theme.surface));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let styled: Vec<Line<'static>> = if lines.is_empty() {
+        vec![Line::from(Span::styled(
+            "✓ Everything looks healthy.",
+            Style::default().fg(theme.ok).add_modifier(Modifier::BOLD),
+        ))]
+    } else {
+        lines
+            .iter()
+            .map(|l| {
+                let trimmed = l.trim_start();
+                let st = if trimmed.starts_with('✓')
+                    || trimmed.starts_with("OK")
+                    || trimmed.contains("healthy")
+                {
+                    Style::default().fg(theme.ok)
+                } else if trimmed.starts_with('✗')
+                    || trimmed.starts_with("ERR")
+                    || trimmed.starts_with("error")
+                {
+                    Style::default()
+                        .fg(theme.alarm)
+                        .add_modifier(Modifier::BOLD)
+                } else if trimmed.starts_with('!')
+                    || trimmed.starts_with('⚠')
+                    || trimmed.starts_with("warn")
+                {
+                    Style::default().fg(theme.warn)
+                } else if trimmed.starts_with('#') || trimmed.ends_with(':') {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme.text()
+                };
+                Line::from(Span::styled(format!(" {l}"), st))
+            })
+            .collect()
+    };
+
+    let total = styled.len();
+    let viewport = inner.height as usize;
+    let clamped_scroll = (scroll as usize).min(total.saturating_sub(viewport));
+
+    frame.render_widget(
+        Paragraph::new(styled)
+            .wrap(Wrap { trim: false })
+            .scroll((clamped_scroll as u16, 0)),
+        inner,
+    );
+    render_scrollbar(frame, popup, total, viewport, clamped_scroll, theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Local, TimeZone};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::tasks::config::{DEFAULT_CONFIG, parse_config};
+
+    fn empty_snap() -> Snapshot {
+        let cfg = parse_config(DEFAULT_CONFIG).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 31, 10, 0, 0).unwrap();
+        Snapshot::new(Vec::new(), cfg, now)
+    }
+
+    #[test]
+    fn breadcrumb_bar_visibility_tracks_filters_and_zoom() {
+        let mut tasks = TasksState::default();
+        let mut kb = KbState::new();
+        let mut split = SplitState::default();
+        assert!(!has_breadcrumb_bar(Workspace::Tasks, &tasks, &kb, &split));
+        assert!(!has_breadcrumb_bar(Workspace::Kb, &tasks, &kb, &split));
+
+        tasks.focus_only = true;
+        assert!(has_breadcrumb_bar(Workspace::Tasks, &tasks, &kb, &split));
+        tasks.focus_only = false;
+        tasks.zoom_root = Some("a1".into());
+        assert!(has_breadcrumb_bar(Workspace::Tasks, &tasks, &kb, &split));
+
+        kb.selected_scope = Some("scify".into());
+        assert!(has_breadcrumb_bar(Workspace::Kb, &tasks, &kb, &split));
+        kb.selected_scope = None;
+        split.zen_maximized = true;
+        assert!(has_breadcrumb_bar(Workspace::Kb, &tasks, &kb, &split));
+    }
+
+    #[test]
+    fn chrome_renders_without_panicking_on_tiny_and_normal_sizes() {
+        let snap = empty_snap();
+        let tasks = TasksState::default();
+        let kb = KbState::new();
+        let split = SplitState::default();
+        let theme = Theme::dark();
+
+        for (w, h) in [(0, 0), (1, 1), (20, 5), (80, 24), (140, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut regions = LayoutRegions::default();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_top_bar(
+                        frame,
+                        Rect::new(0, 0, area.width, area.height.min(1)),
+                        Workspace::Tasks,
+                        &tasks,
+                        &kb,
+                        &snap,
+                        None,
+                        0,
+                        &theme,
+                        &mut regions,
+                    );
+                    render_breadcrumb_bar(
+                        frame,
+                        Rect::new(0, 0, area.width, area.height.min(1)),
+                        Workspace::Tasks,
+                        &tasks,
+                        &kb,
+                        &split,
+                        None,
+                        &snap,
+                        &theme,
+                        &mut regions,
+                    );
+                    render_status_bar(
+                        frame,
+                        Rect::new(0, 0, area.width, area.height.min(1)),
+                        Workspace::Tasks,
+                        &tasks,
+                        &kb,
+                        &split,
+                        Focus::Main,
+                        &snap,
+                        None,
+                        &theme,
+                    );
+                    render_too_small(frame, area, &theme);
+                    render_doctor_overlay(frame, area, &["✓ OK".into()], 0, &theme);
+                })
+                .unwrap();
+        }
+    }
+}

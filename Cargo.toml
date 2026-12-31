@@ -1,0 +1,40 @@
+[package]
+name = "bn"
+version = "2.0.0"
+edition = "2024"
+description = "Hierarchical task manager and knowledge base — plain text, CLI-first, A+++ TUI."
+
+[[bin]]
+name = "bn"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+fs2 = "0.4"
+lopdf = "0.34"
+pulldown-cmark = "0.12"
+quick-xml = "0.37"
+rand = "0.8"
+ratatui = "0.29"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+similar = "2"
+tempfile = "3"
+thiserror = "2"
+unicode-normalization = "0.1"
+unicode-width = "0.2"
+ureq = { version = "2.12", features = ["json", "cookies"] }
+url = "2"
+walkdir = "2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"

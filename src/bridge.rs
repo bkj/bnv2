@@ -1,0 +1,1175 @@
+//! Thin bridge connecting Plane 1 (Tasks / `Notebook`) and Plane 2 (KB / `Vault`).
+//!
+//! Neither plane depends on the other. All cross-plane operations live here:
+//! - Resolving `Item.kb_ref` to a KB entry or scope
+//! - Inferring the nearest Plane 1 parent when spawning a task from the KB
+//! - Live read-only Plane 1 task queries for any KB scope or document
+//! - Keeping Plane 1 `ref` pointers in sync when `bn kb mv` moves a KB file
+//! - Assembling `bn kb context <scope|doc>` briefings for agents and humans
+//! - Cross-plane `doctor` checks for stale `ref` pointers
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BnError, Result};
+use crate::kb::model::{
+    Doc, DocStatus, KbEntry, Source, normalize_topic, topic_matches_scope,
+};
+use crate::kb::vault::{KbFilter, KbProblem, MoveReport, Vault};
+use crate::tasks::model::{Item, State, clean_kb_ref, fold, slugify};
+use crate::tasks::notebook::{AddParams, Notebook, PatchField, Problem, UpdatePatch};
+use crate::tasks::snapshot::{ItemView, Snapshot};
+
+/// Resolved Plane 2 target for a Plane 1 `Item.kb_ref`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "lowercase")]
+pub enum KbTarget {
+    Entry(KbEntry),
+    Scope {
+        scope: String,
+        overview: Option<Doc>,
+    },
+}
+
+/// A source entry bundled into [`ContextBundle`] along with its cached extracted-text path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSource {
+    pub source: Source,
+    pub extracted_text_path: Option<String>,
+}
+
+/// Complete, self-contained briefing for a KB scope or document (designed for `bn kb context`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBundle {
+    pub query: String,
+    pub scope: String,
+    pub target: Option<KbEntry>,
+    pub overview: Option<Doc>,
+    pub repo: Option<String>,
+    pub active_docs: Vec<Doc>,
+    pub notes: Vec<Doc>,
+    pub sources: Vec<ContextSource>,
+    pub backlinks: Vec<KbEntry>,
+    pub tasks: Vec<ItemView>,
+}
+
+impl ContextBundle {
+    /// Render a clean Markdown briefing ready for humans or coding agents (e.g. Claude Code).
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        let heading = match &self.target {
+            Some(entry) => format!("{} (`{}`)", entry.title(), entry.path()),
+            None if !self.scope.is_empty() => format!("Scope: `{}`", self.scope),
+            None => format!("Context: `{}`", self.query),
+        };
+        let _ = writeln!(out, "# {heading}\n");
+
+        if !self.scope.is_empty() {
+            let _ = writeln!(out, "- **Scope:** `{}`", self.scope);
+        }
+        if let Some(ref repo) = self.repo {
+            let _ = writeln!(out, "- **Repo:** `{repo}`");
+        }
+        if let Some(KbEntry::Doc(ref d)) = self.target {
+            if let Some(st) = d.status {
+                let _ = writeln!(out, "- **Status:** `{st}`");
+            }
+            if let Some(ref kind) = d.kind {
+                let _ = writeln!(out, "- **Kind:** `{kind}`");
+            }
+        } else if let Some(KbEntry::Source(ref s)) = self.target {
+            let _ = writeln!(out, "- **Source:** {} ({}, {})", s.byline(), s.kind, s.status);
+            if let Some(ref url) = s.url {
+                let _ = writeln!(out, "- **URL:** {url}");
+            }
+            if let Some(ref file) = s.file {
+                if file.starts_with('/') || file.starts_with('~') {
+                    let _ = writeln!(out, "- **File:** `{file}`");
+                } else {
+                    let _ = writeln!(out, "- **File:** `kb/{file}`");
+                }
+            }
+        }
+        out.push('\n');
+
+        if let Some(ref target) = self.target {
+            let body = target.body().trim();
+            if !body.is_empty() {
+                let _ = writeln!(out, "## Document\n\n{body}\n");
+            }
+        }
+
+        if let Some(ref overview) = self.overview {
+            let body = overview.body.trim();
+            if !body.is_empty() {
+                let _ = writeln!(out, "## Scope Overview (`{}`)\n\n{body}\n", overview.path);
+            }
+        }
+
+        if !self.active_docs.is_empty() {
+            let _ = writeln!(out, "## Active Work Docs\n");
+            for d in &self.active_docs {
+                let st = d
+                    .status
+                    .map(|s| s.as_str())
+                    .unwrap_or("note");
+                let kind = d
+                    .kind
+                    .as_deref()
+                    .map(|k| format!(" [{k}]"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "- **{}** ({st}{kind}) — `{}`", d.title, d.path);
+                let excerpt = first_meaningful_line(&d.body);
+                if !excerpt.is_empty() {
+                    let _ = writeln!(out, "  {excerpt}");
+                }
+            }
+            out.push('\n');
+        }
+
+        if !self.tasks.is_empty() {
+            let _ = writeln!(out, "## Live Tasks (Plane 1)\n");
+            for t in &self.tasks {
+                let star = if t.focus { "★ " } else { "" };
+                let blocked = if t.is_blocked { " [blocked]" } else { "" };
+                let when = t
+                    .when
+                    .as_deref()
+                    .map(|w| format!(" ({w})"))
+                    .unwrap_or_default();
+                let state = match t.state {
+                    State::Active => "doing",
+                    State::Waiting => "waiting",
+                    State::Open => t.status.as_str(),
+                    State::Done => "done",
+                    State::Dropped => "dropped",
+                };
+                let _ = writeln!(
+                    out,
+                    "- `{}` {star}**{}** [{state}]{when}{blocked}",
+                    t.id, t.title
+                );
+            }
+            out.push('\n');
+        }
+
+        if !self.sources.is_empty() {
+            let _ = writeln!(out, "## Sources\n");
+            for cs in &self.sources {
+                let s = &cs.source;
+                let _ = writeln!(
+                    out,
+                    "- **{}** ({}, {}, {}) — `kb/{}`",
+                    s.title,
+                    s.byline(),
+                    s.kind,
+                    s.status,
+                    s.path
+                );
+                if let Some(ref url) = s.url {
+                    let _ = writeln!(out, "  - URL: {url}");
+                }
+                if let Some(ref txt) = cs.extracted_text_path {
+                    let _ = writeln!(out, "  - Extracted text: `{txt}`");
+                }
+                let excerpt = first_meaningful_line(&s.body);
+                if !excerpt.is_empty() {
+                    let _ = writeln!(out, "  - Notes: {excerpt}");
+                }
+            }
+            out.push('\n');
+        }
+
+        if !self.notes.is_empty() {
+            let _ = writeln!(out, "## Notes\n");
+            for n in &self.notes {
+                let _ = writeln!(out, "- **{}** — `kb/{}`", n.title, n.path);
+            }
+            out.push('\n');
+        }
+
+        if !self.backlinks.is_empty() {
+            let _ = writeln!(out, "## Backlinks\n");
+            for b in &self.backlinks {
+                let _ = writeln!(out, "- **{}** — `kb/{}`", b.title(), b.path());
+            }
+            out.push('\n');
+        }
+
+        out
+    }
+}
+
+/// Cross-plane integrity issue (e.g. stale `Item.kb_ref`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeProblem {
+    pub task_id: String,
+    pub kb_ref: String,
+    pub message: String,
+}
+
+/// Combined health check across Plane 1, Plane 2, and the Bridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub task_problems: Vec<Problem>,
+    pub kb_problems: Vec<KbProblem>,
+    pub bridge_problems: Vec<BridgeProblem>,
+}
+
+impl DoctorReport {
+    pub fn total_count(&self) -> usize {
+        self.task_problems.len() + self.kb_problems.len() + self.bridge_problems.len()
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.total_count() == 0
+    }
+}
+
+/// Coordinator owning both Plane 1 ([`Notebook`]) and Plane 2 ([`Vault`]).
+pub struct Bridge {
+    notebook: Notebook,
+    vault: Vault,
+}
+
+impl Bridge {
+    /// Open an existing notebook and its KB vault at `home`.
+    pub fn open(home: impl AsRef<Path>, actor: Option<String>) -> Result<Self> {
+        let notebook = Notebook::open(home.as_ref(), actor)?;
+        let vault = Vault::open(notebook.home(), notebook.actor().to_string())?;
+        Ok(Self { notebook, vault })
+    }
+
+    /// Initialize a new notebook and KB vault at `home`.
+    pub fn create(home: impl AsRef<Path>, actor: Option<String>) -> Result<Self> {
+        let notebook = Notebook::create(home.as_ref(), actor)?;
+        let vault = Vault::open(notebook.home(), notebook.actor().to_string())?;
+        Ok(Self { notebook, vault })
+    }
+
+    /// Construct a bridge from pre-opened handles.
+    pub fn from_parts(notebook: Notebook, vault: Vault) -> Self {
+        Self { notebook, vault }
+    }
+
+    pub fn notebook(&self) -> &Notebook {
+        &self.notebook
+    }
+
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    pub fn vault_mut(&mut self) -> &mut Vault {
+        &mut self.vault
+    }
+
+    /// Resolve a Plane 1 item's `kb_ref` into a KB entry or hierarchical scope.
+    pub fn resolve_task_ref(&mut self, item: &Item) -> Result<Option<KbTarget>> {
+        let Some(ref raw_ref) = item.kb_ref else {
+            return Ok(None);
+        };
+        let cleaned = clean_kb_ref(raw_ref);
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Try direct entry resolution (handles paths, stems, source slugs, and <scope>/index.md).
+        if let Ok(entry) = self.vault.resolve(&cleaned) {
+            return Ok(Some(KbTarget::Entry(entry)));
+        }
+
+        // 2. Check whether it matches an existing KB scope (even without an index.md).
+        let norm_scope = normalize_kb_scope(&cleaned);
+        if !norm_scope.is_empty() {
+            let scopes = self.vault.scopes()?;
+            if scopes
+                .iter()
+                .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, &norm_scope))
+            {
+                let overview = self
+                    .vault
+                    .get_entry(&format!("{norm_scope}/index.md"))
+                    .ok()
+                    .and_then(|e| match e {
+                        KbEntry::Doc(d) => Some(d),
+                        KbEntry::Source(_) => None,
+                    });
+                return Ok(Some(KbTarget::Scope {
+                    scope: norm_scope,
+                    overview,
+                }));
+            }
+        }
+
+        Err(BnError::not_found(format!(
+            "KB reference “{cleaned}” on task {} does not match any KB document or scope",
+            item.id
+        )))
+    }
+
+    /// Walk up a KB path/scope (`scify/legibility/greedy.md` -> `scify/legibility` -> `scify`)
+    /// to find the deepest live Plane 1 **container** claiming that KB reference.
+    ///
+    /// Never nests new tasks inside sibling leaf tasks (fixes leaf-hijacking). Matches both
+    /// bare scope refs (`"scify/legibility"`) and `<scope>/index.md` refs on containers.
+    pub fn nearest_parent_for_kb(snap: &Snapshot, kb_ref: &str) -> Option<String> {
+        let candidates = kb_ancestor_chain(kb_ref);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let live_items: Vec<&Item> = snap.items().iter().filter(|i| snap.is_live(i)).collect();
+
+        // Pass 1: exact normalized kb_ref OR scope-index match on live containers, deepest first.
+        for cand in &candidates {
+            let cand_folded = fold(cand);
+            let cand_scope = fold(&normalize_kb_scope(cand));
+            if let Some(place) = live_items.iter().copied().find(|item| {
+                snap.is_place(item)
+                    && item.kb_ref.as_deref().is_some_and(|r| {
+                        let norm = fold(&normalize_ref_for_match(r));
+                        let norm_no_ext = norm.strip_suffix(".md").unwrap_or(&norm);
+                        let scope = fold(&normalize_kb_scope(r));
+                        norm == cand_folded
+                            || norm_no_ext == cand_folded
+                            || (!cand_scope.is_empty() && scope == cand_scope && !is_specific_doc_path(&normalize_ref_for_match(r)))
+                    })
+            }) {
+                return Some(place.id.clone());
+            }
+        }
+
+        // Pass 2: if a live leaf item already claims this doc/scope and lives inside a live
+        // container, adopt that same container as the sibling parent!
+        for cand in &candidates {
+            let cand_folded = fold(cand);
+            for item in &live_items {
+                if !snap.is_place(item)
+                    && item.kb_ref.as_deref().is_some_and(|r| {
+                        let norm = fold(&normalize_ref_for_match(r));
+                        let norm_no_ext = norm.strip_suffix(".md").unwrap_or(&norm);
+                        norm == cand_folded || norm_no_ext == cand_folded
+                    })
+                {
+                    if let Some(pid) = snap.parent_id(&item.id) {
+                        if snap.get(pid).is_some_and(|p| snap.is_live(p) && snap.is_place(p)) {
+                            return Some(pid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3: fallback — unique live container whose slug/title matches the scope segment
+        // (deepest first), validating ancestor chain when nested.
+        for cand in &candidates {
+            let seg = cand.rsplit('/').next().unwrap_or(cand);
+            let seg_slug = slugify(seg);
+            if seg_slug.is_empty() {
+                continue;
+            }
+            let matching_places: Vec<&Item> = live_items
+                .iter()
+                .copied()
+                .filter(|item| snap.is_place(item) && slugify(&item.title) == seg_slug)
+                .collect();
+            if matching_places.len() == 1 {
+                return Some(matching_places[0].id.clone());
+            }
+        }
+
+        None
+    }
+
+    /// Spawn a Plane 1 task linked to `kb_ref`, inferring its parent from the nearest scope
+    /// (including `Source.topics` when spawning from a source!) unless an explicit parent
+    /// or `@place` in `line` is supplied.
+    pub fn spawn_task(
+        &mut self,
+        kb_ref: &str,
+        line: &str,
+        parent_override: Option<String>,
+        due: Option<String>,
+        focus: Option<bool>,
+    ) -> Result<Item> {
+        let canonical_ref = self.canonicalize_kb_ref(kb_ref)?;
+        let source_topics: Vec<String> = self
+            .vault
+            .resolve(&canonical_ref)
+            .ok()
+            .map(|e| match e {
+                KbEntry::Source(s) => s.topics,
+                KbEntry::Doc(d) => d.topics,
+            })
+            .unwrap_or_default();
+
+        let snap = self.notebook.snapshot()?;
+        let parsed = self.notebook.parse(line)?;
+
+        let chosen_parent = if let Some(explicit) = parent_override {
+            Some(explicit)
+        } else if parsed.parent_query.is_some() {
+            None // Let Notebook::capture resolve @place from the line
+        } else {
+            Self::nearest_parent_for_kb(&snap, &canonical_ref).or_else(|| {
+                source_topics
+                    .iter()
+                    .find_map(|topic| Self::nearest_parent_for_kb(&snap, topic))
+            })
+        };
+
+        let overrides = AddParams {
+            parent: chosen_parent,
+            due,
+            focus,
+            kb_ref: Some(canonical_ref),
+            ..AddParams::default()
+        };
+
+        self.notebook.capture(line, Some(overrides))
+    }
+
+    /// Query live (or all, if `include_closed`) Plane 1 tasks associated with a KB scope or entry.
+    ///
+    /// Matches tasks whose own `kb_ref` points to this entry/scope (including bare stems and
+    /// sources tagged with this scope), as well as tasks without a conflicting specific `kb_ref`
+    /// whose ancestor claims this entry/scope.
+    pub fn tasks_for_scope(
+        &mut self,
+        scope_or_path: &str,
+        include_closed: bool,
+    ) -> Result<Vec<ItemView>> {
+        let snap = self.notebook.snapshot()?;
+        let raw_trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
+        let raw_scope = normalize_kb_scope(raw_trimmed);
+        let scope_exists = !raw_scope.is_empty()
+            && self
+                .vault
+                .scopes()
+                .ok()
+                .is_some_and(|ss| ss.iter().any(|s| s.scope == raw_scope || topic_matches_scope(&s.scope, &raw_scope)));
+
+        let target_norm = if !raw_trimmed.to_ascii_lowercase().ends_with(".md") && scope_exists {
+            raw_scope.clone()
+        } else {
+            self.canonicalize_query_ref(scope_or_path)
+        };
+        let is_specific_file = is_specific_doc_path(&target_norm);
+        let target_stem = strip_md(&target_norm);
+        let target_scope = if is_specific_file {
+            None
+        } else {
+            Some(normalize_kb_scope(&target_norm))
+        };
+
+        let mut seen = HashSet::new();
+        let mut matched: Vec<&Item> = Vec::new();
+
+        for item in snap.items() {
+            if !include_closed && !snap.is_live(item) {
+                continue;
+            }
+            let direct_match = item.kb_ref.as_deref().is_some_and(|r| {
+                if ref_matches_target(r, &target_norm, target_stem, target_scope.as_deref()) {
+                    return true;
+                }
+                // Resolve bare stems or sources tagged under `target_scope`.
+                if let Ok(entry) = self.vault.resolve(r) {
+                    if fold(entry.path()) == fold(&target_norm) {
+                        return true;
+                    }
+                    if let Some(sc) = target_scope.as_deref() {
+                        if !sc.is_empty()
+                            && entry
+                                .topics()
+                                .iter()
+                                .any(|t| topic_matches_scope(t, sc))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+
+            // Only inherit an ancestor's kb_ref if this child does NOT explicitly point to a
+            // different specific document/source (when querying a specific file).
+            let child_overrides_specific = is_specific_file
+                && item
+                    .kb_ref
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty());
+
+            let ancestor_match = if direct_match {
+                true
+            } else if child_overrides_specific {
+                false
+            } else {
+                snap.ancestors(&item.id).iter().any(|anc| {
+                    anc.kb_ref.as_deref().is_some_and(|r| {
+                        ref_matches_target(r, &target_norm, target_stem, target_scope.as_deref())
+                    })
+                })
+            };
+
+            if ancestor_match && seen.insert(item.id.clone()) {
+                matched.push(item);
+            }
+        }
+
+        // Sort: live before closed, focus first, active next, then earliest date, then title.
+        matched.sort_by(|a, b| {
+            let a_live = snap.is_live(a);
+            let b_live = snap.is_live(b);
+            b_live
+                .cmp(&a_live)
+                .then_with(|| b.focus.cmp(&a.focus))
+                .then_with(|| {
+                    let a_act = snap.state(a) == State::Active;
+                    let b_act = snap.state(b) == State::Active;
+                    b_act.cmp(&a_act)
+                })
+                .then_with(|| {
+                    let a_date = snap.current(a).unwrap_or_else(|| "9999-99-99".to_string());
+                    let b_date = snap.current(b).unwrap_or_else(|| "9999-99-99".to_string());
+                    a_date.cmp(&b_date)
+                })
+                .then_with(|| fold(&a.title).cmp(&fold(&b.title)))
+        });
+
+        Ok(matched.into_iter().map(|i| snap.describe(i)).collect())
+    }
+
+    /// Move a KB entry, rewriting all KB `[[wikilinks]]` AND updating any Plane 1 `Item.kb_ref`
+    /// pointers that referenced the old path.
+    pub fn move_kb_entry(
+        &mut self,
+        from_ref: &str,
+        to_path: &str,
+    ) -> Result<(MoveReport, Vec<String>)> {
+        let report = self.vault.move_entry(from_ref, to_path)?;
+        let old_norm = normalize_ref_for_match(&report.old_path);
+        let old_no_ext = strip_md(&old_norm);
+        let old_leaf_stem = old_no_ext.rsplit('/').next().unwrap_or(old_no_ext);
+        let old_slug = report
+            .old_path
+            .strip_prefix("sources/")
+            .and_then(|s| s.strip_suffix(".md"));
+
+        // Do not clobber a container's scope `kb_ref` if a scope with `old_no_ext` still exists.
+        let scope_still_exists = self
+            .vault
+            .scopes()
+            .ok()
+            .is_some_and(|ss| ss.iter().any(|s| fold(&s.scope) == fold(old_no_ext)));
+        let stem_is_unique_after_move = self.vault.resolve(old_leaf_stem).is_err();
+
+        let snap = self.notebook.snapshot()?;
+        let mut updated_task_ids = Vec::new();
+
+        for item in snap.items() {
+            let Some(ref kb_ref) = item.kb_ref else {
+                continue;
+            };
+            let item_norm = normalize_ref_for_match(kb_ref);
+            let item_no_ext = strip_md(&item_norm);
+
+            let matches_exact_path = fold(&item_norm) == fold(&old_norm);
+            let matches_no_ext = fold(item_no_ext) == fold(old_no_ext)
+                && !(scope_still_exists && snap.is_place(item) && !item_norm.to_ascii_lowercase().ends_with(".md"));
+            let matches_source_slug = old_slug.is_some_and(|slug| {
+                fold(&item_norm) == fold(slug) || fold(item_no_ext) == fold(slug)
+            });
+            let matches_bare_stem = stem_is_unique_after_move
+                && !item_norm.contains('/')
+                && fold(item_no_ext) == fold(old_leaf_stem)
+                && !(scope_still_exists && snap.is_place(item));
+
+            if matches_exact_path || matches_no_ext || matches_source_slug || matches_bare_stem {
+                self.notebook.update(
+                    &item.id,
+                    UpdatePatch {
+                        kb_ref: PatchField::Set(report.new_path.clone()),
+                        ..UpdatePatch::default()
+                    },
+                )?;
+                updated_task_ids.push(item.id.clone());
+            }
+        }
+
+        Ok((report, updated_task_ids))
+    }
+
+    /// Assemble a full context briefing for a KB scope, document, or source.
+    pub fn context(&mut self, scope_or_doc: &str) -> Result<ContextBundle> {
+        let trimmed = scope_or_doc.trim().trim_matches(|c| c == '[' || c == ']');
+        if trimmed.is_empty() {
+            return Err(BnError::invalid("context requires a scope or document reference"));
+        }
+
+        let resolved_entry = self.vault.resolve(trimmed).ok();
+        let (scope, target, mut overview) = match resolved_entry {
+            Some(KbEntry::Doc(d)) if d.path.ends_with("/index.md") => {
+                let sc = d.scope.clone();
+                (sc, None, Some(d))
+            }
+            Some(KbEntry::Doc(d)) => {
+                let sc = d.scope.clone();
+                let ov = if !sc.is_empty() {
+                    self.vault
+                        .get_entry(&format!("{sc}/index.md"))
+                        .ok()
+                        .and_then(|e| match e {
+                            KbEntry::Doc(od) if od.path != d.path => Some(od),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                (sc, Some(KbEntry::Doc(d)), ov)
+            }
+            Some(KbEntry::Source(s)) => {
+                let sc = s.topics.first().cloned().unwrap_or_default();
+                (sc, Some(KbEntry::Source(s)), None)
+            }
+            None => {
+                let sc = normalize_kb_scope(trimmed);
+                let scopes = self.vault.scopes()?;
+                let known = scopes
+                    .iter()
+                    .any(|s| s.scope == sc || topic_matches_scope(&s.scope, &sc));
+                if !known {
+                    return Err(BnError::not_found(format!(
+                        "no KB document or scope matching “{trimmed}”"
+                    )));
+                }
+                let ov = self
+                    .vault
+                    .get_entry(&format!("{sc}/index.md"))
+                    .ok()
+                    .and_then(|e| match e {
+                        KbEntry::Doc(od) => Some(od),
+                        KbEntry::Source(_) => None,
+                    });
+                (sc, None, ov)
+            }
+        };
+
+        let mut active_docs = Vec::new();
+        let mut notes = Vec::new();
+        let mut sources = Vec::new();
+
+        if !scope.is_empty() {
+            let entries = self.vault.list_entries(&KbFilter {
+                scope: Some(scope.clone()),
+                ..KbFilter::default()
+            })?;
+            for entry in entries {
+                if target.as_ref().is_some_and(|t| t.path() == entry.path()) {
+                    continue;
+                }
+                if overview.as_ref().is_some_and(|o| o.path == entry.path()) {
+                    continue;
+                }
+                match entry {
+                    KbEntry::Doc(d) => {
+                        if d.status.is_some_and(DocStatus::is_live) {
+                            active_docs.push(d);
+                        } else {
+                            notes.push(d);
+                        }
+                    }
+                    KbEntry::Source(s) => {
+                        let txt_path = self
+                            .vault
+                            .extracted_text_path(&s.slug)
+                            .map(|p| p.display().to_string());
+                        sources.push(ContextSource {
+                            source: s,
+                            extracted_text_path: txt_path,
+                        });
+                    }
+                }
+            }
+        } else if let Some(KbEntry::Source(ref s)) = target {
+            let txt_path = self
+                .vault
+                .extracted_text_path(&s.slug)
+                .map(|p| p.display().to_string());
+            sources.push(ContextSource {
+                source: s.clone(),
+                extracted_text_path: txt_path,
+            });
+        }
+
+        // Gather outgoing linked sources when targeting a specific doc (even if tagged elsewhere).
+        if let Some(ref tgt) = target {
+            let outgoing = self.vault.outgoing_links(tgt.path())?;
+            let existing_src: HashSet<String> =
+                sources.iter().map(|cs| cs.source.path.clone()).collect();
+            for (_, resolved) in outgoing {
+                if let Some(KbEntry::Source(s)) = resolved {
+                    if !existing_src.contains(&s.path) {
+                        let txt_path = self
+                            .vault
+                            .extracted_text_path(&s.slug)
+                            .map(|p| p.display().to_string());
+                        sources.push(ContextSource {
+                            source: s,
+                            extracted_text_path: txt_path,
+                        });
+                    }
+                }
+            }
+        }
+
+        let backlinks = if let Some(ref tgt) = target {
+            self.vault.backlinks(tgt.path())?
+        } else if let Some(ref ov) = overview {
+            self.vault.backlinks(&ov.path)?
+        } else {
+            Vec::new()
+        };
+
+        let task_query = match &target {
+            Some(e) => e.path().to_string(),
+            None => scope.clone(),
+        };
+        let tasks = if !task_query.is_empty() {
+            self.tasks_for_scope(&task_query, false)?
+        } else {
+            Vec::new()
+        };
+
+        // Pick repo from target -> overview -> first active doc with repo.
+        let repo = target
+            .as_ref()
+            .and_then(|e| match e {
+                KbEntry::Doc(d) => d.repo.clone(),
+                KbEntry::Source(_) => None,
+            })
+            .or_else(|| overview.as_ref().and_then(|o| o.repo.clone()))
+            .or_else(|| active_docs.iter().find_map(|d| d.repo.clone()));
+
+        // Avoid redundant overview if target is already the index doc.
+        if target
+            .as_ref()
+            .is_some_and(|t| overview.as_ref().is_some_and(|o| o.path == t.path()))
+        {
+            overview = None;
+        }
+
+        Ok(ContextBundle {
+            query: trimmed.to_string(),
+            scope,
+            target,
+            overview,
+            repo,
+            active_docs,
+            notes,
+            sources,
+            backlinks,
+            tasks,
+        })
+    }
+
+    /// Run health checks across Plane 1, Plane 2, and all cross-plane `Item.kb_ref` pointers.
+    pub fn doctor(&mut self) -> Result<DoctorReport> {
+        let task_problems = self.notebook.problems()?;
+        let kb_problems = self.vault.doctor()?;
+        let mut bridge_problems = Vec::new();
+
+        let snap = self.notebook.snapshot()?;
+        for item in snap.items() {
+            if !snap.is_live(item) {
+                continue;
+            }
+            if let Some(ref kb_ref) = item.kb_ref {
+                if self.resolve_task_ref(item).is_err() {
+                    bridge_problems.push(BridgeProblem {
+                        task_id: item.id.clone(),
+                        kb_ref: kb_ref.clone(),
+                        message: format!(
+                            "task “{}” ({}) has stale KB ref “{kb_ref}”",
+                            item.title, item.id
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(DoctorReport {
+            task_problems,
+            kb_problems,
+            bridge_problems,
+        })
+    }
+
+    fn canonicalize_kb_ref(&mut self, kb_ref: &str) -> Result<String> {
+        let cleaned = clean_kb_ref(kb_ref);
+        if cleaned.is_empty() {
+            return Err(BnError::invalid("KB reference cannot be empty"));
+        }
+        if let Ok(entry) = self.vault.resolve(&cleaned) {
+            return Ok(entry.path().to_string());
+        }
+        let norm_scope = normalize_kb_scope(&cleaned);
+        if !norm_scope.is_empty() {
+            let scopes = self.vault.scopes()?;
+            if scopes
+                .iter()
+                .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, &norm_scope))
+            {
+                return Ok(norm_scope);
+            }
+        }
+        Err(BnError::not_found(format!(
+            "no KB document or scope matching “{cleaned}”"
+        )))
+    }
+
+    fn canonicalize_query_ref(&mut self, scope_or_path: &str) -> String {
+        let trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
+        if let Ok(entry) = self.vault.resolve(trimmed) {
+            return entry.path().to_string();
+        }
+        normalize_ref_for_match(trimmed)
+    }
+}
+
+fn normalize_ref_for_match(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
+    let before_alias = trimmed.split('|').next().unwrap_or(trimmed);
+    let before_anchor = before_alias.split('#').next().unwrap_or(before_alias).trim();
+    let s = before_anchor.replace('\\', "/");
+    let s = s
+        .strip_prefix("kb:")
+        .or_else(|| s.strip_prefix("kb/"))
+        .unwrap_or(&s);
+    s.trim_matches('/').to_string()
+}
+
+fn normalize_kb_scope(raw: &str) -> String {
+    let norm = normalize_ref_for_match(raw);
+    let low = norm.to_ascii_lowercase();
+    let stripped = if low.ends_with("/index.md") {
+        &norm[..norm.len() - "/index.md".len()]
+    } else if low.ends_with("/index") {
+        &norm[..norm.len() - "/index".len()]
+    } else {
+        &norm
+    };
+    normalize_topic(stripped)
+}
+
+fn strip_md(path: &str) -> &str {
+    path.strip_suffix(".md")
+        .or_else(|| path.strip_suffix(".MD"))
+        .unwrap_or(path)
+}
+
+fn is_specific_doc_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.ends_with(".md") && !low.ends_with("/index.md")
+}
+
+/// Build the ancestor chain from most-specific to least-specific for nearest-parent lookup.
+///
+/// Example: `"scify/legibility/greedy-exp.md"` ->
+/// `["scify/legibility/greedy-exp.md", "scify/legibility/greedy-exp", "scify/legibility", "scify"]`.
+fn kb_ancestor_chain(kb_ref: &str) -> Vec<String> {
+    let norm = normalize_ref_for_match(kb_ref);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |val: String| {
+        if !val.is_empty() && !out.contains(&val) {
+            out.push(val);
+        }
+    };
+
+    push_unique(norm.clone());
+    let no_ext = strip_md(&norm).to_string();
+    push_unique(no_ext.clone());
+
+    let scope_base = no_ext.strip_suffix("/index").unwrap_or(&no_ext);
+    push_unique(scope_base.to_string());
+
+    let mut cur = scope_base;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        push_unique(parent.to_string());
+        cur = parent;
+    }
+
+    out
+}
+
+fn ref_matches_target(
+    item_ref: &str,
+    target_norm: &str,
+    target_stem: &str,
+    target_scope: Option<&str>,
+) -> bool {
+    let item_norm = normalize_ref_for_match(item_ref);
+    let item_stem = strip_md(&item_norm);
+
+    if fold(&item_norm) == fold(target_norm) || fold(item_stem) == fold(target_stem) {
+        return true;
+    }
+    if let Some(src_slug) = target_norm
+        .strip_prefix("sources/")
+        .and_then(|s| s.strip_suffix(".md"))
+    {
+        if fold(&item_norm) == fold(src_slug) {
+            return true;
+        }
+    }
+    if let Some(scope) = target_scope {
+        if !scope.is_empty() {
+            let item_scope = normalize_kb_scope(&item_norm);
+            if topic_matches_scope(&item_scope, scope) {
+                return true;
+            }
+            // Also check directory prefix for specific doc paths under scope.
+            if let Some((dir, _)) = item_norm.rsplit_once('/') {
+                if topic_matches_scope(&normalize_topic(dir), scope) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn first_meaningful_line(body: &str) -> String {
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("---") {
+            continue;
+        }
+        return if t.chars().count() > 140 {
+            let clipped: String = t.chars().take(137).collect();
+            format!("{clipped}...")
+        } else {
+            t.to_string()
+        };
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kb::fetch::FetchedSource;
+    use crate::kb::model::SourceKind;
+    use tempfile::TempDir;
+
+    fn setup_bridge() -> (TempDir, Bridge) {
+        let tmp = TempDir::new().unwrap();
+        let bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+        (tmp, bridge)
+    }
+
+    #[test]
+    fn nearest_parent_walks_up_scope_and_spawn_task_links_cleanly() {
+        let (_tmp, mut bridge) = setup_bridge();
+
+        let research = bridge
+            .notebook()
+            .add(AddParams {
+                title: "Research".into(),
+                item_type: Some("area".into()),
+                ..AddParams::default()
+            })
+            .unwrap();
+        let scify = bridge
+            .notebook()
+            .add(AddParams {
+                title: "Scify".into(),
+                item_type: Some("project".into()),
+                parent: Some(research.id.clone()),
+                kb_ref: Some("scify".into()),
+                ..AddParams::default()
+            })
+            .unwrap();
+
+        bridge
+            .vault_mut()
+            .create_note(
+                "scify/legibility/greedy-experiment.md",
+                None,
+                Some(DocStatus::Active),
+                Some("experiment"),
+                Some("~/code/scify-legibility"),
+                &[],
+                &[],
+                Some("# Greedy Experiment\n\nTest greedy vs lazy submodular selection.\n"),
+            )
+            .unwrap();
+
+        let spawned = bridge
+            .spawn_task(
+                "scify/legibility/greedy-experiment.md",
+                "Run 50-seed baseline #ml *",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(spawned.parent.as_deref(), Some(scify.id.as_str()));
+        assert_eq!(
+            spawned.kb_ref.as_deref(),
+            Some("scify/legibility/greedy-experiment.md")
+        );
+        assert!(spawned.focus);
+
+        // Live task query on both the specific doc AND the parent scope finds the task.
+        let doc_tasks = bridge
+            .tasks_for_scope("scify/legibility/greedy-experiment.md", false)
+            .unwrap();
+        assert_eq!(doc_tasks.len(), 1);
+        assert_eq!(doc_tasks[0].id, spawned.id);
+
+        let scope_tasks = bridge.tasks_for_scope("scify", false).unwrap();
+        assert!(scope_tasks.iter().any(|t| t.id == spawned.id));
+    }
+
+    #[test]
+    fn move_kb_entry_updates_wikilinks_and_plane1_refs() {
+        let (_tmp, mut bridge) = setup_bridge();
+
+        bridge
+            .vault_mut()
+            .create_note(
+                "scify/old-plan.md",
+                None,
+                Some(DocStatus::Planned),
+                Some("plan"),
+                None,
+                &[],
+                &[],
+                Some("# Old Plan\n\nDetails.\n"),
+            )
+            .unwrap();
+        bridge
+            .vault_mut()
+            .create_note(
+                "scify/index.md",
+                None,
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                Some("# Scify\n\nSee [[scify/old-plan]].\n"),
+            )
+            .unwrap();
+
+        let task = bridge
+            .spawn_task("scify/old-plan.md", "Implement old plan", None, None, None)
+            .unwrap();
+        assert_eq!(task.kb_ref.as_deref(), Some("scify/old-plan.md"));
+
+        let (report, updated_tasks) = bridge
+            .move_kb_entry("scify/old-plan.md", "scify/legibility/new-plan.md")
+            .unwrap();
+
+        assert_eq!(report.new_path, "scify/legibility/new-plan.md");
+        assert_eq!(report.updated_files, vec!["scify/index.md".to_string()]);
+        assert_eq!(updated_tasks, vec![task.id.clone()]);
+
+        let refreshed = bridge.notebook().get(&task.id).unwrap();
+        assert_eq!(
+            refreshed.kb_ref.as_deref(),
+            Some("scify/legibility/new-plan.md")
+        );
+
+        let idx = bridge.vault_mut().get_entry("scify/index.md").unwrap();
+        assert!(idx.body().contains("[[scify/legibility/new-plan]]"));
+    }
+
+    #[test]
+    fn context_bundle_and_doctor_catch_stale_refs() {
+        let (_tmp, mut bridge) = setup_bridge();
+
+        bridge
+            .vault_mut()
+            .create_note(
+                "scify/legibility/index.md",
+                None,
+                Some(DocStatus::Active),
+                Some("thread"),
+                Some("~/code/scify-legibility"),
+                &[],
+                &[],
+                Some("# Legibility\n\nCore question: can greedy sensor placement stay legible?\n"),
+            )
+            .unwrap();
+        bridge
+            .vault_mut()
+            .add_source_from_fetched(
+                FetchedSource {
+                    kind: SourceKind::Paper,
+                    source: "2503.09999".into(),
+                    title: "Submodular Sensor Placement".into(),
+                    authors: vec!["Ortiz, M.".into()],
+                    year: Some(2025),
+                    arxiv: Some("2503.09999".into()),
+                    extracted_text: Some("Theorem 1: greedy achieves 1 - 1/e.".into()),
+                    ..FetchedSource::default()
+                },
+                &["scify/legibility".into()],
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+
+        let t = bridge
+            .spawn_task(
+                "scify/legibility",
+                "Focus on legibility thread *",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let bundle = bridge.context("scify/legibility").unwrap();
+        assert_eq!(bundle.scope, "scify/legibility");
+        assert_eq!(bundle.repo.as_deref(), Some("~/code/scify-legibility"));
+        assert_eq!(bundle.sources.len(), 1);
+        assert!(bundle.sources[0].extracted_text_path.is_some());
+        assert_eq!(bundle.tasks.len(), 1);
+        assert_eq!(bundle.tasks[0].id, t.id);
+
+        let md = bundle.to_markdown();
+        assert!(md.contains("Submodular Sensor Placement"));
+        assert!(md.contains("Focus on legibility thread"));
+        assert!(md.contains("~/code/scify-legibility"));
+
+        // Healthy initially.
+        let clean = bridge.doctor().unwrap();
+        assert!(clean.is_clean(), "expected clean doctor report, got {clean:?}");
+
+        // Add a task with a stale kb_ref and confirm doctor reports it.
+        bridge
+            .notebook()
+            .add(AddParams {
+                title: "Orphan ref task".into(),
+                kb_ref: Some("nonexistent/doc.md".into()),
+                ..AddParams::default()
+            })
+            .unwrap();
+
+        let dirty = bridge.doctor().unwrap();
+        assert_eq!(dirty.bridge_problems.len(), 1);
+        assert_eq!(dirty.bridge_problems[0].kb_ref, "nonexistent/doc.md");
+    }
+}

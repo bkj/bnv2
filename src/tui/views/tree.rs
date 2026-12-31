@@ -1,0 +1,652 @@
+//! View 1 — Unified Tree outline builder and renderer.
+
+use std::collections::{HashMap, HashSet};
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+use crate::tasks::config::Role;
+use crate::tasks::model::{Item, Priority};
+use crate::tasks::snapshot::{Bucket, Snapshot};
+use crate::tui::state::{Focus, HitTarget, LayoutRegions, TasksState, TreeRow};
+use crate::tui::theme::Theme;
+use crate::tui::views::{
+    item_matches_search, item_when_label, mark_style, pane_block, pane_title, render_scrollbar,
+    truncate_width,
+};
+
+/// Flatten the visible hierarchy starting beneath `tasks.zoom_root` into renderable rows.
+///
+/// When `focus_only` or `search_query` is active, ancestor branches leading to any matching
+/// descendant are kept visible and unfolded so matching leaves are never dropped.
+pub fn build_tree_rows(snap: &Snapshot, tasks: &TasksState) -> Vec<TreeRow> {
+    let has_filter = tasks.focus_only || !tasks.search_query.trim().is_empty();
+    let zoom_root = tasks.zoom_root.as_deref();
+
+    // Precompute which nodes should be included when a filter is active.
+    let mut keep_cache: HashMap<String, bool> = HashMap::new();
+    if has_filter {
+        let mut visiting = HashSet::new();
+        for child in snap.children(zoom_root) {
+            compute_filter_keep(snap, child, tasks, &mut keep_cache, &mut visiting);
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut visited = HashSet::new();
+    if let Some(root_id) = zoom_root {
+        visited.insert(root_id.to_string());
+    }
+
+    let root_children = visible_children(snap, zoom_root, tasks, has_filter, &keep_cache);
+    let total_roots = root_children.len();
+    for (idx, item) in root_children.into_iter().enumerate() {
+        let is_last = idx + 1 == total_roots;
+        emit_tree_node(
+            snap,
+            item,
+            0,
+            &[],
+            is_last,
+            tasks,
+            has_filter,
+            &keep_cache,
+            &mut visited,
+            &mut rows,
+        );
+    }
+
+    rows
+}
+
+fn item_directly_matches(snap: &Snapshot, item: &Item, tasks: &TasksState) -> bool {
+    if !tasks.show_closed && !snap.is_live(item) {
+        return false;
+    }
+    if tasks.focus_only && snap.bucket(item) != Some(Bucket::Focus) && !item.focus {
+        return false;
+    }
+    if !tasks.search_query.trim().is_empty() && !item_matches_search(item, &tasks.search_query) {
+        return false;
+    }
+    true
+}
+
+fn compute_filter_keep(
+    snap: &Snapshot,
+    item: &Item,
+    tasks: &TasksState,
+    cache: &mut HashMap<String, bool>,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    if let Some(&cached) = cache.get(&item.id) {
+        return cached;
+    }
+    if !visiting.insert(item.id.clone()) {
+        return false;
+    }
+    if !tasks.show_closed && !snap.is_live(item) {
+        cache.insert(item.id.clone(), false);
+        visiting.remove(&item.id);
+        return false;
+    }
+    let self_matches = item_directly_matches(snap, item, tasks);
+    let mut any_child = false;
+    for child in snap.children(Some(&item.id)) {
+        if compute_filter_keep(snap, child, tasks, cache, visiting) {
+            any_child = true;
+        }
+    }
+    let keep = self_matches || any_child;
+    cache.insert(item.id.clone(), keep);
+    visiting.remove(&item.id);
+    keep
+}
+
+fn visible_children<'a>(
+    snap: &'a Snapshot,
+    parent: Option<&str>,
+    tasks: &TasksState,
+    has_filter: bool,
+    keep_cache: &HashMap<String, bool>,
+) -> Vec<&'a Item> {
+    snap.children(parent)
+        .into_iter()
+        .filter(|child| {
+            if !tasks.show_closed && !snap.is_live(child) {
+                return false;
+            }
+            if has_filter {
+                keep_cache.get(&child.id).copied().unwrap_or(false)
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tree_node(
+    snap: &Snapshot,
+    item: &Item,
+    depth: usize,
+    guides: &[bool],
+    is_last_sibling: bool,
+    tasks: &TasksState,
+    has_filter: bool,
+    keep_cache: &HashMap<String, bool>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<TreeRow>,
+) {
+    if !visited.insert(item.id.clone()) {
+        return;
+    }
+    let children = visible_children(snap, Some(&item.id), tasks, has_filter, keep_cache);
+    let has_children = !children.is_empty();
+    let is_folded = !has_filter && has_children && tasks.folded.contains(&item.id);
+
+    out.push(TreeRow {
+        id: item.id.clone(),
+        depth,
+        has_children,
+        is_folded,
+        guides: guides.to_vec(),
+        is_last_sibling,
+    });
+
+    if !is_folded && has_children {
+        let mut child_guides = guides.to_vec();
+        if depth > 0 {
+            child_guides.push(!is_last_sibling);
+        }
+        let child_count = children.len();
+        for (idx, child) in children.into_iter().enumerate() {
+            let child_is_last = idx + 1 == child_count;
+            emit_tree_node(
+                snap,
+                child,
+                depth + 1,
+                &child_guides,
+                child_is_last,
+                tasks,
+                has_filter,
+                keep_cache,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+/// Render View 1 (`Tree`) into `area`, updating `tasks.tree_scroll` and populating mouse `regions`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tree(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &Snapshot,
+    tasks: &mut TasksState,
+    focus: Focus,
+    theme: &Theme,
+    regions: &mut LayoutRegions,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    regions.push(area, HitTarget::Pane(Focus::Main));
+
+    let focused = focus == Focus::Main;
+    let rows = build_tree_rows(snap, tasks);
+
+    let title = format!("Tree ({})", rows.len());
+    let block = pane_block(pane_title(title, focused, theme), focused, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if rows.is_empty() {
+        let empty_msg = if snap.items().is_empty() {
+            "No tasks yet. Press n to capture your first task (e.g. 'Draft memo fri !high @work')."
+                .to_string()
+        } else if tasks.focus_only || !tasks.search_query.trim().is_empty() {
+            "No items match current filters. Press Esc to clear.".to_string()
+        } else if let Some(ref zid) = tasks.zoom_root {
+            let name = snap
+                .get(zid)
+                .map(|i| i.title.as_str())
+                .unwrap_or("branch");
+            format!("Nothing inside {name} yet. Press N to add a child or Backspace to zoom out.")
+        } else {
+            "All tasks are finished! Press a to show completed items or n to add a new task."
+                .to_string()
+        };
+
+        let p = Paragraph::new(Line::from(Span::styled(format!("  {empty_msg}"), theme.muted())))
+            .wrap(Wrap { trim: true });
+        let y_off = (inner.height / 3).min(inner.height.saturating_sub(1));
+        let msg_area = Rect {
+            x: inner.x,
+            y: inner.y.saturating_add(y_off),
+            width: inner.width,
+            height: inner.height.saturating_sub(y_off),
+        };
+        frame.render_widget(p, msg_area);
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let selected_idx = tasks
+        .selected_id
+        .as_deref()
+        .and_then(|sid| rows.iter().position(|r| r.id == sid));
+
+    if let Some(sel) = selected_idx {
+        if sel < tasks.tree_scroll {
+            tasks.tree_scroll = sel;
+        } else if sel >= tasks.tree_scroll.saturating_add(viewport) {
+            tasks.tree_scroll = sel.saturating_add(1).saturating_sub(viewport);
+        }
+    }
+    let max_scroll = rows.len().saturating_sub(viewport);
+    if tasks.tree_scroll > max_scroll {
+        tasks.tree_scroll = max_scroll;
+    }
+
+    let width = inner.width as usize;
+    let show_bar = width >= 68;
+
+    for (vis_idx, row) in rows
+        .iter()
+        .skip(tasks.tree_scroll)
+        .take(viewport)
+        .enumerate()
+    {
+        let y = inner.y.saturating_add(vis_idx as u16);
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: inner.width,
+            height: 1,
+        };
+        let Some(item) = snap.get(&row.id) else {
+            continue;
+        };
+
+        let is_selected = tasks.selected_id.as_deref() == Some(row.id.as_str());
+        let row_bg = if is_selected {
+            if focused {
+                theme.selection
+            } else {
+                theme.selection_inactive
+            }
+        } else {
+            theme.bg
+        };
+        let base_bg = if is_selected {
+            Style::default().bg(row_bg)
+        } else {
+            Style::default()
+        };
+
+        // Register full row hit target first, then chevron target on top.
+        regions.push(
+            row_rect,
+            HitTarget::TreeRow {
+                id: row.id.clone(),
+                on_chevron: false,
+            },
+        );
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut left_w = 0usize;
+
+        // 1. Selection bar
+        let (bar_glyph, bar_style) = if is_selected && focused {
+            ("▎", Style::default().fg(theme.accent).bg(row_bg))
+        } else if is_selected {
+            ("▏", Style::default().fg(theme.fg_dim).bg(row_bg))
+        } else {
+            (" ", base_bg)
+        };
+        spans.push(Span::styled(bar_glyph, bar_style));
+        left_w += 1;
+
+        // 2. Tree box-drawing guides
+        if row.depth > 0 {
+            let guide_style = if is_selected {
+                Style::default().fg(theme.border).bg(row_bg)
+            } else {
+                Style::default().fg(theme.border)
+            };
+            for &continues in &row.guides {
+                let seg = if continues { "│ " } else { "  " };
+                spans.push(Span::styled(seg, guide_style));
+                left_w += 2;
+            }
+            let conn = if row.is_last_sibling { "└ " } else { "├ " };
+            spans.push(Span::styled(conn, guide_style));
+            left_w += 2;
+        }
+
+        // 3. Fold chevron (+ hitbox)
+        let chevron_x = inner.x.saturating_add(left_w as u16);
+        let chev = if row.has_children {
+            if row.is_folded { "▸ " } else { "▾ " }
+        } else {
+            "  "
+        };
+        if row.has_children && chevron_x < inner.x.saturating_add(inner.width) {
+            let avail = inner
+                .x
+                .saturating_add(inner.width)
+                .saturating_sub(chevron_x);
+            regions.push(
+                Rect {
+                    x: chevron_x,
+                    y,
+                    width: 2u16.min(avail),
+                    height: 1,
+                },
+                HitTarget::TreeRow {
+                    id: row.id.clone(),
+                    on_chevron: true,
+                },
+            );
+        }
+        spans.push(Span::styled(
+            chev,
+            if is_selected {
+                theme.dim().bg(row_bg)
+            } else {
+                theme.dim()
+            },
+        ));
+        left_w += 2;
+
+        // 4. Mark glyph
+        let mark = snap.mark(item);
+        let m_style = if is_selected {
+            mark_style(snap, item, theme).bg(row_bg)
+        } else {
+            mark_style(snap, item, theme)
+        };
+        let mark_text = format!("{mark} ");
+        left_w += mark_text.width();
+        spans.push(Span::styled(mark_text, m_style));
+
+        // 5. Build inline signals cluster
+        let mut sig_spans: Vec<Span<'static>> = Vec::new();
+        let mut sig_w = 0usize;
+        if item.focus {
+            sig_spans.push(Span::styled(
+                " ★",
+                Style::default()
+                    .fg(theme.star)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(base_bg),
+            ));
+            sig_w += 2;
+        }
+        match item.priority {
+            Priority::High => {
+                sig_spans.push(Span::styled(
+                    " !",
+                    Style::default()
+                        .fg(theme.alarm)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(base_bg),
+                ));
+                sig_w += 2;
+            }
+            Priority::Low => {
+                sig_spans.push(Span::styled(" ↓", theme.dim().patch(base_bg)));
+                sig_w += 2;
+            }
+            Priority::Normal => {}
+        }
+        if snap.is_blocked(item) {
+            sig_spans.push(Span::styled(
+                " ⊘",
+                Style::default().fg(theme.alarm).patch(base_bg),
+            ));
+            sig_w += 2;
+        }
+        if item.kb_ref.is_some() {
+            sig_spans.push(Span::styled(
+                " ≡",
+                Style::default().fg(theme.kb_badge).patch(base_bg),
+            ));
+            sig_w += 2;
+        }
+        if item.repeat.is_some() {
+            sig_spans.push(Span::styled(" ↻", theme.muted().patch(base_bg)));
+            sig_w += 2;
+        }
+
+        // 6. Build right-aligned metadata (progress + humanized date)
+        let mut right_spans: Vec<Span<'static>> = Vec::new();
+        let mut right_w = 0usize;
+
+        let progress = snap.progress(&item.id);
+        if progress.total > 0 {
+            if show_bar {
+                let filled = ((progress.done * 5) + (progress.total / 2)) / progress.total;
+                let filled = filled.min(5);
+                let empty = 5 - filled;
+                if filled > 0 {
+                    right_spans.push(Span::styled(
+                        "█".repeat(filled),
+                        Style::default().fg(theme.ok).patch(base_bg),
+                    ));
+                }
+                if empty > 0 {
+                    right_spans.push(Span::styled(
+                        "░".repeat(empty),
+                        Style::default().fg(theme.border).patch(base_bg),
+                    ));
+                }
+                let ratio = format!(" {}/{}", progress.done, progress.total);
+                right_w += 5 + ratio.width();
+                right_spans.push(Span::styled(ratio, theme.muted().patch(base_bg)));
+            } else {
+                let ratio = format!("{}/{}", progress.done, progress.total);
+                let ratio_style = if progress.done == progress.total {
+                    Style::default().fg(theme.ok).patch(base_bg)
+                } else {
+                    theme.muted().patch(base_bg)
+                };
+                right_w += ratio.width();
+                right_spans.push(Span::styled(ratio, ratio_style));
+            }
+        }
+
+        if let Some((when_text, when_style)) = item_when_label(snap, item, theme) {
+            if right_w > 0 {
+                right_spans.push(Span::styled(" ", base_bg));
+                right_w += 1;
+            }
+            right_w += when_text.width();
+            right_spans.push(Span::styled(when_text, when_style.patch(base_bg)));
+        }
+        if right_w > 0 {
+            right_spans.push(Span::styled(" ", base_bg));
+            right_w += 1;
+        }
+
+        // 7. Title fitting safely into remaining width
+        let reserve_right = if left_w + sig_w + right_w + 6 <= width {
+            right_w
+        } else {
+            right_spans.clear();
+            0
+        };
+        let reserve_sig = if left_w + sig_w + reserve_right + 4 <= width {
+            sig_w
+        } else {
+            sig_spans.clear();
+            0
+        };
+        let title_budget = width.saturating_sub(left_w + reserve_sig + reserve_right);
+        let title_text = truncate_width(&item.title, title_budget);
+        let title_w = title_text.width();
+
+        let state = snap.state(item);
+        let role = snap.effective_type(item).role;
+        let title_style = if state.is_closed() {
+            theme
+                .dim()
+                .add_modifier(Modifier::CROSSED_OUT)
+                .patch(base_bg)
+        } else if is_selected {
+            theme.bold().patch(base_bg)
+        } else if matches!(role, Role::Group | Role::Track) {
+            theme.bold()
+        } else {
+            theme.text()
+        };
+
+        spans.push(Span::styled(title_text, title_style));
+        spans.extend(sig_spans);
+
+        let used = left_w + title_w + reserve_sig + reserve_right;
+        let pad = width.saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), base_bg));
+        }
+        spans.extend(right_spans);
+
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(base_bg), row_rect);
+    }
+
+    render_scrollbar(frame, area, rows.len(), viewport, tasks.tree_scroll, theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::{Local, TimeZone};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::tasks::config::{DEFAULT_CONFIG, parse_config};
+
+    fn make_item(id: &str, item_type: &str, title: &str, parent: Option<&str>) -> Item {
+        Item {
+            id: id.into(),
+            item_type: item_type.into(),
+            title: title.into(),
+            status: String::new(),
+            parent: parent.map(str::to_string),
+            priority: Priority::Normal,
+            focus: false,
+            due: None,
+            start: None,
+            end: None,
+            repeat: None,
+            tags: Vec::new(),
+            color: None,
+            kb_ref: None,
+            blocked_by: Vec::new(),
+            order: 0.0,
+            created: String::new(),
+            created_by: String::new(),
+            updated: String::new(),
+            updated_by: String::new(),
+            closed: None,
+            extra: BTreeMap::new(),
+            body: String::new(),
+            notes: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn sample_snap() -> Snapshot {
+        let cfg = parse_config(DEFAULT_CONFIG).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 31, 10, 0, 0).unwrap();
+        let mut t1 = make_item("t1", "task", "Sweep sensors", Some("p1"));
+        t1.focus = true;
+        t1.due = Some("2026-12-31".into());
+        let mut t2 = make_item("t2", "task", "Archived work", Some("p1"));
+        t2.status = "done".into();
+        Snapshot::new(
+            vec![
+                make_item("a1", "area", "Research", None),
+                make_item("p1", "project", "Scify", Some("a1")),
+                t1,
+                t2,
+            ],
+            cfg,
+            now,
+        )
+    }
+
+    #[test]
+    fn build_tree_rows_respects_zoom_fold_and_filter_ancestors() {
+        let snap = sample_snap();
+        let mut tasks = TasksState::default();
+
+        // Default: closed t2 excluded
+        let rows = build_tree_rows(&snap, &tasks);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, "a1");
+        assert_eq!(rows[1].id, "p1");
+        assert_eq!(rows[2].id, "t1");
+        assert_eq!(rows[2].depth, 2);
+
+        // Folding a1 hides children when unfiltered
+        tasks.folded.insert("a1".into());
+        let folded_rows = build_tree_rows(&snap, &tasks);
+        assert_eq!(folded_rows.len(), 1);
+        assert!(folded_rows[0].is_folded);
+
+        // Search forces ancestors open so matching leaf appears
+        tasks.search_query = "sweep".into();
+        let search_rows = build_tree_rows(&snap, &tasks);
+        assert_eq!(search_rows.len(), 3);
+        assert!(!search_rows[0].is_folded);
+
+        // Zoom into p1 starts its children at depth 0
+        tasks.search_query.clear();
+        tasks.folded.clear();
+        tasks.zoom_root = Some("p1".into());
+        let zoomed = build_tree_rows(&snap, &tasks);
+        assert_eq!(zoomed.len(), 1);
+        assert_eq!(zoomed[0].id, "t1");
+        assert_eq!(zoomed[0].depth, 0);
+    }
+
+    #[test]
+    fn render_tree_handles_tiny_and_standard_areas() {
+        let snap = sample_snap();
+        let mut tasks = TasksState::default();
+        tasks.selected_id = Some("t1".into());
+        let theme = Theme::dark();
+
+        for (w, h) in [(0, 0), (5, 3), (40, 12), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut regions = LayoutRegions::default();
+            terminal
+                .draw(|frame| {
+                    render_tree(
+                        frame,
+                        frame.area(),
+                        &snap,
+                        &mut tasks,
+                        Focus::Main,
+                        &theme,
+                        &mut regions,
+                    );
+                })
+                .unwrap();
+        }
+    }
+}
