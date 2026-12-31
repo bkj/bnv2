@@ -1630,6 +1630,7 @@ pub enum HitTarget {
     BreadcrumbRoot,
     BreadcrumbItem(String),
     ClearFilters,
+    ToggleSound,
     ToggleLegend,
     Pane(Focus),
     TreeRow { id: String, on_chevron: bool },

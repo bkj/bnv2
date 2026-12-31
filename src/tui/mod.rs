@@ -5,6 +5,7 @@ pub mod app;
 pub mod editor;
 pub mod help;
 pub mod markdown;
+pub mod sound;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -37,6 +38,7 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 pub fn run_tui(home: PathBuf, actor: Option<String>) -> Result<()> {
     // Open & validate notebook + vault before entering raw mode / alternate screen.
     let mut app = App::open(home, actor)?;
+    app.enable_live_sound();
 
     install_panic_hook();
 

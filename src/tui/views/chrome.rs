@@ -65,6 +65,7 @@ pub fn render_top_bar(
     snap: &Snapshot,
     bg_job: Option<&BgJob>,
     spinner_tick: usize,
+    sound_enabled: bool,
     legend_open: bool,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -284,15 +285,33 @@ pub fn render_top_bar(
         }
     }
 
-    // Trailing clickable `L` legend toggle + `?` help cue
-    let legend_text = if right_parts.is_empty() {
-        "L"
-    } else {
-        "  L"
-    };
+    // Trailing clickable `♪` sound toggle + `L` legend toggle + `?` help cue
+    let sep = if right_parts.is_empty() { "" } else { "  " };
+    let sound_text = format!("{sep}♪");
+    let legend_text = "  L";
     let help_text = "  ? ";
+    let mut sound_x_offset: Option<(usize, usize)> = None;
     let mut legend_x_offset: Option<(usize, usize)> = None;
-    if right_w + legend_text.width() + help_text.width() <= budget {
+    if right_w + sound_text.width() + legend_text.width() + help_text.width() <= budget {
+        let s_style = if sound_enabled {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme
+                .dim()
+                .bg(theme.surface)
+                .add_modifier(Modifier::CROSSED_OUT)
+        };
+        if !sep.is_empty() {
+            right_parts.push(Span::styled(sep, bg_style));
+            right_w += sep.width();
+        }
+        sound_x_offset = Some((right_w, 1));
+        right_parts.push(Span::styled("♪", s_style));
+        right_w += 1;
+
         let l_style = if legend_open {
             Style::default()
                 .fg(theme.accent)
@@ -312,6 +331,20 @@ pub fn render_top_bar(
     }
 
     let pad_w = total_w.saturating_sub(left_used.saturating_add(right_w));
+    if let Some((offset_in_right, s_w)) = sound_x_offset {
+        let sx = area
+            .x
+            .saturating_add((left_used + pad_w + offset_in_right) as u16);
+        regions.push(
+            Rect {
+                x: sx,
+                y: area.y,
+                width: s_w as u16,
+                height: 1,
+            },
+            HitTarget::ToggleSound,
+        );
+    }
     if let Some((offset_in_right, l_w)) = legend_x_offset {
         let lx = area
             .x
@@ -1238,6 +1271,7 @@ mod tests {
                         &snap,
                         None,
                         0,
+                        true,
                         false,
                         &theme,
                         &mut regions,

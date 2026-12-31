@@ -550,6 +550,20 @@ fn zero_modal_inline_inspector_editing_persists_to_disk() {
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.is_legend_open());
 
+    // Verify `M` toggles tactile sound state cleanly and top bar renders `♪`
+    assert!(!app.is_sound_enabled(), "tests start with silent sound engine");
+    app.handle_key(key(KeyCode::Char('M')));
+    assert!(app.is_sound_enabled());
+    let sound_on_screen = render_to_string(&mut app, 120, 40);
+    assert!(
+        sound_on_screen.contains('♪'),
+        "top bar must show `♪` sound toggle:\n{sound_on_screen}"
+    );
+    app.handle_key(key(KeyCode::Char(':')));
+    type_str(&mut app, "sound off");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!app.is_sound_enabled());
+
     // Verify clear bottom-bar filter labels (`a show closed`, `f only focus`) and top-bar `(Tab)` cue
     let main_screen = render_to_string(&mut app, 120, 40);
     assert!(

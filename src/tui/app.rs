@@ -39,6 +39,7 @@ use crate::tasks::repeat;
 use crate::tasks::snapshot::{ItemView, Snapshot};
 use crate::tui::editor::{EditorAction, LinkCandidate, MarkdownEditor};
 use crate::tui::help;
+use crate::tui::sound::{SoundEngine, SoundKind};
 use crate::tui::state::{
     BgEvent, BgJob, CaptureKind, CaptureState, CompletionItem, ConfirmAction,
     ConnectionTarget, DropdownOption, DropdownTone, Focus, HistoryPlaneFilter, HitTarget,
@@ -105,6 +106,8 @@ pub struct App {
     regions: LayoutRegions,
     last_area: Rect,
     show_legend: bool,
+    sound: SoundEngine,
+    pending_sound: Option<SoundKind>,
 
     should_quit: bool,
     pending_editor: Option<ExternalEditorRequest>,
@@ -167,6 +170,8 @@ impl App {
             regions: LayoutRegions::default(),
             last_area: Rect::new(0, 0, 120, 30),
             show_legend: false,
+            sound: SoundEngine::silent(),
+            pending_sound: None,
             should_quit: false,
             pending_editor: None,
             pending_open: None,
@@ -194,6 +199,25 @@ impl App {
 
     pub fn is_legend_open(&self) -> bool {
         self.show_legend
+    }
+
+    pub fn enable_live_sound(&mut self) {
+        self.sound = SoundEngine::live();
+    }
+
+    pub fn is_sound_enabled(&self) -> bool {
+        self.sound.is_enabled()
+    }
+
+    pub fn toggle_sound(&mut self) {
+        let on = self.sound.toggle();
+        if on {
+            self.pending_sound = Some(SoundKind::Tap);
+            self.set_toast("Sound ON (M to mute)", ToastLevel::Info);
+        } else {
+            self.pending_sound = None;
+            self.set_toast("Sound muted (M to unmute)", ToastLevel::Info);
+        }
     }
 
     pub fn is_editing_task_description(&self) -> bool {
@@ -864,6 +888,7 @@ impl App {
             &self.snap,
             self.bg_job.as_ref(),
             self.spinner_tick,
+            self.sound.is_enabled(),
             self.show_legend,
             &self.theme,
             &mut self.regions,
@@ -1677,6 +1702,13 @@ impl App {
     // =========================================================================
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let before = self.sound_snapshot();
+        self.pending_sound = None;
+        self.handle_key_inner(key);
+        self.emit_ui_sound(before, Some(key.code));
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) {
         // Ctrl-c always quits immediately regardless of active mode.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -2029,6 +2061,10 @@ impl App {
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
+                true
+            }
+            KeyCode::Char('M') => {
+                self.toggle_sound();
                 true
             }
             KeyCode::Char('~') => {
@@ -4712,6 +4748,9 @@ impl App {
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
             }
+            KeyCode::Char('M') => {
+                self.toggle_sound();
+            }
             _ => {}
         }
     }
@@ -5041,6 +5080,9 @@ impl App {
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.show_legend = !self.show_legend;
+            }
+            KeyCode::Char('M') => {
+                self.toggle_sound();
             }
             KeyCode::Char('o') if self.workspace == Workspace::Tasks => {
                 if let Some(item) = self.current_task().cloned() {
@@ -7349,6 +7391,31 @@ impl App {
                 };
                 self.set_toast(format!("Theme: {name}"), ToastLevel::Info);
             }
+            "sound" | "mute" => {
+                let target = if verb == "mute" && rest.is_empty() {
+                    Some(false)
+                } else {
+                    match rest.to_ascii_lowercase().as_str() {
+                        "on" | "1" | "true" | "unmute" => Some(true),
+                        "off" | "0" | "false" | "mute" => Some(false),
+                        _ => None,
+                    }
+                };
+                let on = match target {
+                    Some(v) => {
+                        self.sound.set_enabled(v);
+                        v
+                    }
+                    None => self.sound.toggle(),
+                };
+                if on {
+                    self.pending_sound = Some(SoundKind::Tap);
+                    self.set_toast("Sound ON (M to mute)", ToastLevel::Info);
+                } else {
+                    self.pending_sound = None;
+                    self.set_toast("Sound muted (M to unmute)", ToastLevel::Info);
+                }
+            }
             "doctor" => match self.bridge.doctor() {
                 Ok(report) => {
                     let mut lines = Vec::new();
@@ -7837,15 +7904,149 @@ impl App {
 
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                let before = self.sound_snapshot();
+                self.pending_sound = None;
                 self.handle_mouse_scroll(mouse.column, mouse.row, -3);
+                self.emit_ui_sound(before, None);
             }
             MouseEventKind::ScrollDown => {
+                let before = self.sound_snapshot();
+                self.pending_sound = None;
                 self.handle_mouse_scroll(mouse.column, mouse.row, 3);
+                self.emit_ui_sound(before, None);
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let before = self.sound_snapshot();
+                self.pending_sound = None;
                 self.handle_mouse_left_click(mouse.column, mouse.row);
+                self.emit_ui_sound(before, None);
             }
             _ => {}
+        }
+    }
+
+    fn sound_snapshot(&self) -> SoundSnapshot {
+        SoundSnapshot {
+            workspace: self.workspace,
+            tasks_view: self.tasks.view,
+            kb_lens: self.kb.lens,
+            focus: self.focus,
+            input_mode_tag: std::mem::discriminant(&self.input_mode),
+            selected_id: self.tasks.selected_id.clone(),
+            selected_kb_path: self.kb.selected_path.clone(),
+            cal_date: self.tasks.cal_date,
+            cal_agenda_idx: self.tasks.cal_agenda_idx,
+            board_col: self.tasks.board_col,
+            board_row: self.tasks.board_row,
+            history_idx: self.tasks.history_idx,
+            folded_count: self.tasks.folded.len()
+                + self.kb.folded_scopes.len()
+                + usize::from(self.tasks.undated_folded),
+            field_idx: self.inspector.field_idx,
+            dropdown_selected: self.inspector.dropdown.as_ref().map(|d| d.selected),
+            tree_cell: self.tasks.tree_cell,
+            scope_idx: self.kb.scope_idx,
+            connection_idx: self.kb.connection_idx,
+            show_legend: self.show_legend,
+            show_closed: self.tasks.show_closed,
+            focus_only: self.tasks.focus_only,
+            zoom_root: self.tasks.zoom_root.clone(),
+            theme_mode: self.theme.mode,
+            split_pinned: self.split.pinned.is_some(),
+            toast_at: self.toast.as_ref().map(|t| t.created),
+            toast_level: self.toast.as_ref().map(|t| t.level),
+            completion_idx: self.capture.completion_idx,
+            completion_open: self.capture.show_completions,
+        }
+    }
+
+    fn emit_ui_sound(&mut self, before: SoundSnapshot, key_code: Option<KeyCode>) {
+        if self.should_quit {
+            return;
+        }
+        if let Some(kind) = self.pending_sound.take() {
+            self.sound.play(kind);
+            return;
+        }
+        if !self.sound.is_enabled() {
+            return;
+        }
+
+        let after = self.sound_snapshot();
+
+        // 1. Fresh toast feedback (save / complete / focus / create / undo / error).
+        if after.toast_at != before.toast_at {
+            match after.toast_level {
+                Some(ToastLevel::Ok) => {
+                    self.sound.play(SoundKind::Confirm);
+                    return;
+                }
+                Some(ToastLevel::Error | ToastLevel::Warn) => {
+                    self.sound.play(SoundKind::Back);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Esc unwinding any layer plays the soft downward detent.
+        if key_code == Some(KeyCode::Esc) && after != before {
+            self.sound.play(SoundKind::Back);
+            return;
+        }
+
+        // 3. While staying inside text-typing modes, stay quiet on normal character input
+        //    (only tick when cycling completion suggestions).
+        let typing_same_mode = before.input_mode_tag == after.input_mode_tag
+            && before.focus == after.focus
+            && (before.input_mode_tag != std::mem::discriminant(&InputMode::Normal)
+                || matches!(
+                    before.focus,
+                    Focus::InspectorFieldEdit | Focus::KbEditor | Focus::TaskDescEditor
+                ));
+        if typing_same_mode {
+            if after.completion_open
+                && (after.completion_idx != before.completion_idx
+                    || !before.completion_open)
+            {
+                self.sound.play(SoundKind::Tick);
+            }
+            return;
+        }
+
+        // 4. Mode / view / workspace / overlay / filter transitions -> warm Tap.
+        let mode_changed = after.workspace != before.workspace
+            || after.tasks_view != before.tasks_view
+            || after.kb_lens != before.kb_lens
+            || after.focus != before.focus
+            || after.input_mode_tag != before.input_mode_tag
+            || after.show_legend != before.show_legend
+            || after.show_closed != before.show_closed
+            || after.focus_only != before.focus_only
+            || after.zoom_root != before.zoom_root
+            || after.theme_mode != before.theme_mode
+            || after.split_pinned != before.split_pinned;
+        if mode_changed {
+            self.sound.play(SoundKind::Tap);
+            return;
+        }
+
+        // 5. Navigation / folding / dropdown browsing / cell stepping -> crisp Tick.
+        let nav_changed = after.selected_id != before.selected_id
+            || after.selected_kb_path != before.selected_kb_path
+            || after.cal_date != before.cal_date
+            || after.cal_agenda_idx != before.cal_agenda_idx
+            || after.board_col != before.board_col
+            || after.board_row != before.board_row
+            || after.history_idx != before.history_idx
+            || after.folded_count != before.folded_count
+            || after.field_idx != before.field_idx
+            || after.dropdown_selected != before.dropdown_selected
+            || after.tree_cell != before.tree_cell
+            || after.scope_idx != before.scope_idx
+            || after.connection_idx != before.connection_idx;
+        if nav_changed {
+            self.sound.play(SoundKind::Tick);
         }
     }
 
@@ -8128,6 +8329,9 @@ impl App {
                 if self.clear_active_filters() {
                     self.set_toast("Filters cleared", ToastLevel::Info);
                 }
+            }
+            HitTarget::ToggleSound => {
+                self.toggle_sound();
             }
             HitTarget::ToggleLegend => {
                 self.show_legend = !self.show_legend;
@@ -8705,8 +8909,9 @@ fn accept_editor_completion(state: &mut CaptureState) {
 }
 
 fn command_completions(prefix: &str) -> Vec<CompletionItem> {
-    const CMDS: [(&str, &str); 9] = [
+    const CMDS: [(&str, &str); 10] = [
         ("theme", "Toggle dark / light theme (or :theme dark|light)"),
+        ("sound", "Toggle tactile click sound (or :sound on|off)"),
         ("doctor", "Run Plane 1 + KB + Bridge health diagnostics"),
         ("index", "Rebuild KB SQLite FTS5 index"),
         ("reextract", "Re-extract local source PDFs & rebuild KB index"),
@@ -8788,6 +8993,38 @@ fn add_usize_signed(cur: usize, delta: i32) -> usize {
     } else {
         cur.saturating_add(delta as usize)
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct SoundSnapshot {
+    workspace: Workspace,
+    tasks_view: TasksView,
+    kb_lens: KbLens,
+    focus: Focus,
+    input_mode_tag: std::mem::Discriminant<InputMode>,
+    selected_id: Option<String>,
+    selected_kb_path: Option<String>,
+    cal_date: NaiveDate,
+    cal_agenda_idx: usize,
+    board_col: usize,
+    board_row: usize,
+    history_idx: usize,
+    folded_count: usize,
+    field_idx: usize,
+    dropdown_selected: Option<usize>,
+    tree_cell: TreeCell,
+    scope_idx: usize,
+    connection_idx: usize,
+    show_legend: bool,
+    show_closed: bool,
+    focus_only: bool,
+    zoom_root: Option<String>,
+    theme_mode: crate::tui::theme::ThemeMode,
+    split_pinned: bool,
+    toast_at: Option<Instant>,
+    toast_level: Option<ToastLevel>,
+    completion_idx: usize,
+    completion_open: bool,
 }
 
 #[cfg(test)]
