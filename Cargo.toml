@@ -2,6 +2,7 @@
 name = "bn"
 version = "2.0.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Hierarchical task manager and knowledge base — plain text, CLI-first, A+++ TUI."
 
 [[bin]]

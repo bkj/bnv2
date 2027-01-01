@@ -1,6 +1,8 @@
 # `bn` v2 TUI UX & Interaction Specification
 
-> **Status:** Implementation Blueprint for Wave 3 (`ratatui 0.29` + `crossterm 0.28`)  
+> **Historical Note:** This document is the original Wave 3 TUI design blueprint (captured before the arrow-only navigation, Tree Cell-Edit `c`, in-TUI Task Description editor, Sun–Sat continuous calendar, legend popup `l`/`L`, and normalized glyph/status refactors). The core layout and mental model still apply, while the current authoritative keybindings and visual vocabulary live in `README.md`, `bn legend`, and the live scrollable `?` Help overlay inside `bn tui`.
+
+> **Status:** Historical Blueprint for Wave 3 (`ratatui 0.29` + `crossterm 0.28`)  
 > **Scope:** Complete information architecture, visual design system, view layouts, inline Inspector editing, Plane 2 KB workspace, capture/command bar, responsive breakpoints, mouse model, conflict-free keybinding matrix, and Rust state/module architecture.
 
 ---
