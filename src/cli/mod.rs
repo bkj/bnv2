@@ -226,7 +226,8 @@ where
 /// Execute a parsed [`Cli`] command and return the exit code (`0` on success, `1` for non-clean `doctor`).
 pub fn execute(cli: Cli) -> Result<i32> {
     let env_home_set = std::env::var_os("BN_HOME").is_some_and(|v| !v.is_empty());
-    let explicit_home = cli.home.is_some() || env_home_set;
+    let home_from_cli = cli.home.is_some();
+    let explicit_home = home_from_cli || env_home_set;
     let home = match cli.home {
         Some(p) => expand_tilde_path(p),
         None => default_home(),
@@ -235,6 +236,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
     let ctx = Ctx {
         home,
         explicit_home,
+        home_from_cli,
         actor: cli.actor,
         json: cli.json,
         show_ids: cli.ids,

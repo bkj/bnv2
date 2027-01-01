@@ -1470,6 +1470,114 @@ impl Vault {
         self.get_entry(&clean)
     }
 
+    /// Validated, optimistically-checked full-file replacement for external `$EDITOR` workflows.
+    ///
+    /// Validates frontmatter (`parse_source` / `parse_doc`) before acquiring the lock or touching
+    /// disk. Under `.git/bn.lock`, settles unrelated hand edits, verifies that the live file did
+    /// not concurrently diverge from `expected_raw` (auto-merging non-overlapping frontmatter vs.
+    /// body edits and returning [`BnError::Conflict`] on overlapping changes), writes atomically,
+    /// commits with `Bn-Plane: kb`, and syncs `.cache/kb.sqlite`.
+    pub fn replace_entry_file_checked(
+        &mut self,
+        rel_path: &str,
+        expected_raw: Option<&str>,
+        new_raw: &str,
+    ) -> Result<KbEntry> {
+        let clean = validate_kb_rel_path(rel_path)?;
+        if is_source_files_path(&clean) {
+            return Err(BnError::invalid(
+                "cannot edit binary files inside kb/sources/files/",
+            ));
+        }
+
+        let normalized_new = new_raw.replace("\r\n", "\n").replace('\r', "\n");
+        let is_source = is_source_rel_path(&clean);
+
+        // Validate frontmatter up front before acquiring lock or touching disk.
+        let validate_entry = |content: &str, updated_ts: &str| -> Result<String> {
+            if is_source {
+                frontmatter::parse_source(content, &clean, updated_ts).map(|s| s.title)
+            } else {
+                frontmatter::parse_doc(content, &clean, updated_ts).map(|d| d.title)
+            }
+        };
+        let _ = validate_entry(&normalized_new, "")?;
+
+        let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
+        let abs = self.abs_path(&clean)?;
+        if !abs.is_file() {
+            return Err(BnError::not_found(format!("KB entry not found: {clean}")));
+        }
+
+        let current_raw = fs::read_to_string(&abs)?;
+        let normalized_current = current_raw.replace("\r\n", "\n").replace('\r', "\n");
+
+        let final_content = if let Some(exp) = expected_raw {
+            let normalized_exp = exp.replace("\r\n", "\n").replace('\r', "\n");
+            if normalized_current == normalized_exp {
+                normalized_new
+            } else {
+                let (cur_top, cur_body) = frontmatter::split(&normalized_current);
+                let (exp_top, exp_body) = frontmatter::split(&normalized_exp);
+                let (new_top, new_body) = frontmatter::split(&normalized_new);
+
+                if new_top == exp_top && cur_body == exp_body {
+                    // User edited body only; external writer edited frontmatter only.
+                    let mut merged = String::with_capacity(cur_top.len() + new_body.len() + 2);
+                    merged.push_str(cur_top);
+                    if !cur_top.is_empty() && !cur_top.ends_with('\n') && !new_body.starts_with('\n')
+                    {
+                        merged.push('\n');
+                    }
+                    merged.push_str(new_body);
+                    merged
+                } else if new_body == exp_body && cur_top == exp_top {
+                    // User edited frontmatter only; external writer edited body only.
+                    let mut merged = String::with_capacity(new_top.len() + cur_body.len() + 2);
+                    merged.push_str(new_top);
+                    if !new_top.is_empty() && !new_top.ends_with('\n') && !cur_body.starts_with('\n')
+                    {
+                        merged.push('\n');
+                    }
+                    merged.push_str(cur_body);
+                    merged
+                } else if normalized_current == normalized_new {
+                    normalized_new
+                } else {
+                    return Err(BnError::conflict(format!(
+                        "“{clean}” was modified on disk by another writer while editing; resolve against the preserved draft"
+                    )));
+                }
+            }
+        } else {
+            normalized_new
+        };
+
+        let meta = fs::metadata(&abs)?;
+        let updated_ts = updated_from_meta(&meta);
+        let title = validate_entry(&final_content, &updated_ts)?;
+
+        if final_content != current_raw {
+            atomic_write(&abs, final_content.as_bytes())?;
+            let mut commit_files = BTreeMap::new();
+            commit_files.insert(
+                format!("kb/{clean}"),
+                FileContent::Bytes(final_content.into_bytes()),
+            );
+            if let Err(err) =
+                self.commit_kb_changes(&commit_files, &format!("Edited KB entry: {title}"))
+            {
+                let _ = atomic_write(&abs, current_raw.as_bytes());
+                return Err(err);
+            }
+        }
+
+        drop(_lock);
+        self.sync_index()?;
+        self.get_entry(&clean)
+    }
+
     /// Commit an externally-edited KB Markdown file under `.git/bn.lock` and sync the index.
     pub fn commit_external_edit(
         &mut self,

@@ -1,6 +1,7 @@
 //! Plane 2 (`bn kb ...`) Knowledge Base CLI command definitions and execution handlers.
 
 use std::fs;
+use std::io::Write;
 
 use clap::{Args, Subcommand};
 
@@ -12,7 +13,7 @@ use crate::kb::fetch::UreqClient;
 use crate::kb::model::{
     DocStatus, KbEntry, ReadingStatus, normalize_topic, topic_matches_scope,
 };
-use crate::kb::vault::{KbFilter, OpenTarget, Vault};
+use crate::kb::vault::{DocMetaPatch, KbFilter, OpenTarget, Vault};
 use crate::tasks::notebook::default_actor;
 
 pub const KB_AFTER_HELP: &str = "\
@@ -62,7 +63,7 @@ pub enum KbCommand {
     Tag(KbTagArgs),
     /// Move/rename a KB entry, rewriting [[wikilinks]] and Plane 1 task refs atomically
     Mv(KbMvArgs),
-    /// Delete a KB Markdown entry (preserves raw files in kb/sources/files/)
+    /// Delete a KB Markdown entry (also removes unshared managed files unless --keep-file)
     Rm(KbRmArgs),
     /// Sync or rebuild the SQLite FTS5 search & link index
     Index(KbIndexArgs),
@@ -146,10 +147,10 @@ pub struct KbLsArgs {
     /// Optional scope prefix to filter by (e.g. scify)
     pub scope: Option<String>,
     /// Show only external sources
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["notes", "scopes"])]
     pub sources: bool,
     /// Show only Markdown notes/docs (exclude sources)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["sources", "scopes"])]
     pub notes: bool,
     /// Show only live work docs (todo, active, waiting)
     #[arg(long)]
@@ -170,7 +171,7 @@ pub struct KbLsArgs {
     #[arg(long)]
     pub unfiled: bool,
     /// List hierarchical scopes summary instead of entries
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["sources", "notes"])]
     pub scopes: bool,
 }
 
@@ -188,7 +189,7 @@ pub struct KbSearchArgs {
     /// Search only your notes & metadata (exclude extracted source full text)
     #[arg(long = "mine", alias = "no-full-text")]
     pub mine: bool,
-    /// Maximum number of results
+    /// Maximum number of results (0 = all matches)
     #[arg(short = 'n', long, default_value_t = 20, value_name = "N")]
     pub limit: usize,
 }
@@ -242,13 +243,13 @@ pub struct KbTagArgs {
     #[arg(allow_hyphen_values = true)]
     pub tokens: Vec<String>,
     /// Add topic (repeatable)
-    #[arg(long = "add-topic", value_name = "TOPIC")]
+    #[arg(long = "add-topic", alias = "topic", value_name = "TOPIC")]
     pub add_topic: Vec<String>,
     /// Remove topic (repeatable)
     #[arg(long = "rm-topic", value_name = "TOPIC")]
     pub rm_topic: Vec<String>,
     /// Add tag (repeatable)
-    #[arg(long = "add-tag", value_name = "TAG")]
+    #[arg(long = "add-tag", alias = "tag", value_name = "TAG")]
     pub add_tag: Vec<String>,
     /// Remove tag (repeatable)
     #[arg(long = "rm-tag", value_name = "TAG")]
@@ -267,6 +268,9 @@ pub struct KbMvArgs {
 pub struct KbRmArgs {
     /// KB path, slug, scope, or title to delete
     pub reference: String,
+    /// Keep the raw managed file in kb/sources/files/ instead of deleting it
+    #[arg(long = "keep-file")]
+    pub keep_file: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -324,8 +328,10 @@ pub fn cmd_kb_add(ctx: &Ctx, args: &KbAddArgs) -> Result<i32> {
     )?;
 
     if args.open && !ctx.json {
-        let target = vault.open_target(&outcome.source.path, true)?;
+        let target = vault.open_target(&outcome.source.path, false)?;
         let (_, target_str) = open_target_parts(&target);
+        render::validate_open_target(&target_str)?;
+        let _ = vault.open_target(&outcome.source.path, true)?;
         render::open_natively(&target_str)?;
     }
 
@@ -358,15 +364,22 @@ pub fn cmd_kb_note(ctx: &Ctx, args: &KbNoteArgs) -> Result<i32> {
         ));
     }
     let mut vault = open_vault(ctx)?;
-    let status = match args.status.as_deref() {
-        Some(s) => Some(DocStatus::parse(s)?),
+    let status_patch: Option<Option<DocStatus>> = match args.status.as_deref() {
+        Some(raw) => {
+            let lowered = raw.trim().to_ascii_lowercase();
+            match lowered.as_str() {
+                "" | "none" | "clear" | "null" => Some(None),
+                _ => Some(Some(DocStatus::parse(raw)?)),
+            }
+        }
         None => None,
     };
+    let initial_status = status_patch.flatten();
 
     let (mut doc, created) = vault.open_or_create_note(
         &args.path_or_title,
         args.scope.as_deref(),
-        status,
+        initial_status,
         args.kind.as_deref(),
         args.repo.as_deref(),
         &args.topics,
@@ -374,18 +387,37 @@ pub fn cmd_kb_note(ctx: &Ctx, args: &KbNoteArgs) -> Result<i32> {
         args.body.as_deref(),
     )?;
 
-    if args.edit {
-        let abs = vault.abs_path(&doc.path)?;
-        let before = fs::read(&abs)?;
-        render::spawn_editor(&abs)?;
-        let after = fs::read(&abs)?;
-        if after != before {
-            vault.commit_external_edit(&doc.path, &doc.title)?;
-        } else {
-            vault.sync_index()?;
+    if !created {
+        if args.body.is_some() {
+            return Err(BnError::conflict(format!(
+                "note “{}” already exists; refusing to overwrite existing prose with `--body` (use `bn kb edit` to modify it)",
+                doc.path
+            )));
         }
-        if let KbEntry::Doc(reloaded) = vault.get_entry(&doc.path)? {
-            doc = reloaded;
+        let has_meta_updates = status_patch.is_some()
+            || args.kind.is_some()
+            || args.repo.is_some()
+            || !args.topics.is_empty()
+            || !args.tags.is_empty();
+        if has_meta_updates {
+            doc = vault.update_doc_meta(
+                &doc.path,
+                DocMetaPatch {
+                    status: status_patch,
+                    kind: args.kind.as_ref().map(|k| Some(k.clone())),
+                    repo: args.repo.as_ref().map(|r| Some(r.clone())),
+                    add_topics: args.topics.clone(),
+                    add_tags: args.tags.clone(),
+                    ..DocMetaPatch::default()
+                },
+            )?;
+        }
+    }
+
+    if args.edit {
+        let (reloaded, _) = edit_kb_entry_via_tempfile(&mut vault, &doc.path)?;
+        if let KbEntry::Doc(d) = reloaded {
+            doc = d;
         }
     }
 
@@ -409,7 +441,7 @@ pub fn cmd_kb_note(ctx: &Ctx, args: &KbNoteArgs) -> Result<i32> {
 
 pub fn cmd_kb_open(ctx: &Ctx, args: &KbOpenArgs) -> Result<i32> {
     let mut vault = open_vault(ctx)?;
-    let target = vault.open_target(&args.reference, !args.no_mark)?;
+    let target = vault.open_target(&args.reference, false)?;
     let (kind, target_str) = open_target_parts(&target);
 
     if ctx.json {
@@ -418,6 +450,11 @@ pub fn cmd_kb_open(ctx: &Ctx, args: &KbOpenArgs) -> Result<i32> {
             "target": target_str,
         }))?;
     } else {
+        render::validate_open_target(&target_str)?;
+        let mark_reading = !args.no_mark && !ctx.json;
+        if mark_reading {
+            let _ = vault.open_target(&args.reference, true)?;
+        }
         render::open_natively(&target_str)?;
         println!("Opened {target_str}");
     }
@@ -433,43 +470,51 @@ pub fn cmd_kb_edit(ctx: &Ctx, args: &KbEditArgs) -> Result<i32> {
     let mut vault = open_vault(ctx)?;
     let entry = vault.resolve(&args.reference)?;
     let rel_path = entry.path().to_string();
-    let title = entry.title().to_string();
-    let abs = vault.abs_path(&rel_path)?;
 
-    let before = fs::read(&abs)?;
-    render::spawn_editor(&abs)?;
-    let after = fs::read(&abs)?;
-
-    let modified = after != before;
-    let rev = if modified {
-        vault.commit_external_edit(&rel_path, &title)?
+    let (updated, modified) = edit_kb_entry_via_tempfile(&mut vault, &rel_path)?;
+    let st = Style::stdout();
+    let msg = if modified {
+        "Saved changes to"
     } else {
-        vault.sync_index()?;
-        None
+        "No changes to"
+    };
+    println!(
+        "{} {msg} {}  {}",
+        st.green("✓"),
+        st.bold(updated.title()),
+        st.dim(updated.path())
+    );
+    Ok(0)
+}
+
+fn edit_kb_entry_via_tempfile(vault: &mut Vault, rel_path: &str) -> Result<(KbEntry, bool)> {
+    let abs = vault.abs_path(rel_path)?;
+    let original_raw = fs::read_to_string(&abs)?;
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix("bn-kb-edit-")
+        .suffix(".md")
+        .tempfile()?;
+    tmp.write_all(original_raw.as_bytes())?;
+    tmp.flush()?;
+    let tmp_path = tmp.path().to_path_buf();
+
+    render::spawn_editor(&tmp_path)?;
+    let edited_raw = match fs::read_to_string(&tmp_path) {
+        Ok(s) => s,
+        Err(err) => return Err(render::with_preserved_draft(err.into(), tmp)),
     };
 
-    let updated = vault.get_entry(&rel_path)?;
-    if ctx.json {
-        render::print_json(&serde_json::json!({
-            "entry": updated,
-            "modified": modified,
-            "rev": rev,
-        }))?;
-    } else {
-        let st = Style::stdout();
-        let msg = if modified {
-            "Saved changes to"
-        } else {
-            "No changes to"
-        };
-        println!(
-            "{} {msg} {}  {}",
-            st.green("✓"),
-            st.bold(updated.title()),
-            st.dim(updated.path())
-        );
+    if edited_raw == original_raw {
+        vault.sync_index()?;
+        let entry = vault.get_entry(rel_path)?;
+        return Ok((entry, false));
     }
-    Ok(0)
+
+    match vault.replace_entry_file_checked(rel_path, Some(&original_raw), &edited_raw) {
+        Ok(updated) => Ok((updated, true)),
+        Err(err) => Err(render::with_preserved_draft(err, tmp)),
+    }
 }
 
 pub fn cmd_kb_ls(ctx: &Ctx, args: &KbLsArgs) -> Result<i32> {
@@ -544,19 +589,24 @@ pub fn cmd_kb_search(ctx: &Ctx, args: &KbSearchArgs) -> Result<i32> {
     };
 
     let include_full_text = !args.mine;
+    let effective_limit = if args.limit == 0 {
+        usize::MAX
+    } else {
+        args.limit
+    };
     let hits = vault.search(
         &query,
         args.scope.as_deref(),
         entry_type.as_deref(),
         include_full_text,
-        args.limit,
+        effective_limit,
     )?;
 
     if ctx.json {
         render::print_json(&hits)?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_kb_search(&hits, &st));
+        print!("{}", render::render_kb_search(&hits, ctx.show_ids, &st));
     }
     Ok(0)
 }
@@ -706,7 +756,7 @@ pub fn cmd_kb_status(ctx: &Ctx, args: &KbStatusArgs) -> Result<i32> {
 pub fn cmd_kb_tag(ctx: &Ctx, args: &KbTagArgs) -> Result<i32> {
     let mut vault = open_vault(ctx)?;
     let (mut add_topics, mut rm_topics, mut add_tags, mut rm_tags) =
-        parse_tag_tokens(&args.tokens);
+        parse_tag_tokens(&args.tokens)?;
 
     add_topics.extend(args.add_topic.iter().cloned());
     rm_topics.extend(args.rm_topic.iter().cloned());
@@ -787,7 +837,7 @@ pub fn cmd_kb_mv(ctx: &Ctx, args: &KbMvArgs) -> Result<i32> {
 
 pub fn cmd_kb_rm(ctx: &Ctx, args: &KbRmArgs) -> Result<i32> {
     let mut vault = open_vault(ctx)?;
-    let deleted = vault.delete_entry(&args.reference)?;
+    let deleted = vault.delete_entry_with_options(&args.reference, args.keep_file)?;
 
     if ctx.json {
         render::print_json(&serde_json::json!({ "deleted": deleted }))?;
@@ -834,46 +884,103 @@ pub fn cmd_kb_index(ctx: &Ctx, args: &KbIndexArgs) -> Result<i32> {
 // Helpers
 // ============================================================================
 
-/// Parse positional `bn kb tag` tokens into `(add_topics, rm_topics, add_tags, rm_tags)`.
+/// Parse positional `bn kb tag` tokens (and any named `--add-tag` / `--rm-tag` /
+/// `--add-topic` / `--rm-topic` flags placed after shorthand tokens) into
+/// `(add_topics, rm_topics, add_tags, rm_tags)`. Unknown `--*` flags return an error.
 pub fn parse_tag_tokens(
     tokens: &[String],
-) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> {
     let mut add_topics = Vec::new();
     let mut rm_topics = Vec::new();
     let mut add_tags = Vec::new();
     let mut rm_tags = Vec::new();
 
-    for raw in tokens {
-        let t = raw.trim();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].trim();
+        i += 1;
         if t.is_empty() {
             continue;
         }
+        if t.starts_with("--") {
+            let (flag, inline_val) = match t.split_once('=') {
+                Some((f, v)) => (f, Some(v.trim())),
+                None => (t, None),
+            };
+            let take_val = |flag: &str, inline: Option<&str>, idx: &mut usize| -> Result<String> {
+                let raw = match inline {
+                    Some(v) => v,
+                    None => {
+                        let next = tokens.get(*idx).map(|s| s.trim()).unwrap_or("");
+                        if next.is_empty() || next.starts_with("--") {
+                            return Err(BnError::invalid(format!(
+                                "flag `{flag}` requires a value"
+                            )));
+                        }
+                        *idx += 1;
+                        next
+                    }
+                };
+                if raw.is_empty() {
+                    return Err(BnError::invalid(format!("flag `{flag}` requires a value")));
+                }
+                Ok(raw.to_string())
+            };
+            match flag {
+                "--add-topic" | "--topic" => {
+                    add_topics.push(take_val(flag, inline_val, &mut i)?);
+                }
+                "--rm-topic" => {
+                    rm_topics.push(take_val(flag, inline_val, &mut i)?);
+                }
+                "--add-tag" | "--tag" => {
+                    let v = take_val(flag, inline_val, &mut i)?;
+                    add_tags.push(v.trim_start_matches('#').to_string());
+                }
+                "--rm-tag" => {
+                    let v = take_val(flag, inline_val, &mut i)?;
+                    rm_tags.push(v.trim_start_matches('#').to_string());
+                }
+                other => {
+                    return Err(BnError::invalid(format!(
+                        "unknown flag `{other}` for `bn kb tag`"
+                    )));
+                }
+            }
+            continue;
+        }
+
         if let Some(rest) = t.strip_prefix("-#") {
-            if !rest.is_empty() {
-                rm_tags.push(rest.to_string());
+            if rest.is_empty() {
+                return Err(BnError::invalid("empty tag name after `-#`"));
             }
+            rm_tags.push(rest.to_string());
         } else if let Some(rest) = t.strip_prefix("+#") {
-            if !rest.is_empty() {
-                add_tags.push(rest.to_string());
+            if rest.is_empty() {
+                return Err(BnError::invalid("empty tag name after `+#`"));
             }
+            add_tags.push(rest.to_string());
         } else if let Some(rest) = t.strip_prefix('#') {
-            if !rest.is_empty() {
-                add_tags.push(rest.to_string());
+            if rest.is_empty() {
+                return Err(BnError::invalid("empty tag name after `#`"));
             }
+            add_tags.push(rest.to_string());
         } else if let Some(rest) = t.strip_prefix('-') {
-            if !rest.is_empty() {
-                rm_topics.push(rest.to_string());
+            if rest.is_empty() {
+                return Err(BnError::invalid("empty topic name after `-`"));
             }
+            rm_topics.push(rest.to_string());
         } else if let Some(rest) = t.strip_prefix('+') {
-            if !rest.is_empty() {
-                add_topics.push(rest.to_string());
+            if rest.is_empty() {
+                return Err(BnError::invalid("empty topic name after `+`"));
             }
+            add_topics.push(rest.to_string());
         } else {
             add_topics.push(t.to_string());
         }
     }
 
-    (add_topics, rm_topics, add_tags, rm_tags)
+    Ok((add_topics, rm_topics, add_tags, rm_tags))
 }
 
 fn open_target_parts(target: &OpenTarget) -> (&'static str, String) {
@@ -894,6 +1001,7 @@ mod tests {
         Ctx {
             home: dir.to_path_buf(),
             explicit_home: true,
+            home_from_cli: true,
             actor: Some("tester".into()),
             json: false,
             show_ids: false,
@@ -909,12 +1017,23 @@ mod tests {
             "#ml".into(),
             "+#evals".into(),
             "-#legacy".into(),
+            "--add-tag".into(),
+            "design".into(),
+            "--rm-tag=stale".into(),
+            "--add-topic".into(),
+            "ai/agents".into(),
+            "--rm-topic=dropped".into(),
         ];
-        let (at, rt, ag, rg) = parse_tag_tokens(&tokens);
-        assert_eq!(at, vec!["scify/legibility", "bare/topic"]);
-        assert_eq!(rt, vec!["old/topic"]);
-        assert_eq!(ag, vec!["ml", "evals"]);
-        assert_eq!(rg, vec!["legacy"]);
+        let (at, rt, ag, rg) = parse_tag_tokens(&tokens).unwrap();
+        assert_eq!(at, vec!["scify/legibility", "bare/topic", "ai/agents"]);
+        assert_eq!(rt, vec!["old/topic", "dropped"]);
+        assert_eq!(ag, vec!["ml", "evals", "design"]);
+        assert_eq!(rg, vec!["legacy", "stale"]);
+
+        assert!(parse_tag_tokens(&["--bogus".into(), "foo".into()]).is_err());
+        assert!(parse_tag_tokens(&["--add-tag".into()]).is_err());
+        assert!(parse_tag_tokens(&["--add-tag".into(), "--rm-tag".into()]).is_err());
+        assert!(parse_tag_tokens(&["-".into()]).is_err());
     }
 
     #[test]

@@ -9,6 +9,8 @@
 //!   synthetic extracted full text, a web article, and an X/Twitter post) connected by
 //!   `[[wikilinks]]`.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 use chrono::{Duration, Local};
@@ -18,8 +20,12 @@ use crate::error::Result;
 use crate::kb::fetch::FetchedSource;
 use crate::kb::model::{DocStatus, ReadingStatus, SourceKind};
 use crate::kb::vault::SourceMetaPatch;
+use crate::tasks::history::FileContent;
 use crate::tasks::model::{Priority, State};
 use crate::tasks::notebook::AddParams;
+
+/// Marker file written in demo notebook roots so `bn demo --force` only overwrites demo homes.
+pub const DEMO_MARKER: &str = ".bn-demo";
 
 fn sv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -28,6 +34,7 @@ fn sv(items: &[&str]) -> Vec<String> {
 /// Populate a fresh demo notebook at `home` (fails if `home` already contains a notebook).
 pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Bridge> {
     let mut bridge = Bridge::create(home.as_ref(), actor)?;
+    write_demo_marker(&bridge)?;
     let today = Local::now().date_naive();
     let fmt = |offset: i64| (today + Duration::days(offset)).format("%Y-%m-%d").to_string();
 
@@ -535,6 +542,33 @@ pub fn create_demo(home: impl AsRef<Path>, actor: Option<String>) -> Result<Brid
     Ok(bridge)
 }
 
+fn write_demo_marker(bridge: &Bridge) -> Result<()> {
+    let home = bridge.notebook().home();
+    let gitignore_path = home.join(".gitignore");
+    let existing = fs::read_to_string(&gitignore_path).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == DEMO_MARKER) {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(DEMO_MARKER);
+        updated.push('\n');
+        fs::write(&gitignore_path, updated.as_bytes())?;
+        let mut files = BTreeMap::new();
+        files.insert(".gitignore".to_string(), FileContent::Path(gitignore_path));
+        bridge.notebook().history().commit(
+            "Marked demo notebook",
+            bridge.notebook().actor(),
+            "init",
+            "tasks",
+            None,
+            &files,
+        )?;
+    }
+    fs::write(home.join(DEMO_MARKER), b"bn-demo\n")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +648,14 @@ mod tests {
         assert!(
             report.is_clean(),
             "demo notebook should pass doctor cleanly: {report:?}"
+        );
+        assert!(
+            tmp.path().join(DEMO_MARKER).is_file(),
+            "demo notebook should contain {DEMO_MARKER} marker"
+        );
+        assert!(
+            bridge.notebook().history().pending().unwrap().is_empty(),
+            "demo notebook git working tree should be completely clean"
         );
     }
 }

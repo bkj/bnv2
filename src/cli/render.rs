@@ -122,6 +122,13 @@ impl Style {
         }
     }
 
+    pub fn bold_named(&self, color: Option<&str>, text: &str) -> String {
+        match color {
+            Some("slate") => self.wrap("1;90", text),
+            other => self.bold(&self.named(other, text)),
+        }
+    }
+
     pub fn state_mark(&self, state: State, mark: &str) -> String {
         if mark == "⊘" {
             return self.bold_red(mark);
@@ -258,7 +265,7 @@ fn terminal_width() -> usize {
 }
 
 fn layout_width() -> usize {
-    terminal_width().clamp(72, 118)
+    terminal_width().clamp(72, 120)
 }
 
 fn left_pad_display(s: &str, width: usize) -> String {
@@ -377,8 +384,22 @@ impl RowColumns {
         // Clamp auxiliary columns so titles always have generous breathing room.
         path_w = path_w.min(18);
         tags_w = tags_w.min(16);
-        when_mod_w = when_mod_w.min(12);
-        when_date_w = when_date_w.min(12);
+        let when_mod_max = if line_width >= 100 {
+            22
+        } else if line_width >= 80 {
+            18
+        } else {
+            12
+        };
+        let when_date_max = if line_width >= 100 {
+            22
+        } else if line_width >= 80 {
+            15
+        } else {
+            12
+        };
+        when_mod_w = when_mod_w.min(when_mod_max);
+        when_date_w = when_date_w.min(when_date_max);
 
         if line_width < 88 {
             tags_w = 0;
@@ -450,7 +471,7 @@ impl RowColumns {
             (String::new(), 0usize)
         } else {
             let styled = if has_custom_type_mark {
-                style.bold(&style.named(snap.color(item).as_deref(), &mark_raw))
+                style.bold_named(snap.color(item).as_deref(), &mark_raw)
             } else {
                 style.state_mark(state, &mark_raw)
             };
@@ -474,7 +495,7 @@ impl RowColumns {
         let title_styled = if state.is_closed() {
             style.dim(&title_plain)
         } else if mark_raw.is_empty() && snap.is_place(item) {
-            style.bold(&style.named(snap.color(item).as_deref(), &title_plain))
+            style.bold_named(snap.color(item).as_deref(), &title_plain)
         } else {
             title_plain
         };
@@ -737,16 +758,31 @@ pub fn render_tree(
         );
     }
 
-    collect_tree_rows(
-        snap,
-        &top_children,
-        include_closed,
-        max_depth,
-        0,
-        "",
-        root.is_some(),
-        &mut collected,
-    );
+    if root.is_some() {
+        if max_depth.is_none_or(|limit| limit > 0) {
+            collect_tree_rows(
+                snap,
+                &top_children,
+                include_closed,
+                max_depth,
+                1,
+                "",
+                true,
+                &mut collected,
+            );
+        }
+    } else {
+        collect_tree_rows(
+            snap,
+            &top_children,
+            include_closed,
+            max_depth,
+            0,
+            "",
+            false,
+            &mut collected,
+        );
+    }
 
     let all_items: Vec<&Item> = collected.iter().map(|(_, _, _, it)| *it).collect();
     let cols = RowColumns::measure(snap, &all_items, false, show_ids);
@@ -1073,7 +1109,7 @@ pub fn render_calendar(
         }
     }
     parent_w = parent_w.min(18);
-    time_span_w = time_span_w.min(16);
+    time_span_w = time_span_w.min(if line_width >= 100 { 22 } else { 16 });
     if line_width < 76 {
         parent_w = 0;
     }
@@ -1125,7 +1161,7 @@ pub fn render_calendar(
                 (String::new(), 0usize)
             } else {
                 let styled = if has_custom_type_mark {
-                    style.bold(&style.named(snap.color(item).as_deref(), &mark_raw))
+                    style.bold_named(snap.color(item).as_deref(), &mark_raw)
                 } else {
                     style.state_mark(st, &mark_raw)
                 };
@@ -1461,26 +1497,37 @@ pub fn render_item_detail(
 }
 
 /// Render git audit log with plane badges (`tasks` / `kb`).
-pub fn render_history(commits: &[Commit], style: &Style) -> String {
+pub fn render_history(commits: &[Commit], show_ids: bool, style: &Style) -> String {
     if commits.is_empty() {
         return format!("{}\n", style.dim("No history commits found."));
     }
     let mut out = String::new();
     for c in commits {
-        let short = &c.rev[..7.min(c.rev.len())];
+        let rev_disp = if show_ids {
+            c.rev.as_str()
+        } else {
+            &c.rev[..7.min(c.rev.len())]
+        };
         let plane_badge = match c.plane.as_str() {
             "tasks" => style.cyan("tasks"),
             "kb" => style.magenta("kb   "),
             other => style.dim(&pad_display(other, 5)),
         };
+        let paths_tail = if show_ids && !c.paths.is_empty() {
+            let keys: Vec<&str> = c.paths.keys().map(String::as_str).collect();
+            format!("  {}", style.dim(&format!("[{}]", keys.join(", "))))
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "{}  {}  {}  {}  {}",
-            style.yellow(short),
+            "{}  {}  {}  {}  {}{}",
+            style.yellow(rev_disp),
             plane_badge,
             style.dim(&short_timestamp(&c.at)),
             style.dim(&pad_display(&c.actor, 10)),
-            c.summary
+            c.summary,
+            paths_tail
         );
     }
     out
@@ -1752,7 +1799,7 @@ pub fn render_legend(
     );
     let swatches: Vec<String> = COLORS
         .iter()
-        .map(|c| style.bold(&style.named(Some(c), c)))
+        .map(|c| style.bold_named(Some(c), c))
         .collect();
     let _ = writeln!(out, "  {}  {}", style.dim("Area colors:"), swatches.join("  "));
     let _ = writeln!(
@@ -2177,7 +2224,7 @@ pub fn render_kb_scopes(scopes: &[ScopeSummary], style: &Style) -> String {
 }
 
 /// Render KB full-text search results (`bn kb search`).
-pub fn render_kb_search(hits: &[SearchHit], style: &Style) -> String {
+pub fn render_kb_search(hits: &[SearchHit], show_ids: bool, style: &Style) -> String {
     if hits.is_empty() {
         return format!("{}\n", style.dim("No search matches."));
     }
@@ -2210,26 +2257,39 @@ pub fn render_kb_search(hits: &[SearchHit], style: &Style) -> String {
         };
 
         let ft_plain = if hit.matched_full_text { " [full-text]" } else { "" };
-        let left_w = 3 + 2 + BADGE_W + 2;
-        let title_budget = line_width
-            .saturating_sub(left_w + ft_plain.width() + path_w + 2)
-            .max(16);
-        let title_plain = truncate_display(&hit.title, title_budget);
-        let gap = line_width
-            .saturating_sub(left_w + title_plain.width() + ft_plain.width() + path_w)
-            .max(2);
-        let path_aligned = left_pad_display(&truncate_display(&hit.path, path_w), path_w);
+        if show_ids {
+            let id_tail = format!("{}  [{}]", hit.path, hit.slug);
+            let _ = writeln!(
+                out,
+                "{}  {}  {}{}  {}",
+                style.dim(&rank),
+                kind_badge,
+                style.bold(&hit.title),
+                style.dim(ft_plain),
+                style.dim(&id_tail)
+            );
+        } else {
+            let left_w = 3 + 2 + BADGE_W + 2;
+            let title_budget = line_width
+                .saturating_sub(left_w + ft_plain.width() + path_w + 2)
+                .max(16);
+            let title_plain = truncate_display(&hit.title, title_budget);
+            let gap = line_width
+                .saturating_sub(left_w + title_plain.width() + ft_plain.width() + path_w)
+                .max(2);
+            let path_aligned = left_pad_display(&truncate_display(&hit.path, path_w), path_w);
 
-        let _ = writeln!(
-            out,
-            "{}  {}  {}{}{}{}",
-            style.dim(&rank),
-            kind_badge,
-            style.bold(&title_plain),
-            style.dim(ft_plain),
-            " ".repeat(gap),
-            style.dim(&path_aligned)
-        );
+            let _ = writeln!(
+                out,
+                "{}  {}  {}{}{}{}",
+                style.dim(&rank),
+                kind_badge,
+                style.bold(&title_plain),
+                style.dim(ft_plain),
+                " ".repeat(gap),
+                style.dim(&path_aligned)
+            );
+        }
         if !hit.snippet.trim().is_empty() {
             let clean_snip = hit.snippet.replace(['\r', '\n'], " ");
             let snip_trunc = truncate_display(clean_snip.trim(), line_width.saturating_sub(5));
@@ -2438,6 +2498,26 @@ fn short_timestamp(ts: &str) -> String {
     }
 }
 
+fn looks_like_uri_scheme(s: &str) -> Option<&str> {
+    let (scheme, rest) = s.split_once(':')?;
+    if scheme.is_empty() {
+        return None;
+    }
+    let bytes = scheme.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    // Allow Windows drive letters like `C:\...` or `C:/...`.
+    if scheme.len() == 1 && (rest.starts_with('\\') || rest.starts_with('/')) {
+        return None;
+    }
+    Some(scheme)
+}
+
 /// Validate a target string before handing it to the OS native opener.
 pub fn validate_open_target(target: &str) -> Result<String> {
     let trimmed = target.trim();
@@ -2454,6 +2534,16 @@ pub fn validate_open_target(target: &str) -> Result<String> {
         if !low.starts_with("http://") && !low.starts_with("https://") {
             return Err(BnError::invalid(format!(
                 "refusing to open non-HTTP(S) URL “{trimmed}”"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(scheme) = looks_like_uri_scheme(trimmed) {
+        let low = scheme.to_ascii_lowercase();
+        let always_unsafe = matches!(low.as_str(), "file" | "javascript" | "data" | "mailto");
+        if always_unsafe || !Path::new(trimmed).exists() {
+            return Err(BnError::invalid(format!(
+                "refusing to open non-HTTP(S) URI “{trimmed}”"
             )));
         }
     }
@@ -2499,21 +2589,115 @@ pub fn open_natively(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Split an editor command string into executable + arguments with POSIX quote & escape awareness.
+pub fn split_command_words(cmd: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push(ch);
+                        }
+                    } else {
+                        return Err(BnError::invalid(format!(
+                            "unterminated escape in editor command `{cmd}`"
+                        )));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        in_token = true;
+                    } else {
+                        return Err(BnError::invalid(format!(
+                            "trailing backslash in editor command `{cmd}`"
+                        )));
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        words.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return Err(BnError::invalid(format!(
+            "unterminated quote in editor command `{cmd}`"
+        )));
+    }
+    if in_token {
+        words.push(cur);
+    }
+    if words.is_empty() {
+        return Err(BnError::invalid("editor command is empty"));
+    }
+    Ok(words)
+}
+
 /// Spawn `$VISUAL`, else `$EDITOR`, else `vi` on `path` and wait until it exits.
+///
+/// Refuses to launch the fallback interactive `vi` when stdin/stdout is not a terminal
+/// (explicit `$VISUAL`/`$EDITOR` values are allowed for scripted wrappers and test harnesses).
 pub fn spawn_editor(path: &Path) -> Result<()> {
-    let editor = std::env::var("VISUAL")
+    let explicit_editor = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             std::env::var("EDITOR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "vi".to_string());
+        });
 
-    let mut parts = editor.split_whitespace();
-    let prog = parts.next().unwrap_or("vi");
-    let extra_args: Vec<&str> = parts.collect();
+    let editor = match explicit_editor {
+        Some(cmd) => cmd,
+        None => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(BnError::invalid(
+                    "cannot launch default interactive editor `vi` without a terminal; set $VISUAL or $EDITOR",
+                ));
+            }
+            "vi".to_string()
+        }
+    };
+
+    let words = split_command_words(&editor)?;
+    let prog = &words[0];
+    let extra_args = &words[1..];
 
     let status = Command::new(prog)
         .args(extra_args)
@@ -2526,6 +2710,45 @@ pub fn spawn_editor(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Preserve an unsaved editor temp file on failure (with private permissions on Unix) and
+/// annotate `err` with the recovery path while keeping the original [`BnError`] variant.
+pub fn with_preserved_draft(err: BnError, tmp: tempfile::NamedTempFile) -> BnError {
+    let suffix = match tmp.keep() {
+        Ok((_, kept_path)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &kept_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            format!(" (your unsaved draft was preserved at {})", kept_path.display())
+        }
+        Err(_) => String::new(),
+    };
+
+    if suffix.is_empty() {
+        return err;
+    }
+
+    match err {
+        BnError::NotFound(m) => BnError::NotFound(format!("{m}{suffix}")),
+        BnError::Ambiguous {
+            message,
+            candidates,
+        } => BnError::Ambiguous {
+            message: format!("{message}{suffix}"),
+            candidates,
+        },
+        BnError::Invalid(m) => BnError::Invalid(format!("{m}{suffix}")),
+        BnError::Conflict(m) => BnError::Conflict(format!("{m}{suffix}")),
+        BnError::Git(m) => BnError::Git(format!("{m}{suffix}")),
+        BnError::Io(m) => BnError::Io(format!("{m}{suffix}")),
+        BnError::Kb(m) => BnError::Kb(format!("{m}{suffix}")),
+    }
 }
 
 #[cfg(test)]
@@ -2557,6 +2780,127 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["error"], "missing item");
         assert_eq!(parsed["candidates"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn bold_named_slate_uses_bright_black_without_dim_nesting() {
+        let st = Style::colored();
+        assert_eq!(st.bold_named(Some("slate"), "Archive"), "\x1b[1;90mArchive\x1b[0m");
+        assert!(!st.bold_named(Some("slate"), "Archive").contains("\x1b[2m"));
+    }
+
+    #[test]
+    fn validate_open_target_rejects_non_http_schemes_and_allows_local_paths() {
+        assert!(validate_open_target("https://arxiv.org/abs/2503.14159").is_ok());
+        assert!(validate_open_target("http://localhost:8080/doc").is_ok());
+        assert!(validate_open_target("/tmp/paper.pdf").is_ok());
+        assert!(validate_open_target(r"C:\Users\alice\paper.pdf").is_ok());
+        assert!(validate_open_target("C:/Users/alice/paper.pdf").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "-flag",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "mailto:user@example.com",
+            "ftp://example.com/file",
+            "ssh:host",
+        ] {
+            assert!(
+                validate_open_target(bad).is_err(),
+                "expected validate_open_target to reject `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn split_command_words_handles_quoted_paths_and_args() {
+        let words = split_command_words(
+            r#""/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait -c "set ft=markdown""#,
+        )
+        .unwrap();
+        assert_eq!(
+            words,
+            vec![
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+                "--wait",
+                "-c",
+                "set ft=markdown",
+            ]
+        );
+
+        let single = split_command_words("'/tmp/my editor/run.sh' --msg 'hello world'").unwrap();
+        assert_eq!(single, vec!["/tmp/my editor/run.sh", "--msg", "hello world"]);
+
+        let escaped = split_command_words(r"/tmp/my\ editor/run.sh --wait").unwrap();
+        assert_eq!(escaped, vec!["/tmp/my editor/run.sh", "--wait"]);
+
+        assert!(split_command_words(r#""unterminated"#).is_err());
+        assert!(split_command_words("'unterminated").is_err());
+        assert!(split_command_words("   ").is_err());
+    }
+
+    #[test]
+    fn render_tree_respects_depth_with_explicit_root() {
+        let tmp = TempDir::new().unwrap();
+        let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+        let snap = bridge.notebook().snapshot().unwrap();
+        let research = snap.place("Research").unwrap();
+        let st = Style::plain();
+
+        let d0 = render_tree(&snap, Some(&research.id), false, Some(0), false, &st);
+        assert!(d0.contains("Research"));
+        assert!(!d0.contains("Scify"), "depth 0 should only show root:\n{d0}");
+
+        let d1 = render_tree(&snap, Some(&research.id), false, Some(1), false, &st);
+        assert!(d1.contains("Research"));
+        assert!(d1.contains("Scify"));
+        assert!(
+            !d1.contains("Focus on legibility thread"),
+            "depth 1 should stop at direct children:\n{d1}"
+        );
+    }
+
+    #[test]
+    fn render_history_and_kb_search_honor_show_ids() {
+        let st = Style::plain();
+        let mut paths = BTreeMap::new();
+        paths.insert("items/ab12.yaml".to_string(), (None, Some("sha".into())));
+        let commit = Commit {
+            rev: "0123456789abcdef0123456789abcdef01234567".into(),
+            at: "2027-01-01T10:00:00Z".into(),
+            actor: "alice".into(),
+            summary: "Added task".into(),
+            op: "add".into(),
+            plane: "tasks".into(),
+            undoes: None,
+            paths,
+        };
+        let short_out = render_history(&[commit.clone()], false, &st);
+        assert!(short_out.contains("0123456"));
+        assert!(!short_out.contains("0123456789abcdef0123456789abcdef01234567"));
+        let full_out = render_history(&[commit], true, &st);
+        assert!(full_out.contains("0123456789abcdef0123456789abcdef01234567"));
+        assert!(full_out.contains("items/ab12.yaml"));
+
+        let hit = SearchHit {
+            path: "very/deeply/nested/scope/hierarchy/experiment-notes-long-name.md".into(),
+            slug: "experiment-notes-long-name".into(),
+            title: "Long Experiment".into(),
+            entry_type: "doc".into(),
+            kind: "experiment".into(),
+            status: Some("active".into()),
+            topics: vec![],
+            snippet: "matched text".into(),
+            matched_full_text: false,
+            score: -1.0,
+        };
+        let search_ids = render_kb_search(&[hit], true, &st);
+        assert!(search_ids.contains("very/deeply/nested/scope/hierarchy/experiment-notes-long-name.md"));
+        assert!(search_ids.contains("[experiment-notes-long-name]"));
     }
 
     #[test]

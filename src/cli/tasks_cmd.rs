@@ -16,26 +16,58 @@ use crate::cli::render::{self, Style};
 use crate::demo;
 use crate::error::{BnError, Result};
 use crate::kb::model::{DocStatus, PLAIN_NOTE_MARK, ReadingStatus, SourceKind};
-use crate::kb::vault::OpenTarget;
-use crate::tasks::config::{DEFAULT_CONFIG, DateField, parse_config};
+use crate::kb::vault::{OpenTarget, Vault};
+use crate::tasks::config::{Config, DEFAULT_CONFIG, parse_config};
 use crate::tasks::dates;
 use crate::tasks::history::Commit;
 use crate::tasks::model::{
     AttachmentKind, COLORS, Item, Priority, State, clean_flag, clean_tags_str,
 };
-use crate::tasks::notebook::{AddParams, Notebook, PatchField, UpdatePatch};
+use crate::tasks::notebook::{AddParams, Notebook, PatchField, UpdatePatch, default_actor};
 use crate::tasks::snapshot::{Agenda, CalendarEntry, Filter, ItemView, Snapshot};
 
 static SHIFT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^([+-]?)(\d{1,4})\s*(d|w|m|y|days?|weeks?|months?|years?)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^([+-]?)\s*(\d{1,4})\s*(d|w|m|y|days?|weeks?|months?|years?)$").unwrap());
 static MONTH_ARG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{4})-(\d{1,2})$").unwrap());
+
+const SET_AFTER_HELP: &str = "\
+Supported assignments (combine freely in one command):
+  title=TEXT              Rename item
+  status=STATUS           Set type-specific status (status= resets to default)
+  state=STATE             Set lifecycle state: open, active, waiting, done, dropped
+  priority=PRIORITY       Set priority: high, normal, low
+  focus=BOOL              Star/unstar: yes, no, true, false, 1, 0
+  type=TYPE               Change item type (defined in config.yaml)
+  when=DATE|SPAN          Set governing date or range (when= clears)
+  when+=OFFSET / when-=   Shift governing date atomically (e.g. 3d, 1w, 2m, 1y)
+  due=DATE / due=         Set or clear due date
+  due+=OFFSET / due-=     Shift due date atomically under lock
+  start=DATE / start=     Set or clear start date/time
+  start+=OFFSET / start-= Shift start date/time (preserves end duration unless end= set)
+  end=DATE / end=         Set or clear end date/time
+  end+=OFFSET / end-=     Shift end date/time atomically
+  repeat=RULE / repeat=   Set or clear recurrence rule (e.g. \"every week\")
+  parent=PLACE            Move under place (also under=; /, root, none, or empty for root)
+  ref=KB_REF / kb_ref=    Link or clear Plane 2 KB scope/doc/source reference
+  tags=a,b                Replace tags (tags+=a,b appends; tags-=a,b removes)
+  blocked_by=REF,...      Replace blockers (blocked_by+=REF appends; blocked_by-=REF removes)
+  body=TEXT               Set or clear description (also description=)
+  color=COLOR             Set or clear accent color (blue, amber, green, rose, violet, teal, slate)
+  order=NUMBER            Set or reset sibling sort order
+  x.<key>=VALUE           Set or remove (x.<key>=) custom extra metadata field
+
+Examples:
+  bn set Ticket due+=3d tags+=urgent priority=high
+  bn set Ticket status=active focus=yes --expect abc1234
+  bn set Meeting start+=1w end=15:30";
 
 /// Shared execution context passed from top-level CLI into handlers.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub home: PathBuf,
     pub explicit_home: bool,
+    pub home_from_cli: bool,
     pub actor: Option<String>,
     pub json: bool,
     pub show_ids: bool,
@@ -54,7 +86,7 @@ pub struct InitArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct DemoArgs {
-    /// Overwrite an existing directory (refuses to wipe default ~/.bn or ~/.bn2 unless --home is passed)
+    /// Overwrite an existing demo directory (requires explicit --home and an existing .bn-demo marker)
     #[arg(long)]
     pub force: bool,
 }
@@ -137,7 +169,7 @@ pub struct CalArgs {
     /// Month to display in YYYY-MM format (default: current month)
     #[arg(long, short = 'm', value_name = "YYYY-MM", conflicts_with = "weeks")]
     pub month: Option<String>,
-    /// Show N weeks starting from Monday of the current week
+    /// Show N weeks starting from Sunday of the current week
     #[arg(long, short = 'w', value_name = "N", conflicts_with = "month")]
     pub weeks: Option<u32>,
 }
@@ -201,13 +233,14 @@ pub struct AddArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(after_help = SET_AFTER_HELP)]
 pub struct SetArgs {
     /// Item id, title, path, or fuzzy match
     pub reference: String,
     /// Assignments like status=active, due+=3d, tags+=ml, ref=scify/legibility, due=
     #[arg(required = true)]
     pub assignments: Vec<String>,
-    /// Require notebook HEAD revision to match before applying changes
+    /// Require notebook HEAD revision (full or unique short SHA) to match before applying changes
     #[arg(long, value_name = "REV")]
     pub expect: Option<String>,
 }
@@ -299,6 +332,9 @@ pub struct DetachArgs {
 pub struct OpenArgs {
     /// Item id, title, path, or fuzzy match
     pub reference: String,
+    /// Do not transition an unread linked KB source to 'reading'
+    #[arg(long = "no-mark")]
+    pub no_mark: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -420,7 +456,7 @@ impl From<&Commit> for CommitJson {
 
 pub fn cmd_init(ctx: &Ctx, args: &InitArgs) -> Result<i32> {
     if args.demo {
-        return cmd_demo(ctx, &DemoArgs { force: false });
+        return run_demo(ctx, false, true);
     }
     let bridge = Bridge::create(&ctx.home, ctx.actor.clone())?;
     let rev = bridge.notebook().version()?;
@@ -442,15 +478,37 @@ pub fn cmd_init(ctx: &Ctx, args: &InitArgs) -> Result<i32> {
 }
 
 pub fn cmd_demo(ctx: &Ctx, args: &DemoArgs) -> Result<i32> {
-    // Protect ~/.bn and ~/.bn2 unless the user explicitly targeted them via --home / BN_HOME.
-    if !ctx.explicit_home && is_protected_default_home(&ctx.home) {
+    run_demo(ctx, args.force, false)
+}
+
+fn run_demo(ctx: &Ctx, force: bool, allow_fresh_default_home: bool) -> Result<i32> {
+    // Protect ~/.bn and ~/.bn2 on `bn demo` unless the user explicitly targeted them.
+    // `bn init --demo` is allowed on a fresh uninitialized default home (no config.yaml yet).
+    let already_has_config = ctx.home.join("config.yaml").is_file();
+    if !ctx.explicit_home
+        && is_protected_default_home(&ctx.home)
+        && !(allow_fresh_default_home && !already_has_config)
+    {
         return Err(BnError::invalid(format!(
             "refusing to populate demo inside default notebook {}; pass `--home <DIR>` (e.g. `bn demo --home /tmp/bn-demo`)",
             ctx.home.display()
         )));
     }
 
-    if args.force && ctx.home.exists() {
+    let non_empty = dir_is_non_empty(&ctx.home)?;
+    if non_empty {
+        if !force {
+            return Err(BnError::conflict(format!(
+                "{} is not empty; choose a new directory or pass `--force --home <DIR>` on an existing demo notebook",
+                ctx.home.display()
+            )));
+        }
+        if !ctx.home_from_cli {
+            return Err(BnError::invalid(format!(
+                "refusing to overwrite non-empty directory {} with `--force` without an explicit `--home <DIR>` flag (inherited BN_HOME is not sufficient)",
+                ctx.home.display()
+            )));
+        }
         ensure_safe_to_clear(&ctx.home)?;
         clear_dir_contents(&ctx.home)?;
     }
@@ -513,6 +571,7 @@ pub fn cmd_now(ctx: &Ctx, args: &NowArgs) -> Result<i32> {
                 .map(|i| snap.describe(i))
                 .collect()
         };
+        let undated_total = agenda.undated.len();
         let undated = if args.all {
             describe_ids(&agenda.undated)
         } else {
@@ -526,6 +585,7 @@ pub fn cmd_now(ctx: &Ctx, args: &NowArgs) -> Result<i32> {
             "next_week": describe_ids(&agenda.next_week),
             "later": describe_ids(&agenda.later),
             "undated": undated,
+            "undated_count": undated_total,
         }))?;
     } else {
         let st = Style::stdout();
@@ -546,7 +606,24 @@ pub fn cmd_tree(ctx: &Ctx, args: &TreeArgs) -> Result<i32> {
     };
 
     if ctx.json {
-        let nodes = build_tree_json(&snap, root_id.as_deref(), args.all, args.depth, 0);
+        let nodes = if let Some(ref rid) = root_id {
+            if let Some(root_item) = snap.get(rid) {
+                let children = if args.depth.is_none_or(|limit| limit > 0) {
+                    build_tree_json(&snap, Some(rid), args.all, args.depth, 1)
+                } else {
+                    Vec::new()
+                };
+                vec![TreeNodeJson {
+                    item: snap.describe(root_item),
+                    depth: 0,
+                    children,
+                }]
+            } else {
+                Vec::new()
+            }
+        } else {
+            build_tree_json(&snap, None, args.all, args.depth, 0)
+        };
         render::print_json(&nodes)?;
     } else {
         let st = Style::stdout();
@@ -575,6 +652,11 @@ pub fn cmd_ls(ctx: &Ctx, args: &LsArgs) -> Result<i32> {
         None => None,
     };
 
+    let mut validated_types = Vec::with_capacity(args.types.len());
+    for raw_t in &args.types {
+        validated_types.push(validate_type_name(snap.config(), raw_t)?);
+    }
+
     let mut states = Vec::new();
     for raw_st in &args.states {
         let parsed = State::parse(raw_st).ok_or_else(|| {
@@ -596,7 +678,7 @@ pub fn cmd_ls(ctx: &Ctx, args: &LsArgs) -> Result<i32> {
 
     let filter = Filter {
         under,
-        types: args.types.clone(),
+        types: validated_types,
         states,
         statuses: args.statuses.clone(),
         tags: args.tags.clone(),
@@ -627,12 +709,12 @@ pub fn cmd_board(ctx: &Ctx, args: &BoardArgs) -> Result<i32> {
         Some(p) => Some(snap.place(p)?.id.clone()),
         None => None,
     };
-
-    let cols = if args.all {
-        board_all(&snap, under_id.as_deref(), args.item_type.as_deref())
-    } else {
-        snap.board_for(under_id.as_deref(), args.item_type.as_deref())
+    let item_type = match args.item_type.as_deref() {
+        Some(t) => Some(validate_type_name(snap.config(), t)?),
+        None => None,
     };
+
+    let cols = snap.board_for_all(under_id.as_deref(), item_type.as_deref(), args.all);
 
     if ctx.json {
         let payload: Vec<BoardColumnJson> = cols
@@ -659,7 +741,7 @@ pub fn cmd_cal(ctx: &Ctx, args: &CalArgs) -> Result<i32> {
         if weeks == 0 || weeks > 52 {
             return Err(BnError::invalid("`--weeks` must be between 1 and 52"));
         }
-        let lead = i64::from(today.weekday().num_days_from_monday());
+        let lead = i64::from(today.weekday().num_days_from_sunday());
         let start = today - TimeDelta::days(lead);
         let end = start + TimeDelta::days(i64::from(weeks) * 7 - 1);
         let entries = snap.calendar_range(start, end);
@@ -774,13 +856,10 @@ pub fn cmd_add(ctx: &Ctx, args: &AddArgs) -> Result<i32> {
 
 pub fn cmd_set(ctx: &Ctx, args: &SetArgs) -> Result<i32> {
     let nb = Notebook::open(&ctx.home, ctx.actor.clone())?;
-    let snap = nb.snapshot()?;
-    let current = snap.resolve(&args.reference, true)?.clone();
-
-    let mut patch = parse_set_assignments(&snap, &current, &args.assignments)?;
+    let mut patch = parse_set_assignments(&args.assignments)?;
     patch.expect_version = args.expect.clone();
 
-    let updated = nb.update(&current.id, patch)?;
+    let updated = nb.update(&args.reference, patch)?;
     emit_item_change(&nb, &updated, "Updated", ctx.json)
 }
 
@@ -792,9 +871,10 @@ pub fn cmd_done(ctx: &Ctx, args: &DoneArgs) -> Result<i32> {
         args.on.as_deref(),
         args.drop,
     )?;
+    let snap = nb.snapshot()?;
     let verb = if args.drop {
         "Dropped"
-    } else if updated.repeat.is_some() {
+    } else if updated.repeat.is_some() && snap.is_live(&updated) {
         "Completed (advanced)"
     } else {
         "Done"
@@ -897,7 +977,8 @@ pub fn cmd_attach(ctx: &Ctx, args: &AttachArgs) -> Result<i32> {
     let expanded = expand_tilde_path(target);
 
     let is_local = looks_like_local_path(target)
-        || (!looks_like_url(target) && expanded.is_file());
+        || expanded.is_file()
+        || !looks_like_url(target);
 
     let updated = if is_local {
         nb.attach_file(&args.reference, &expanded, args.name.as_deref())?
@@ -918,10 +999,14 @@ pub fn cmd_open(ctx: &Ctx, args: &OpenArgs) -> Result<i32> {
     let mut bridge = Bridge::open(&ctx.home, ctx.actor.clone())?;
     let item = bridge.notebook().get(&args.reference)?;
 
+    let mut kb_entry_path: Option<String> = None;
     let (kind, target_str) = if item.kb_ref.is_some() {
         match bridge.resolve_task_ref(&item)? {
             Some(KbTarget::Entry(entry)) => {
-                match bridge.vault_mut().open_target(entry.path(), true)? {
+                let path = entry.path().to_string();
+                let target = bridge.vault_mut().open_target(&path, false)?;
+                kb_entry_path = Some(path);
+                match target {
                     OpenTarget::File(p) => ("file", p.display().to_string()),
                     OpenTarget::Url(u) => ("url", u),
                     OpenTarget::Markdown(p) => ("markdown", p.display().to_string()),
@@ -975,6 +1060,13 @@ pub fn cmd_open(ctx: &Ctx, args: &OpenArgs) -> Result<i32> {
             "target": target_str,
         }))?;
     } else {
+        render::validate_open_target(&target_str)?;
+        let mark_reading = !args.no_mark && !ctx.json;
+        if mark_reading {
+            if let Some(ref entry_path) = kb_entry_path {
+                let _ = bridge.vault_mut().open_target(entry_path, true)?;
+            }
+        }
         render::open_natively(&target_str)?;
         println!("Opened {target_str}");
     }
@@ -1001,8 +1093,14 @@ pub fn cmd_edit(ctx: &Ctx, args: &EditArgs) -> Result<i32> {
     let tmp_path = tmp.path().to_path_buf();
 
     render::spawn_editor(&tmp_path)?;
-    let edited = fs::read_to_string(&tmp_path)?;
-    let updated = nb.replace_text(&item.id, &original, &edited, args.record)?;
+    let edited = match fs::read_to_string(&tmp_path) {
+        Ok(s) => s,
+        Err(err) => return Err(render::with_preserved_draft(err.into(), tmp)),
+    };
+    let updated = match nb.replace_text(&item.id, &original, &edited, args.record) {
+        Ok(u) => u,
+        Err(err) => return Err(render::with_preserved_draft(err, tmp)),
+    };
     emit_item_change(&nb, &updated, "Edited", ctx.json)
 }
 
@@ -1052,7 +1150,7 @@ pub fn cmd_history(ctx: &Ctx, args: &HistoryArgs) -> Result<i32> {
         render::print_json(&dto)?;
     } else {
         let st = Style::stdout();
-        print!("{}", render::render_history(&commits, &st));
+        print!("{}", render::render_history(&commits, ctx.show_ids, &st));
     }
     Ok(0)
 }
@@ -1060,6 +1158,17 @@ pub fn cmd_history(ctx: &Ctx, args: &HistoryArgs) -> Result<i32> {
 pub fn cmd_undo(ctx: &Ctx, args: &UndoArgs) -> Result<i32> {
     let nb = Notebook::open(&ctx.home, ctx.actor.clone())?;
     let commit = nb.undo(args.rev.as_deref())?;
+
+    let touched_kb = commit.plane == "kb"
+        || commit
+            .paths
+            .keys()
+            .any(|p| p == "kb" || p.starts_with("kb/"));
+    if touched_kb {
+        let actor = ctx.actor.clone().unwrap_or_else(default_actor);
+        let mut vault = Vault::open(&ctx.home, actor)?;
+        vault.sync_index()?;
+    }
 
     if ctx.json {
         render::print_json(&CommitJson::from(&commit))?;
@@ -1237,66 +1346,15 @@ fn build_tree_json(
     out
 }
 
-fn board_all<'a>(
-    snap: &'a Snapshot,
-    under: Option<&str>,
-    item_type: Option<&str>,
-) -> Vec<(String, Vec<&'a Item>)> {
-    let column_names: Vec<String> = if let Some(t) = item_type {
-        snap.config()
-            .type_or_fallback(t)
-            .statuses
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect()
-    } else {
-        snap.config()
-            .type_or_fallback(&snap.config().default_type)
-            .statuses
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect()
-    };
-
-    let mut cols: Vec<(String, Vec<&Item>)> = column_names
-        .iter()
-        .map(|name| (name.clone(), Vec::new()))
-        .collect();
-
-    let filter = Filter {
-        under: under.map(str::to_string),
-        types: item_type.map(|t| vec![t.to_string()]).unwrap_or_default(),
-        closed: true,
-        ..Default::default()
-    };
-
-    for item in snap.select(&filter) {
-        if snap.is_buried(&item.id) {
-            continue;
-        }
-        let kind = snap.effective_type(item);
-        let eff_status = snap.status(item);
-        if item_type.is_none()
-            && kind.role == crate::tasks::config::Role::Group
-            && !item.focus
-            && eff_status == kind.default_status()
-        {
-            continue;
-        }
-        if let Some((_, list)) = cols.iter_mut().find(|(name, _)| *name == eff_status) {
-            list.push(item);
-        } else if let Some(mapped) = snap
-            .config()
-            .type_or_fallback(&snap.config().default_type)
-            .status_for(snap.state(item))
-        {
-            if let Some((_, list)) = cols.iter_mut().find(|(name, _)| name == mapped) {
-                list.push(item);
-            }
-        }
+fn validate_type_name(config: &Config, raw: &str) -> Result<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if config.get_type(&lower).is_none() {
+        return Err(BnError::invalid(format!(
+            "there is no type “{raw}”; use one of {}",
+            config.type_names().join(", ")
+        )));
     }
-
-    cols
+    Ok(lower)
 }
 
 fn parse_year_month(raw: &str, default_year: i32) -> Result<(i32, u32)> {
@@ -1354,14 +1412,10 @@ fn split_assignment(token: &str) -> Result<(&str, AssignOp, &str)> {
     )))
 }
 
-/// Parse `bn set` assignments into an [`UpdatePatch`], including date shifting (`due+=3d`).
-pub fn parse_set_assignments(
-    snap: &Snapshot,
-    current: &Item,
-    assignments: &[String],
-) -> Result<UpdatePatch> {
+/// Parse `bn set` assignments into an [`UpdatePatch`], wiring relative date shifts
+/// (`due+=3d`, `start-=1w`, `end+=2d`, `when+=1d`) so they evaluate atomically under lock.
+pub fn parse_set_assignments(assignments: &[String]) -> Result<UpdatePatch> {
     let mut patch = UpdatePatch::default();
-    let today = snap.today();
 
     for raw in assignments {
         let (key_raw, op, val_raw) = split_assignment(raw)?;
@@ -1433,28 +1487,11 @@ pub fn parse_set_assignments(
             }
             ("when", AssignOp::Set) => {
                 patch.when = Some(val.to_string());
+                patch.when_shift = None;
             }
             ("when", AssignOp::Add | AssignOp::Sub) => {
-                let sign = if op == AssignOp::Add { 1 } else { -1 };
-                match snap.date_field(current) {
-                    DateField::Due => {
-                        let shifted =
-                            shift_date(current.due.as_deref(), val, sign, today)?;
-                        patch.due = PatchField::Set(shifted);
-                    }
-                    DateField::Start => {
-                        let shifted =
-                            shift_date(current.start.as_deref(), val, sign, today)?;
-                        if let (Some(old_s), Some(old_e)) =
-                            (current.start.as_deref(), current.end.as_deref())
-                        {
-                            if let Ok(Some(new_e)) = dates::follow(old_s, old_e, &shifted) {
-                                patch.end = PatchField::Set(new_e);
-                            }
-                        }
-                        patch.start = PatchField::Set(shifted);
-                    }
-                }
+                let delta = normalize_shift_delta(val, op)?;
+                patch.when_shift = Some(combine_shift_deltas(patch.when_shift.as_deref(), &delta)?);
             }
             ("due", AssignOp::Set) => {
                 patch.due = if val.is_empty() {
@@ -1462,11 +1499,11 @@ pub fn parse_set_assignments(
                 } else {
                     PatchField::Set(val.to_string())
                 };
+                patch.due_shift = None;
             }
             ("due", AssignOp::Add | AssignOp::Sub) => {
-                let sign = if op == AssignOp::Add { 1 } else { -1 };
-                let shifted = shift_date(current.due.as_deref(), val, sign, today)?;
-                patch.due = PatchField::Set(shifted);
+                let delta = normalize_shift_delta(val, op)?;
+                patch.due_shift = Some(combine_shift_deltas(patch.due_shift.as_deref(), &delta)?);
             }
             ("start", AssignOp::Set) => {
                 patch.start = if val.is_empty() {
@@ -1474,18 +1511,12 @@ pub fn parse_set_assignments(
                 } else {
                     PatchField::Set(val.to_string())
                 };
+                patch.start_shift = None;
             }
             ("start", AssignOp::Add | AssignOp::Sub) => {
-                let sign = if op == AssignOp::Add { 1 } else { -1 };
-                let shifted = shift_date(current.start.as_deref(), val, sign, today)?;
-                if let (Some(old_s), Some(old_e)) =
-                    (current.start.as_deref(), current.end.as_deref())
-                {
-                    if let Ok(Some(new_e)) = dates::follow(old_s, old_e, &shifted) {
-                        patch.end = PatchField::Set(new_e);
-                    }
-                }
-                patch.start = PatchField::Set(shifted);
+                let delta = normalize_shift_delta(val, op)?;
+                patch.start_shift =
+                    Some(combine_shift_deltas(patch.start_shift.as_deref(), &delta)?);
             }
             ("end", AssignOp::Set) => {
                 patch.end = if val.is_empty() {
@@ -1493,12 +1524,11 @@ pub fn parse_set_assignments(
                 } else {
                     PatchField::Set(val.to_string())
                 };
+                patch.end_shift = None;
             }
             ("end", AssignOp::Add | AssignOp::Sub) => {
-                let sign = if op == AssignOp::Add { 1 } else { -1 };
-                let base = current.end.as_deref().or(current.start.as_deref());
-                let shifted = shift_date(base, val, sign, today)?;
-                patch.end = PatchField::Set(shifted);
+                let delta = normalize_shift_delta(val, op)?;
+                patch.end_shift = Some(combine_shift_deltas(patch.end_shift.as_deref(), &delta)?);
             }
             ("repeat", AssignOp::Set) => {
                 patch.repeat = if val.is_empty() {
@@ -1577,6 +1607,71 @@ pub fn parse_set_assignments(
     Ok(patch)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftUnitKind {
+    Days,
+    Months,
+}
+
+fn parse_shift_parts(offset_str: &str, op_sign: i32) -> Result<(i32, ShiftUnitKind, &'static str)> {
+    let caps = SHIFT_RE.captures(offset_str.trim()).ok_or_else(|| {
+        BnError::invalid(format!(
+            "date shift “{offset_str}” should look like 3d, 1w, 2m, or 1y"
+        ))
+    })?;
+    let explicit_sign = if &caps[1] == "-" { -1 } else { 1 };
+    let amount: i32 = caps[2]
+        .parse()
+        .map_err(|_| BnError::invalid(format!("invalid shift amount in “{offset_str}”")))?;
+    let unit = caps[3].to_ascii_lowercase();
+    let signed = op_sign * explicit_sign * amount;
+    match unit.as_str() {
+        "d" | "day" | "days" => Ok((signed, ShiftUnitKind::Days, "d")),
+        "w" | "week" | "weeks" => Ok((signed, ShiftUnitKind::Days, "w")),
+        "m" | "month" | "months" => Ok((signed, ShiftUnitKind::Months, "m")),
+        "y" | "year" | "years" => Ok((signed, ShiftUnitKind::Months, "y")),
+        _ => Err(BnError::invalid(format!(
+            "unknown shift unit in “{offset_str}”"
+        ))),
+    }
+}
+
+fn normalize_shift_delta(offset_str: &str, op: AssignOp) -> Result<String> {
+    let op_sign = if op == AssignOp::Sub { -1 } else { 1 };
+    let (signed, _, canon_unit) = parse_shift_parts(offset_str, op_sign)?;
+    let prefix = if signed < 0 { "-" } else { "+" };
+    Ok(format!("{prefix}{}{canon_unit}", signed.unsigned_abs()))
+}
+
+fn combine_shift_deltas(existing: Option<&str>, next: &str) -> Result<String> {
+    let Some(prev) = existing else {
+        return Ok(next.to_string());
+    };
+    let (p_val, p_kind, p_unit) = parse_shift_parts(prev, 1)?;
+    let (n_val, n_kind, n_unit) = parse_shift_parts(next, 1)?;
+    if p_kind != n_kind {
+        return Err(BnError::invalid(format!(
+            "cannot combine shifts “{prev}” and “{next}” with different unit families in one command"
+        )));
+    }
+    match p_kind {
+        ShiftUnitKind::Days => {
+            let p_days = if p_unit == "w" { p_val * 7 } else { p_val };
+            let n_days = if n_unit == "w" { n_val * 7 } else { n_val };
+            let total = p_days + n_days;
+            let prefix = if total < 0 { "-" } else { "+" };
+            Ok(format!("{prefix}{}d", total.unsigned_abs()))
+        }
+        ShiftUnitKind::Months => {
+            let p_months = if p_unit == "y" { p_val * 12 } else { p_val };
+            let n_months = if n_unit == "y" { n_val * 12 } else { n_val };
+            let total = p_months + n_months;
+            let prefix = if total < 0 { "-" } else { "+" };
+            Ok(format!("{prefix}{}m", total.unsigned_abs()))
+        }
+    }
+}
+
 /// Shift an existing stored date (or `today` if unset) by an offset like `3d`, `1w`, `2m`, `1y`.
 pub fn shift_date(
     current: Option<&str>,
@@ -1584,51 +1679,9 @@ pub fn shift_date(
     sign: i32,
     today: NaiveDate,
 ) -> Result<String> {
-    let caps = SHIFT_RE.captures(offset_str.trim()).ok_or_else(|| {
-        BnError::invalid(format!(
-            "date shift “{offset_str}” should look like 3d, 1w, 2m, or 1y"
-        ))
-    })?;
-
-    let explicit_sign = match &caps[1] {
-        "-" => -1,
-        _ => 1,
-    };
-    let effective_sign = sign * explicit_sign;
-    let amount: i32 = caps[2]
-        .parse()
-        .map_err(|_| BnError::invalid(format!("invalid shift amount in “{offset_str}”")))?;
-    let unit = caps[3].to_ascii_lowercase();
-
-    let base_day = match current {
-        Some(s) if !s.trim().is_empty() => dates::day(s)?,
-        _ => today,
-    };
-
-    let signed_amount = effective_sign * amount;
-    let target_day = match unit.as_str() {
-        "d" | "day" | "days" => base_day
-            .checked_add_signed(TimeDelta::days(i64::from(signed_amount)))
-            .ok_or_else(|| BnError::invalid("shifted date is out of range"))?,
-        "w" | "week" | "weeks" => base_day
-            .checked_add_signed(TimeDelta::days(i64::from(signed_amount) * 7))
-            .ok_or_else(|| BnError::invalid("shifted date is out of range"))?,
-        "m" | "month" | "months" => dates::add_months(base_day, signed_amount),
-        "y" | "year" | "years" => dates::add_months(base_day, signed_amount * 12),
-        _ => {
-            return Err(BnError::invalid(format!(
-                "unknown shift unit in “{offset_str}”"
-            )));
-        }
-    };
-
-    let day_str = target_day.format("%Y-%m-%d").to_string();
-    if let Some(cur) = current.filter(|s| !s.trim().is_empty()) {
-        let (moved, _) = dates::on_day(&day_str, cur, None)?;
-        Ok(moved)
-    } else {
-        Ok(day_str)
-    }
+    let op = if sign < 0 { AssignOp::Sub } else { AssignOp::Add };
+    let delta = normalize_shift_delta(offset_str, op)?;
+    dates::shift(current, &delta, today)
 }
 
 fn parse_extra_value(val: &str) -> serde_json::Value {
@@ -1664,7 +1717,55 @@ fn resolve_text_or_stdin(words: &[String]) -> Result<String> {
 
 fn looks_like_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("://") {
+        return true;
+    }
+    if s.contains('\\') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (host_port, has_slash) = match s.split_once('/') {
+        Some((h, _)) => (h, true),
+        None => (s, false),
+    };
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    {
+        return false;
+    }
+    let tld = labels.last().unwrap().to_ascii_lowercase();
+    const WEB_TLDS: &[&str] = &[
+        "com", "org", "net", "edu", "gov", "mil", "int", "io", "dev", "app", "ai", "co", "me",
+        "us", "uk", "ca", "de", "fr", "jp", "au", "nl", "ch", "se", "no", "fi", "dk", "es", "it",
+        "eu", "info", "biz", "xyz", "tech", "cloud", "site", "online", "page", "link", "news",
+        "blog", "wiki", "gg", "fm", "tv", "so", "vc", "ac", "science", "research",
+    ];
+    if WEB_TLDS.contains(&tld.as_str()) {
+        return true;
+    }
+    if has_slash && tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    false
+}
+
+fn dir_is_non_empty(path: &Path) -> Result<bool> {
+    if !path.is_dir() {
+        return Ok(false);
+    }
+    Ok(fs::read_dir(path)?.next().is_some())
 }
 
 fn looks_like_local_path(s: &str) -> bool {
@@ -1719,13 +1820,12 @@ fn ensure_safe_to_clear(path: &Path) -> Result<()> {
     }
     if canonical.is_dir() {
         let has_entries = fs::read_dir(&canonical)?.next().is_some();
-        let looks_like_bn = canonical.join("config.yaml").is_file()
-            || canonical.join("items").is_dir()
-            || canonical.join("kb").is_dir();
-        if has_entries && !looks_like_bn {
+        let is_demo = canonical.join(demo::DEMO_MARKER).is_file();
+        if has_entries && !is_demo {
             return Err(BnError::invalid(format!(
-                "refusing to clear non-empty directory {} that does not look like a bn notebook",
-                canonical.display()
+                "refusing to clear non-empty directory {} with `--force`: missing `{}` marker (only existing demo notebooks may be overwritten)",
+                canonical.display(),
+                demo::DEMO_MARKER
             )));
         }
     }
@@ -1767,6 +1867,7 @@ mod tests {
         Ctx {
             home: dir.to_path_buf(),
             explicit_home: true,
+            home_from_cli: true,
             actor: Some("tester".into()),
             json: false,
             show_ids: false,
@@ -1793,35 +1894,23 @@ mod tests {
 
     #[test]
     fn parse_set_assignments_supports_clear_shift_tags_and_extra() {
-        let tmp = TempDir::new().unwrap();
-        let nb = Notebook::create(tmp.path(), Some("tester".into())).unwrap();
-        let created = nb
-            .add(AddParams {
-                title: "Write report".into(),
-                due: Some("2026-06-15".into()),
-                tags: vec!["draft".into()],
-                ..AddParams::default()
-            })
-            .unwrap();
-        let snap = nb.snapshot().unwrap();
-        let item = snap.get(&created.id).unwrap();
-
-        let patch = parse_set_assignments(
-            &snap,
-            item,
-            &[
-                "due+=3d".into(),
-                "tags+=review".into(),
-                "tags-=draft".into(),
-                "focus=yes".into(),
-                "ref=scify/legibility".into(),
-                "x.estimate=4".into(),
-                "repeat=".into(),
-            ],
-        )
+        let patch = parse_set_assignments(&[
+            "due+=3d".into(),
+            "start-=1w".into(),
+            "end+=2d".into(),
+            "tags+=review".into(),
+            "tags-=draft".into(),
+            "focus=yes".into(),
+            "ref=scify/legibility".into(),
+            "x.estimate=4".into(),
+            "repeat=".into(),
+        ])
         .unwrap();
 
-        assert_eq!(patch.due, PatchField::Set("2026-06-18".into()));
+        assert_eq!(patch.due, PatchField::Keep);
+        assert_eq!(patch.due_shift.as_deref(), Some("+3d"));
+        assert_eq!(patch.start_shift.as_deref(), Some("-1w"));
+        assert_eq!(patch.end_shift.as_deref(), Some("+2d"));
         assert_eq!(patch.add_tags, vec!["review"]);
         assert_eq!(patch.remove_tags, vec!["draft"]);
         assert_eq!(patch.focus, Some(true));
@@ -1831,6 +1920,36 @@ mod tests {
             patch.extra_set.get("estimate"),
             Some(&serde_json::json!(4))
         );
+
+        // Explicit date followed by shift preserves both so apply_update_patch applies in order.
+        let combo = parse_set_assignments(&["due=2027-01-10".into(), "due+=3d".into()]).unwrap();
+        assert_eq!(combo.due, PatchField::Set("2027-01-10".into()));
+        assert_eq!(combo.due_shift.as_deref(), Some("+3d"));
+
+        // Shift followed by explicit date clears the earlier shift so explicit wins.
+        let override_patch =
+            parse_set_assignments(&["due+=3d".into(), "due=2027-01-10".into()]).unwrap();
+        assert_eq!(override_patch.due, PatchField::Set("2027-01-10".into()));
+        assert_eq!(override_patch.due_shift, None);
+
+        // Multiple shifts on the same field combine cleanly.
+        let stacked = parse_set_assignments(&["due+=1w".into(), "due-=2d".into()]).unwrap();
+        assert_eq!(stacked.due_shift.as_deref(), Some("+5d"));
+    }
+
+    #[test]
+    fn looks_like_url_distinguishes_urls_from_relative_paths() {
+        assert!(looks_like_url("https://example.com/a.pdf"));
+        assert!(looks_like_url("http://localhost:8080/doc"));
+        assert!(looks_like_url("example.com"));
+        assert!(looks_like_url("arxiv.org/abs/2503.14159"));
+        assert!(looks_like_url("docs.rs/clap"));
+
+        assert!(!looks_like_url("docs/typo.pdf"));
+        assert!(!looks_like_url("subdir/nested/file.txt"));
+        assert!(!looks_like_url("typo.pdf"));
+        assert!(!looks_like_url("notes.md"));
+        assert!(!looks_like_url("./example.com"));
     }
 
     #[test]
