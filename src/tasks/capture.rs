@@ -80,6 +80,17 @@ pub fn parse_line_with_templates(
     snap: &Snapshot,
     templates: &[String],
 ) -> Result<Captured> {
+    parse_line_with_options(line, snap, templates, None)
+}
+
+/// Parse a capture line against `snap`, known `templates`, and an optional `type_override`
+/// applied before routing captured dates (`due` vs `start`).
+pub fn parse_line_with_options(
+    line: &str,
+    snap: &Snapshot,
+    templates: &[String],
+    type_override: Option<&str>,
+) -> Result<Captured> {
     let mut out = Captured::default();
     let now_naive = snap.now().naive_local();
     let today = snap.today();
@@ -406,6 +417,7 @@ pub fn parse_line_with_templates(
 
         let mut final_start: Option<String> = None;
         let mut final_end: Option<String> = None;
+        let mut explicit_both_due: Option<String> = None;
         let mut used_explicit_start = false;
 
         if let Some(ref pr) = parsed_repeat {
@@ -414,56 +426,79 @@ pub fn parse_line_with_templates(
             final_end = pr.end.clone();
         }
 
-        // Merge explicit due:/start: with any repeat start/time.
-        if let Some(es) = explicit_start {
-            used_explicit_start = true;
-            if let Some(ref rs) = final_start {
-                if rs.contains('T') && !es.contains('T') {
-                    let (combined_s, combined_e) =
-                        dates::on_day(&es, rs, final_end.as_deref())?;
-                    final_start = Some(combined_s);
-                    final_end = combined_e;
+        // Merge explicit due:/start: with any repeat start/time, preserving explicit `start:` + `due:` together.
+        match (explicit_start, explicit_due) {
+            (Some(es), Some(ed)) => {
+                used_explicit_start = true;
+                explicit_both_due = Some(ed);
+                if let Some(ref rs) = final_start {
+                    if rs.contains('T') && !es.contains('T') {
+                        let (combined_s, combined_e) =
+                            dates::on_day(&es, rs, final_end.as_deref())?;
+                        final_start = Some(combined_s);
+                        final_end = combined_e;
+                    } else {
+                        final_start = Some(es);
+                        final_end = None;
+                    }
                 } else {
                     final_start = Some(es);
-                    final_end = None;
                 }
-            } else {
-                final_start = Some(es);
             }
-        } else if let Some(ed) = explicit_due {
-            if let Some(ref rs) = final_start {
-                if rs.contains('T') && !ed.contains('T') {
-                    let (combined_s, combined_e) =
-                        dates::on_day(&ed, rs, final_end.as_deref())?;
-                    final_start = Some(combined_s);
-                    final_end = combined_e;
-                } else {
-                    if rs != &ed {
-                        out.warnings.push(format!(
-                            "two start dates given; using {}",
-                            dates::humanize(&ed, today)
-                        ));
+            (Some(es), None) => {
+                used_explicit_start = true;
+                if let Some(ref rs) = final_start {
+                    if rs.contains('T') && !es.contains('T') {
+                        let (combined_s, combined_e) =
+                            dates::on_day(&es, rs, final_end.as_deref())?;
+                        final_start = Some(combined_s);
+                        final_end = combined_e;
+                    } else {
+                        final_start = Some(es);
+                        final_end = None;
                     }
+                } else {
+                    final_start = Some(es);
+                }
+            }
+            (None, Some(ed)) => {
+                if let Some(ref rs) = final_start {
+                    if rs.contains('T') && !ed.contains('T') {
+                        let (combined_s, combined_e) =
+                            dates::on_day(&ed, rs, final_end.as_deref())?;
+                        final_start = Some(combined_s);
+                        final_end = combined_e;
+                    } else {
+                        if rs != &ed {
+                            out.warnings.push(format!(
+                                "two start dates given; using {}",
+                                dates::humanize(&ed, today)
+                            ));
+                        }
+                        final_start = Some(ed);
+                        final_end = None;
+                    }
+                } else {
                     final_start = Some(ed);
-                    final_end = None;
                 }
-            } else {
-                final_start = Some(ed);
             }
-        } else if final_start.is_none() {
-            // Try trailing natural-language date/span.
-            let (head, phrase, doubt) = dates::split_trailing(&working_title, now_naive);
-            if let Some(w) = doubt {
-                out.warnings.push(w);
-            }
-            if !phrase.is_empty() {
-                if let Ok((s, e)) = dates::parse_span(&phrase, now_naive) {
-                    working_title = head;
-                    final_start = Some(s);
-                    final_end = e;
+            (None, None) => {
+                if final_start.is_none() {
+                    // Try trailing natural-language date/span.
+                    let (head, phrase, doubt) = dates::split_trailing(&working_title, now_naive);
+                    if let Some(w) = doubt {
+                        out.warnings.push(w);
+                    }
+                    if !phrase.is_empty() {
+                        if let Ok((s, e)) = dates::parse_span(&phrase, now_naive) {
+                            working_title = head;
+                            final_start = Some(s);
+                            final_end = e;
+                        }
+                    } else if let Some(ref pr) = parsed_repeat {
+                        final_start = Some(pr.rule.first(today).format("%Y-%m-%d").to_string());
+                    }
                 }
-            } else if let Some(ref pr) = parsed_repeat {
-                final_start = Some(pr.rule.first(today).format("%Y-%m-%d").to_string());
             }
         }
 
@@ -474,14 +509,7 @@ pub fn parse_line_with_templates(
                     "cannot set `end` without a `start` date",
                 ));
             };
-            let parsed_end = if dates::check(&end_raw).is_ok() {
-                dates::check(&end_raw)?
-            } else {
-                let (_, e_opt) = dates::parse_span(&format!("{st} to {end_raw}"), now_naive)?;
-                e_opt.ok_or_else(|| {
-                    BnError::invalid(format!("“{end_raw}” is not a valid end date"))
-                })?
-            };
+            let parsed_end = dates::parse_end(&end_raw, st, now_naive)?;
             if dates::moment(&parsed_end, true)? < dates::moment(st, false)? {
                 return Err(BnError::invalid("end date cannot be before start date"));
             }
@@ -490,15 +518,14 @@ pub fn parse_line_with_templates(
 
         // Route final `(start, end)` to `due` vs `start`/`end` respecting type's `DateField`.
         if let Some(s) = final_start {
-            let chosen_type = out
-                .item_type
-                .as_deref()
+            let chosen_type = type_override
+                .or(out.item_type.as_deref())
                 .unwrap_or(&config.default_type);
             let date_field = config.type_or_fallback(chosen_type).date;
             if final_end.is_some() || used_explicit_start || date_field == DateField::Start {
                 out.start = Some(s);
                 out.end = final_end;
-                out.due = None;
+                out.due = explicit_both_due;
             } else {
                 out.due = Some(s);
                 out.start = None;
@@ -623,6 +650,35 @@ fn tokenize(input: &str) -> Vec<Token> {
                 let inner = &input[start..start + rel_end];
                 tokens.push(Token::WikiLink(inner.to_string()));
                 i = start + rel_end + 2;
+                continue;
+            }
+        }
+
+        // Quoted `@place` tokens such as `@"Biz Dev"` or `@Research/"Biz Dev"`.
+        if bytes[i] == b'@' {
+            let mut buf = String::from("@");
+            let mut cur = i + 1;
+            let mut used_quote = false;
+            while cur < len {
+                let ch = input[cur..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    break;
+                }
+                if ch == '"' {
+                    let q_start = cur + 1;
+                    if let Some(rel_end) = input[q_start..].find('"') {
+                        buf.push_str(&input[q_start..q_start + rel_end]);
+                        cur = q_start + rel_end + 1;
+                        used_quote = true;
+                        continue;
+                    }
+                }
+                buf.push(ch);
+                cur += ch.len_utf8();
+            }
+            if used_quote {
+                tokens.push(Token::Word(buf));
+                i = cur;
                 continue;
             }
         }

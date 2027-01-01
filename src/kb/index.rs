@@ -6,14 +6,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::error::{BnError, Result};
+use crate::kb::frontmatter::normalize_link_target;
 use crate::kb::model::{KbEntry, ScopeSummary, SearchHit, normalize_topic};
 use crate::tasks::model::fold;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS entries (
@@ -79,6 +84,20 @@ pub struct IndexedEntry<'a> {
     pub file_size: u64,
 }
 
+/// Lightweight metadata row loaded from SQLite `entries` + `topics` for fast O(1) resolution
+/// without re-reading or YAML-parsing every `.md` file on disk.
+#[derive(Debug, Clone)]
+pub struct IndexEntryMeta {
+    pub path: String,
+    pub slug: String,
+    pub entry_type: String,
+    pub title: String,
+    pub kind: String,
+    pub status: Option<String>,
+    pub scope: String,
+    pub topics: Vec<String>,
+}
+
 /// SQLite-backed FTS5 and graph index for KB entries.
 pub struct KbIndex {
     conn: Connection,
@@ -87,8 +106,9 @@ pub struct KbIndex {
 impl KbIndex {
     /// Open (or create) the SQLite index at `db_path`.
     ///
-    /// Configures WAL journal mode and `synchronous = NORMAL`. If the database is corrupt
-    /// or has a mismatched schema version, it is cleanly deleted and recreated.
+    /// Configures WAL journal mode and `synchronous = NORMAL`. If the database is genuinely
+    /// corrupt or has a mismatched schema version, it is cleanly deleted and recreated.
+    /// Lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`) NEVER deletes the database.
     pub fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -96,10 +116,11 @@ impl KbIndex {
 
         match try_open_disk(db_path) {
             Ok(idx) => Ok(idx),
-            Err(_) => {
+            Err(OpenDiskError::CorruptOrMismatch(_)) => {
                 remove_db_files(db_path);
-                try_open_disk(db_path)
+                try_open_disk(db_path).map_err(OpenDiskError::into_bn_error)
             }
+            Err(OpenDiskError::Fatal(err)) => Err(err),
         }
     }
 
@@ -123,6 +144,28 @@ impl KbIndex {
         .map_err(sql_err)?;
 
         for item in entries {
+            insert_entry_tx(&tx, item)?;
+        }
+        resolve_links_tx(&tx)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Apply a batch of deletions and upserts in a single SQLite transaction, resolving links once.
+    pub fn apply_sync_batch(
+        &mut self,
+        removed: &[String],
+        upserts: &[IndexedEntry<'_>],
+    ) -> Result<()> {
+        if removed.is_empty() && upserts.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        for path in removed {
+            delete_entry_tx(&tx, path)?;
+        }
+        for item in upserts {
+            delete_entry_tx(&tx, item.entry.path())?;
             insert_entry_tx(&tx, item)?;
         }
         resolve_links_tx(&tx)?;
@@ -169,6 +212,124 @@ impl KbIndex {
             .optional()
             .map_err(sql_err)?;
         Ok(row.map(|(m, s)| (m, s.max(0) as u64)))
+    }
+
+    /// Return all cached `(path -> (mtime_ns, file_size))` in a single query.
+    pub fn all_cached_stats(&self) -> Result<HashMap<String, (i64, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, file_size FROM entries")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (p, m, s) = row.map_err(sql_err)?;
+            out.insert(p, (m, s.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    /// Return lightweight metadata for every indexed entry (used for O(1) resolution and bridge lookups).
+    pub fn all_entry_metas(&self) -> Result<Vec<IndexEntryMeta>> {
+        let mut topics_by_path: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut tstmt = self
+                .conn
+                .prepare("SELECT path, topic FROM topics ORDER BY path ASC, topic ASC")
+                .map_err(sql_err)?;
+            let trows = tstmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?;
+            for row in trows {
+                let (p, t) = row.map_err(sql_err)?;
+                topics_by_path.entry(p).or_default().push(t);
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT path, slug, entry_type, title, kind, status, scope
+                 FROM entries
+                 ORDER BY path ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(sql_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, slug, entry_type, title, kind, status, scope) = row.map_err(sql_err)?;
+            let topics = topics_by_path.remove(&path).unwrap_or_default();
+            out.push(IndexEntryMeta {
+                path,
+                slug,
+                entry_type,
+                title,
+                kind,
+                status,
+                scope,
+                topics,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return a deterministic fingerprint combining SQLite `PRAGMA data_version` and every
+    /// indexed entry's `(path, mtime_ns, file_size)` so external writers are detected reliably.
+    pub fn content_fingerprint(&self) -> Result<u64> {
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(sql_err)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(data_version.to_le_bytes());
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, file_size FROM entries ORDER BY path ASC")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut count: u64 = 0;
+        for row in rows {
+            let (p, m, s) = row.map_err(sql_err)?;
+            hasher.update(p.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(m.to_le_bytes());
+            hasher.update(s.to_le_bytes());
+            count += 1;
+        }
+        hasher.update(count.to_le_bytes());
+        let digest = hasher.finalize();
+        Ok(u64::from_le_bytes(digest[0..8].try_into().unwrap()))
     }
 
     /// Return all indexed entry paths sorted alphabetically.
@@ -253,7 +414,7 @@ impl KbIndex {
                         ELSE 0
                     END AS matched_ft
                 FROM fts_entries
-                JOIN entries e ON e.path = fts_entries.path
+                JOIN entries e ON e.rowid = fts_entries.rowid
                 WHERE fts_entries MATCH ?1
                   AND (?3 IS NULL OR EXISTS (
                       SELECT 1 FROM topics t
@@ -306,7 +467,7 @@ impl KbIndex {
                     snippet(fts_entries, -1, '[', ']', '...', 18) AS snip,
                     bm25(fts_entries, 0.0, 10.0, 4.0, 1.0, 6.0, 5.0) AS rank
                 FROM fts_entries
-                JOIN entries e ON e.path = fts_entries.path
+                JOIN entries e ON e.rowid = fts_entries.rowid
                 WHERE fts_entries MATCH ?1
                   AND (?2 IS NULL OR EXISTS (
                       SELECT 1 FROM topics t
@@ -507,51 +668,109 @@ impl KbIndex {
 
 // --- Internal helpers ---
 
+enum OpenDiskError {
+    CorruptOrMismatch(String),
+    Fatal(BnError),
+}
+
+impl OpenDiskError {
+    fn into_bn_error(self) -> BnError {
+        match self {
+            OpenDiskError::CorruptOrMismatch(msg) => BnError::kb(msg),
+            OpenDiskError::Fatal(err) => err,
+        }
+    }
+}
+
 fn sql_err(err: rusqlite::Error) -> BnError {
     BnError::kb(format!("kb index sqlite error: {err}"))
 }
 
-fn try_open_disk(db_path: &Path) -> Result<KbIndex> {
-    let conn = Connection::open(db_path).map_err(sql_err)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(sql_err)?;
+fn classify_open_err(err: rusqlite::Error) -> OpenDiskError {
+    if let rusqlite::Error::SqliteFailure(sqlite_err, _) = &err {
+        if matches!(
+            sqlite_err.code,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+        ) {
+            return OpenDiskError::CorruptOrMismatch(format!(
+                "kb index database corrupt: {err}"
+            ));
+        }
+    }
+    OpenDiskError::Fatal(sql_err(err))
+}
+
+fn try_open_disk(db_path: &Path) -> std::result::Result<KbIndex, OpenDiskError> {
+    let conn = Connection::open(db_path).map_err(classify_open_err)?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(classify_open_err)?;
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .map_err(classify_open_err)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
+            .map_err(classify_open_err)?;
+    }
+    conn.execute_batch("PRAGMA synchronous = NORMAL;")
+        .map_err(classify_open_err)?;
 
     let check: String = conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-        .map_err(sql_err)?;
+        .map_err(classify_open_err)?;
     if check != "ok" {
-        return Err(BnError::kb(format!("kb index failed integrity check: {check}")));
+        return Err(OpenDiskError::CorruptOrMismatch(format!(
+            "kb index failed integrity check: {check}"
+        )));
     }
 
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(sql_err)?;
+        .map_err(classify_open_err)?;
     let table_count: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
             [],
             |r| r.get(0),
         )
-        .map_err(sql_err)?;
+        .map_err(classify_open_err)?;
 
     if version != SCHEMA_VERSION && table_count > 0 {
-        return Err(BnError::kb(format!(
+        return Err(OpenDiskError::CorruptOrMismatch(format!(
             "kb index schema version mismatch (found {version}, expected {SCHEMA_VERSION})"
         )));
     }
 
-    init_schema(&conn)?;
+    if version == SCHEMA_VERSION {
+        let core_tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'table'
+                   AND name IN ('entries', 'topics', 'tags', 'links', 'fts_entries')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(classify_open_err)?;
+        if core_tables == 5 {
+            // Schema already current: skip DDL and PRAGMA user_version write so read-only
+            // opens never take a SQLite write lock.
+            return Ok(KbIndex { conn });
+        }
+    }
+
+    init_schema(&conn).map_err(OpenDiskError::Fatal)?;
     Ok(KbIndex { conn })
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sql_err)?;
+    if version != SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(sql_err)?;
+    }
     Ok(())
 }
 
@@ -566,6 +785,18 @@ fn remove_db_files(db_path: &Path) {
 }
 
 fn delete_entry_tx(tx: &Transaction<'_>, path: &str) -> Result<()> {
+    let old_rowid: Option<i64> = tx
+        .query_row(
+            "SELECT rowid FROM entries WHERE path = ?1",
+            params![path],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(id) = old_rowid {
+        tx.execute("DELETE FROM fts_entries WHERE rowid = ?1", params![id])
+            .map_err(sql_err)?;
+    }
     tx.execute("DELETE FROM entries WHERE path = ?1", params![path])
         .map_err(sql_err)?;
     tx.execute("DELETE FROM topics WHERE path = ?1", params![path])
@@ -573,8 +804,6 @@ fn delete_entry_tx(tx: &Transaction<'_>, path: &str) -> Result<()> {
     tx.execute("DELETE FROM tags WHERE path = ?1", params![path])
         .map_err(sql_err)?;
     tx.execute("DELETE FROM links WHERE from_path = ?1", params![path])
-        .map_err(sql_err)?;
-    tx.execute("DELETE FROM fts_entries WHERE path = ?1", params![path])
         .map_err(sql_err)?;
     Ok(())
 }
@@ -648,6 +877,20 @@ fn insert_entry_tx(tx: &Transaction<'_>, item: &IndexedEntry<'_>) -> Result<()> 
     };
 
     let file_size_i64 = i64::try_from(item.file_size).unwrap_or(i64::MAX);
+    // If replacing an existing path inside `rebuild`, ensure its old FTS row is cleared first.
+    if let Some(old_rowid) = tx
+        .query_row(
+            "SELECT rowid FROM entries WHERE path = ?1",
+            params![path],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+    {
+        tx.execute("DELETE FROM fts_entries WHERE rowid = ?1", params![old_rowid])
+            .map_err(sql_err)?;
+    }
+
     tx.execute(
         "INSERT OR REPLACE INTO entries (
             path, slug, entry_type, title, kind, status, scope, repo,
@@ -676,6 +919,7 @@ fn insert_entry_tx(tx: &Transaction<'_>, item: &IndexedEntry<'_>) -> Result<()> 
         ],
     )
     .map_err(sql_err)?;
+    let entry_rowid = tx.last_insert_rowid();
 
     let mut clean_topics = Vec::new();
     let mut seen_topics = HashSet::new();
@@ -716,9 +960,10 @@ fn insert_entry_tx(tx: &Transaction<'_>, item: &IndexedEntry<'_>) -> Result<()> 
 
     let topics_text = clean_topics.join(" ");
     tx.execute(
-        "INSERT INTO fts_entries (path, title, body, extracted, topics, authors)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO fts_entries (rowid, path, title, body, extracted, topics, authors)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
+            entry_rowid,
             path,
             title,
             body,
@@ -758,11 +1003,19 @@ fn resolve_links_tx(tx: &Transaction<'_>) -> Result<()> {
                 .strip_suffix(".md")
                 .unwrap_or(&folded_path)
                 .to_string();
+            let norm_path = normalize_link_target(&path);
             by_path.entry(folded_path).or_insert_with(|| path.clone());
             by_stem_path.entry(stem_path).or_insert_with(|| path.clone());
+            if !norm_path.is_empty() {
+                by_stem_path.entry(norm_path).or_insert_with(|| path.clone());
+            }
             let folded_slug = fold(&slug);
             if !folded_slug.is_empty() {
                 by_slug.entry(folded_slug).or_insert_with(|| path.clone());
+            }
+            let norm_slug = normalize_link_target(&slug);
+            if !norm_slug.is_empty() {
+                by_slug.entry(norm_slug).or_insert_with(|| path.clone());
             }
             let folded_title = fold(&title);
             if !folded_title.is_empty() {
@@ -774,6 +1027,10 @@ fn resolve_links_tx(tx: &Transaction<'_>) -> Result<()> {
                 if !hyphen_title.is_empty() {
                     by_title.entry(hyphen_title).or_insert_with(|| path.clone());
                 }
+            }
+            let norm_title = normalize_link_target(&title);
+            if !norm_title.is_empty() {
+                by_title.entry(norm_title).or_insert_with(|| path.clone());
             }
         }
     }
@@ -828,24 +1085,34 @@ fn resolve_target<'a>(
     let key = fold(stripped);
     let key_no_md = key.strip_suffix(".md").unwrap_or(&key);
     let scope_index_key = format!("{key_no_md}/index");
+    let norm = normalize_link_target(before_anchor);
+    let scope_index_norm = format!("{norm}/index");
 
     by_path
         .get(&key)
         .or_else(|| by_stem_path.get(&key))
         .or_else(|| by_stem_path.get(key_no_md))
+        .or_else(|| by_stem_path.get(&norm))
         .or_else(|| by_stem_path.get(&scope_index_key))
+        .or_else(|| by_stem_path.get(&scope_index_norm))
         .or_else(|| by_slug.get(&key))
         .or_else(|| by_slug.get(key_no_md))
+        .or_else(|| by_slug.get(&norm))
         .or_else(|| by_title.get(&key))
+        .or_else(|| by_title.get(&norm))
         .map(String::as_str)
 }
 
 /// Extract safe alphanumeric tokens from a user query for FTS5.
+///
+/// NFC-normalizes input and keeps Unicode combining marks attached so decomposed macOS
+/// diacritics like `"re\u{0301}sume\u{0301}"` stay intact as a single search token.
 fn tokenize_query(query: &str) -> Vec<String> {
+    let normalized: String = query.nfc().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
-    for ch in query.chars() {
-        if ch.is_alphanumeric() {
+    for ch in normalized.chars() {
+        if ch.is_alphanumeric() || (!current.is_empty() && is_combining_mark(ch)) {
             current.push(ch);
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));

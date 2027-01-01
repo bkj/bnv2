@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BnError, Candidate, Result};
@@ -470,11 +470,13 @@ impl Snapshot {
             .map(|ed| (ed - first_day).num_days().max(0))
             .unwrap_or(0);
 
+        let pinned = rule.pinned(first_day);
+
         // O(1) jump directly to the first occurrence whose end day >= today.
         let min_start = self.today - TimeDelta::days(span_days);
         let search_after = min_start - TimeDelta::days(1);
 
-        if let Some(cand) = rule.next(first_day, search_after) {
+        if let Some(cand) = pinned.next(first_day, search_after) {
             if let Ok((ms, me)) =
                 dates::on_day(&cand.format("%Y-%m-%d").to_string(), sd, stored_e)
             {
@@ -484,7 +486,7 @@ impl Snapshot {
                     .unwrap_or(false);
                 if still_past {
                     // Same-day timed event whose window already passed earlier today: step once more.
-                    if let Some(next_cand) = rule.next(first_day, cand) {
+                    if let Some(next_cand) = pinned.next(first_day, cand) {
                         if let Ok((ns, ne)) = dates::on_day(
                             &next_cand.format("%Y-%m-%d").to_string(),
                             sd,
@@ -495,6 +497,55 @@ impl Snapshot {
                     }
                 }
                 return (Some(ms), me);
+            }
+        }
+
+        // Series has passed its `until` date: rest on its final occurrence <= `until`
+        // rather than snapping back to the initial `stored_date`.
+        if let Some(u_str) = pinned.until.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(until_day) = dates::day(u_str) {
+                if until_day > first_day {
+                    let every = i64::from(pinned.every.max(1));
+                    let lookback = match pinned.unit {
+                        repeat::RepeatUnit::Day => until_day
+                            .checked_sub_signed(TimeDelta::days(every.saturating_add(1)))
+                            .unwrap_or(first_day),
+                        repeat::RepeatUnit::Week => until_day
+                            .checked_sub_signed(TimeDelta::days(
+                                every.saturating_mul(7).saturating_add(7),
+                            ))
+                            .unwrap_or(first_day),
+                        repeat::RepeatUnit::Month => {
+                            let back = (every.min(12_000) as i32).saturating_add(1);
+                            dates::add_months(until_day, -back)
+                        }
+                        repeat::RepeatUnit::Year => {
+                            let back = (every.min(1_000) as i32)
+                                .saturating_mul(12)
+                                .saturating_add(12);
+                            dates::add_months(until_day, -back)
+                        }
+                    };
+                    let mut last_occ = first_day;
+                    let mut cursor = lookback
+                        .checked_sub_signed(TimeDelta::days(1))
+                        .unwrap_or(first_day)
+                        .max(first_day);
+                    for _ in 0..64 {
+                        let Some(next_d) = pinned.next(first_day, cursor) else {
+                            break;
+                        };
+                        last_occ = next_d;
+                        cursor = next_d;
+                    }
+                    if let Ok((ls, le)) = dates::on_day(
+                        &last_occ.format("%Y-%m-%d").to_string(),
+                        sd,
+                        stored_e,
+                    ) {
+                        return (Some(ls), le);
+                    }
+                }
             }
         }
 
@@ -517,19 +568,26 @@ impl Snapshot {
     }
 
     /// Compute the next `(date, optional_end)` for a repeating item strictly after `after`
-    /// (defaulting to `max(current_day, today)`).
+    /// (defaulting to `max(current_day, today)`). Returns `None` if the item is not live.
     pub fn next_occurrence(
         &self,
         item: &Item,
         after: Option<NaiveDate>,
     ) -> Option<(String, Option<String>)> {
+        if !self.is_live(item) {
+            return None;
+        }
         let rep = item.repeat.as_deref()?;
         let (cur_s, cur_e) = self.current_span(item);
         let base_str = cur_s.unwrap_or_else(|| self.today.format("%Y-%m-%d").to_string());
         let base_day = dates::day(&base_str).ok()?;
-        let rule = repeat::read_stored(rep).ok()?.pinned(base_day);
+        let anchor_day = self
+            .stored_date(item)
+            .and_then(|s| dates::day(s).ok())
+            .unwrap_or(base_day);
+        let rule = repeat::read_stored(rep).ok()?.pinned(anchor_day);
         let anchor_after = after.unwrap_or_else(|| base_day.max(self.today));
-        let next_day = rule.next(base_day, anchor_after)?;
+        let next_day = rule.next(anchor_day, anchor_after)?;
         dates::on_day(
             &next_day.format("%Y-%m-%d").to_string(),
             &base_str,
@@ -587,12 +645,16 @@ impl Snapshot {
             return out;
         };
 
-        let pinned = rule.pinned(base_day);
+        let anchor_day = self
+            .stored_date(item)
+            .and_then(|s| dates::day(s).ok())
+            .unwrap_or(base_day);
+        let pinned = rule.pinned(anchor_day);
         let jump_before = from - TimeDelta::days(span_days + 1);
         let mut cursor = base_day.max(jump_before);
 
         while out.len() < MAX_OCCURRENCES {
-            let Some(next_d) = pinned.next(base_day, cursor) else {
+            let Some(next_d) = pinned.next(anchor_day, cursor) else {
                 break;
             };
             if next_d > until {
@@ -929,10 +991,13 @@ impl Snapshot {
     }
 
     /// Short `@mention` string that uniquely identifies `item` via [`Snapshot::place`].
+    ///
+    /// Uses a non-formatting uniqueness probe so ambiguous slugs never recurse back
+    /// through candidate construction.
     pub fn mention(&self, item: &Item) -> String {
         let slug = self.slug_of(&item.id);
         if !slug.is_empty() {
-            if let Ok(found) = self.place(slug) {
+            if let Some(found) = self.place_unique(slug) {
                 if found.id == item.id {
                     return format!("@{slug}");
                 }
@@ -944,8 +1009,12 @@ impl Snapshot {
                 .collect();
             path_slugs.push(slug);
             for start in (0..path_slugs.len().saturating_sub(1)).rev() {
-                let cand = path_slugs[start..].join("/");
-                if let Ok(found) = self.place(&cand) {
+                let slice = &path_slugs[start..];
+                if slice.iter().any(|s| s.is_empty()) {
+                    continue;
+                }
+                let cand = slice.join("/");
+                if let Some(found) = self.place_unique(&cand) {
                     if found.id == item.id {
                         return format!("@{cand}");
                     }
@@ -953,6 +1022,21 @@ impl Snapshot {
             }
         }
         format!("@{}", item.id)
+    }
+
+    fn place_unique(&self, query: &str) -> Option<&Item> {
+        let trimmed = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.find_exact_id(&trimmed) {
+            return Some(exact);
+        }
+        match self.resolve_in_pool_raw(&trimmed, true, true) {
+            Ok(item) => Some(item),
+            Err(ResolveMiss::NotFound(_)) => self.resolve_in_pool_raw(&trimmed, true, false).ok(),
+            Err(_) => None,
+        }
     }
 
     fn slug_of(&self, id: &str) -> &str {
@@ -969,8 +1053,22 @@ impl Snapshot {
 
     fn resolve_in_pool(&self, query: &str, fuzzy: bool, places_only: bool) -> Result<&Item> {
         let trimmed = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        match self.resolve_in_pool_raw(&trimmed, fuzzy, places_only) {
+            Ok(item) => Ok(item),
+            Err(ResolveMiss::Invalid(msg)) => Err(BnError::invalid(msg)),
+            Err(ResolveMiss::NotFound(msg)) => Err(BnError::not_found(msg)),
+            Err(ResolveMiss::Ambiguous(matches)) => self.format_ambiguous(matches, &trimmed),
+        }
+    }
+
+    fn resolve_in_pool_raw<'a>(
+        &'a self,
+        trimmed: &str,
+        fuzzy: bool,
+        places_only: bool,
+    ) -> std::result::Result<&'a Item, ResolveMiss<'a>> {
         if trimmed.is_empty() {
-            return Err(BnError::invalid("item reference cannot be empty"));
+            return Err(ResolveMiss::Invalid("item reference cannot be empty".into()));
         }
 
         let pool: Vec<&Item> = self
@@ -980,14 +1078,16 @@ impl Snapshot {
             .collect();
 
         // Tier 1: Exact ID (case-insensitive).
-        let folded = fold(&trimmed);
+        let folded = fold(trimmed);
         let id_matches: Vec<&Item> = pool
             .iter()
             .copied()
             .filter(|i| fold(&i.id) == folded)
             .collect();
         if !id_matches.is_empty() {
-            return self.pick_one(id_matches, &trimmed, fuzzy);
+            return self
+                .pick_unique(id_matches, fuzzy)
+                .map_err(ResolveMiss::Ambiguous);
         }
 
         // Tier 2: Exact folded title.
@@ -997,7 +1097,9 @@ impl Snapshot {
             .filter(|i| fold(&i.title) == folded)
             .collect();
         if !title_matches.is_empty() {
-            return self.pick_one(title_matches, &trimmed, fuzzy);
+            return self
+                .pick_unique(title_matches, fuzzy)
+                .map_err(ResolveMiss::Ambiguous);
         }
 
         // Tier 3: Exact folded slash path (full or suffix, e.g. "scify/legibility").
@@ -1017,7 +1119,9 @@ impl Snapshot {
                     })
                     .collect();
                 if !path_matches.is_empty() {
-                    return self.pick_one(path_matches, &trimmed, fuzzy);
+                    return self
+                        .pick_unique(path_matches, fuzzy)
+                        .map_err(ResolveMiss::Ambiguous);
                 }
             }
         }
@@ -1040,12 +1144,14 @@ impl Snapshot {
                 })
                 .collect();
             if !slug_matches.is_empty() {
-                return self.pick_one(slug_matches, &trimmed, fuzzy);
+                return self
+                    .pick_unique(slug_matches, fuzzy)
+                    .map_err(ResolveMiss::Ambiguous);
             }
         }
 
         if !fuzzy {
-            return Err(BnError::not_found(format!(
+            return Err(ResolveMiss::NotFound(format!(
                 "no item has the id or full title “{trimmed}”"
             )));
         }
@@ -1057,7 +1163,9 @@ impl Snapshot {
             .filter(|s| !s.is_empty())
             .collect();
         if raw_segs.is_empty() {
-            return Err(BnError::not_found(format!("nothing matches “{trimmed}”")));
+            return Err(ResolveMiss::NotFound(format!(
+                "nothing matches “{trimmed}”"
+            )));
         }
         let above_raw = &raw_segs[..raw_segs.len() - 1];
         let last_raw = raw_segs[raw_segs.len() - 1];
@@ -1080,7 +1188,9 @@ impl Snapshot {
                 .filter(|i| fold(&i.id).starts_with(&last_fold))
                 .collect();
             if !id_pref.is_empty() {
-                return self.pick_one(id_pref, &trimmed, true);
+                return self
+                    .pick_unique(id_pref, true)
+                    .map_err(ResolveMiss::Ambiguous);
             }
         }
 
@@ -1099,7 +1209,9 @@ impl Snapshot {
                 })
                 .collect();
             if !initials_matches.is_empty() {
-                return self.pick_one(initials_matches, &trimmed, true);
+                return self
+                    .pick_unique(initials_matches, true)
+                    .map_err(ResolveMiss::Ambiguous);
             }
         }
 
@@ -1113,7 +1225,9 @@ impl Snapshot {
             })
             .collect();
         if !prefix_matches.is_empty() {
-            return self.pick_one(prefix_matches, &trimmed, true);
+            return self
+                .pick_unique(prefix_matches, true)
+                .map_err(ResolveMiss::Ambiguous);
         }
 
         // Tier 8: Word prefix in folded title / slug.
@@ -1132,7 +1246,9 @@ impl Snapshot {
             })
             .collect();
         if !word_matches.is_empty() {
-            return self.pick_one(word_matches, &trimmed, true);
+            return self
+                .pick_unique(word_matches, true)
+                .map_err(ResolveMiss::Ambiguous);
         }
 
         // Tier 9: Substring in folded title.
@@ -1142,38 +1258,47 @@ impl Snapshot {
             .filter(|i| fold(&i.title).contains(&last_fold))
             .collect();
         if !sub_matches.is_empty() {
-            return self.pick_one(sub_matches, &trimmed, true);
+            return self
+                .pick_unique(sub_matches, true)
+                .map_err(ResolveMiss::Ambiguous);
         }
 
-        Err(BnError::not_found(format!("nothing matches “{trimmed}”")))
+        Err(ResolveMiss::NotFound(format!(
+            "nothing matches “{trimmed}”"
+        )))
     }
 
-    fn pick_one<'a>(&'a self, matches: Vec<&'a Item>, query: &str, fuzzy: bool) -> Result<&'a Item> {
+    fn pick_unique<'a>(
+        &'a self,
+        matches: Vec<&'a Item>,
+        fuzzy: bool,
+    ) -> std::result::Result<&'a Item, Vec<&'a Item>> {
         if matches.len() == 1 {
             return Ok(matches[0]);
         }
 
-        // Prefer live items if multiple match and at least one is live.
-        let live: Vec<&Item> = matches
-            .iter()
-            .copied()
-            .filter(|i| self.is_live(i))
-            .collect();
-        let active_set = if !live.is_empty() {
-            if fuzzy && live.len() == 1 {
+        // In fuzzy mode, prefer live items over closed duplicates.
+        // In strict mode (`fuzzy == false`), retain ALL colliding items (including closed)
+        // so ambiguity diagnostics never drop a colliding item and report "matches 1 items".
+        if fuzzy {
+            let live: Vec<&Item> = matches
+                .iter()
+                .copied()
+                .filter(|i| self.is_live(i))
+                .collect();
+            if live.len() == 1 {
                 return Ok(live[0]);
             }
-            live
-        } else {
-            matches
-        };
-
-        if active_set.len() == 1 && fuzzy {
-            return Ok(active_set[0]);
+            if !live.is_empty() {
+                return Err(live);
+            }
         }
 
+        Err(matches)
+    }
+
+    fn format_ambiguous<'a>(&'a self, mut sorted: Vec<&'a Item>, query: &str) -> Result<&'a Item> {
         // Sort candidates live-first, then by outline order.
-        let mut sorted = active_set;
         sorted.sort_by(|a, b| {
             let live_ord = self.is_live(b).cmp(&self.is_live(a));
             live_ord.then_with(|| cmp_item_order(a, b))
@@ -1322,17 +1447,22 @@ impl Snapshot {
                 }
             }
             if filter.before.is_some() || filter.after.is_some() {
-                let cur_day = self.current(item).and_then(|s| dates::day(&s).ok());
-                let Some(d) = cur_day else {
+                let (cur_s, cur_e) = self.current_span(item);
+                let Some(start_day) = cur_s.as_deref().and_then(|s| dates::day(s).ok()) else {
                     continue;
                 };
+                let end_day = cur_e
+                    .as_deref()
+                    .and_then(|e| dates::day(e).ok())
+                    .unwrap_or(start_day)
+                    .max(start_day);
                 if let Some(b) = filter.before {
-                    if d > b {
+                    if start_day > b {
                         continue;
                     }
                 }
                 if let Some(a) = filter.after {
-                    if d < a {
+                    if end_day < a {
                         continue;
                     }
                 }
@@ -1430,6 +1560,18 @@ impl Snapshot {
 
     /// Scoped board view filtered by optional ancestor `under` and/or `item_type`.
     pub fn board_for(&self, under: Option<&str>, item_type: Option<&str>) -> Vec<(String, Vec<&Item>)> {
+        self.board_for_all(under, item_type, false)
+    }
+
+    /// Scoped board view filtered by optional ancestor `under` and/or `item_type`,
+    /// optionally including all non-buried closed items (not just those closed within 14 days).
+    /// Every column is deterministically sorted via [`Snapshot::cmp_agenda_item`].
+    pub fn board_for_all(
+        &self,
+        under: Option<&str>,
+        item_type: Option<&str>,
+        include_all_closed: bool,
+    ) -> Vec<(String, Vec<&Item>)> {
         let column_names: Vec<String> = if let Some(t) = item_type {
             self.config
                 .type_or_fallback(t)
@@ -1463,7 +1605,7 @@ impl Snapshot {
                 continue;
             }
             let st = self.state(item);
-            if st.is_closed() && !self.is_recent(item, 14) {
+            if st.is_closed() && !include_all_closed && !self.is_recent(item, 14) {
                 continue;
             }
 
@@ -1512,15 +1654,16 @@ impl Snapshot {
         self.calendar_range(first, last)
     }
 
-    /// All live item placements (including spans and repeating occurrences) in `[start, end]`.
+    /// All live item placements (including spans and repeating occurrences) in `[start, end]`,
+    /// sorted chronologically within each day (timed items ascending by minute, then all-day).
     pub fn calendar_range(
         &self,
         start: NaiveDate,
         end: NaiveDate,
     ) -> BTreeMap<NaiveDate, Vec<CalendarEntry>> {
-        let mut cal: BTreeMap<NaiveDate, Vec<CalendarEntry>> = BTreeMap::new();
+        let mut cal_keyed: BTreeMap<NaiveDate, Vec<(Option<u16>, CalendarEntry)>> = BTreeMap::new();
         if start > end {
-            return cal;
+            return BTreeMap::new();
         }
 
         for item in &self.items {
@@ -1538,6 +1681,14 @@ impl Snapshot {
                 .and_then(|e| dates::day(e).ok())
                 .map(|ed| (ed - base_day).num_days().max(0))
                 .unwrap_or(0);
+
+            let start_minutes: Option<u16> = if cur_s.contains('T') {
+                dates::moment(&cur_s, false)
+                    .ok()
+                    .map(|dt| (dt.hour() * 60 + dt.minute()) as u16)
+            } else {
+                None
+            };
 
             let time_label = if cur_s.contains('T') {
                 let start_c = dates::clock(&cur_s);
@@ -1570,17 +1721,21 @@ impl Snapshot {
                 let hi = occ_end.min(end);
                 let mut d = lo;
                 while d <= hi {
-                    cal.entry(d).or_default().push(CalendarEntry {
-                        id: item.id.clone(),
-                        date: d,
-                        is_occurrence,
-                        time_label: if d == occ_start {
-                            time_label.clone()
-                        } else {
-                            None
+                    let is_start_day = d == occ_start;
+                    cal_keyed.entry(d).or_default().push((
+                        if is_start_day { start_minutes } else { None },
+                        CalendarEntry {
+                            id: item.id.clone(),
+                            date: d,
+                            is_occurrence,
+                            time_label: if is_start_day {
+                                time_label.clone()
+                            } else {
+                                None
+                            },
+                            span_end: (span_days > 0).then_some(occ_end),
                         },
-                        span_end: (span_days > 0).then_some(occ_end),
-                    });
+                    ));
                     let Some(next) = d.checked_add_signed(TimeDelta::days(1)) else {
                         break;
                     };
@@ -1594,12 +1749,16 @@ impl Snapshot {
 
             if let Some(rep) = item.repeat.as_deref() {
                 if let Ok(rule) = repeat::read_stored(rep) {
-                    let pinned = rule.pinned(base_day);
+                    let anchor_day = self
+                        .stored_date(item)
+                        .and_then(|s| dates::day(s).ok())
+                        .unwrap_or(base_day);
+                    let pinned = rule.pinned(anchor_day);
                     let jump_before = start - TimeDelta::days(span_days + 1);
                     let mut cursor = base_day.max(jump_before);
                     let mut count = 0usize;
                     while count < MAX_OCCURRENCES {
-                        let Some(next_d) = pinned.next(base_day, cursor) else {
+                        let Some(next_d) = pinned.next(anchor_day, cursor) else {
                             break;
                         };
                         if next_d > end {
@@ -1613,24 +1772,31 @@ impl Snapshot {
             }
         }
 
-        // Deterministic ordering within each day.
-        for entries in cal.values_mut() {
-            entries.sort_by(|a, b| {
+        // Chronological intra-day ordering: timed ascending by local minute, then all-day,
+        // without forcing repeating occurrences after non-repeating items.
+        let mut cal = BTreeMap::new();
+        for (day, mut entries) in cal_keyed {
+            entries.sort_by(|(min_a, a), (min_b, b)| {
                 let ia = self.get(&a.id);
                 let ib = self.get(&b.id);
-                a.is_occurrence
-                    .cmp(&b.is_occurrence)
-                    .then_with(|| a.time_label.is_none().cmp(&b.time_label.is_none()))
-                    .then_with(|| a.time_label.cmp(&b.time_label))
+                min_a
+                    .is_none()
+                    .cmp(&min_b.is_none())
+                    .then_with(|| min_a.cmp(min_b))
                     .then_with(|| match (ia, ib) {
                         (Some(x), Some(y)) => x
                             .priority
                             .rank()
                             .cmp(&y.priority.rank())
+                            .then_with(|| a.is_occurrence.cmp(&b.is_occurrence))
                             .then_with(|| cmp_item_order(x, y)),
-                        _ => a.id.cmp(&b.id),
+                        _ => a
+                            .is_occurrence
+                            .cmp(&b.is_occurrence)
+                            .then_with(|| a.id.cmp(&b.id)),
                     })
             });
+            cal.insert(day, entries.into_iter().map(|(_, e)| e).collect());
         }
 
         cal
@@ -1651,6 +1817,12 @@ impl Snapshot {
             .then(date_ord)
             .then_with(|| cmp_item_order(a, b))
     }
+}
+
+enum ResolveMiss<'a> {
+    Invalid(String),
+    NotFound(String),
+    Ambiguous(Vec<&'a Item>),
 }
 
 fn usable_parent(item: &Item, items: &[Item], by_id: &HashMap<String, usize>) -> Option<String> {

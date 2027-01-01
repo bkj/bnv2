@@ -32,6 +32,17 @@ static DC_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+static PDF_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+
+/// Structured bibliographic metadata extracted from a PDF's `/Info` dictionary and XMP stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdfInfo {
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub year: Option<i32>,
+}
+
 /// Structured content extracted from an HTML document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedWeb {
@@ -175,6 +186,84 @@ fn extract_pdf_metadata_inner(pdf_bytes: &[u8]) -> (String, String, String) {
 
     let first_two_text = clean_pdf_text(&first_two.join("\n\n"));
     (title, meta_parts.join("\n"), first_two_text)
+}
+
+/// Extract structured title, authors, and publication year from raw PDF bytes using `lopdf`
+/// (dereferencing indirect `/Info` objects and falling back to XMP `<dc:title>`).
+///
+/// Never panics on malformed or encrypted PDFs.
+pub fn extract_pdf_info(pdf_bytes: &[u8]) -> PdfInfo {
+    if pdf_bytes.is_empty() {
+        return PdfInfo::default();
+    }
+    catch_unwind(AssertUnwindSafe(|| extract_pdf_info_inner(pdf_bytes))).unwrap_or_default()
+}
+
+fn extract_pdf_info_inner(pdf_bytes: &[u8]) -> PdfInfo {
+    let Ok(doc) = Document::load_mem(pdf_bytes) else {
+        return PdfInfo::default();
+    };
+
+    let mut info = PdfInfo::default();
+
+    if let Ok(info_obj) = doc.trailer.get(b"Info") {
+        if let Some(info_dict) = resolve_dict(&doc, info_obj) {
+            if let Ok(title_obj) = info_dict.get(b"Title") {
+                if let Some(t) = resolve_pdf_string(&doc, title_obj) {
+                    let cleaned = clean_line(&t);
+                    if !cleaned.is_empty() {
+                        info.title = Some(cleaned);
+                    }
+                }
+            }
+            if let Ok(author_obj) = info_dict.get(b"Author") {
+                if let Some(raw) = resolve_pdf_string(&doc, author_obj) {
+                    for part in raw.split(|c| c == ';' || c == '&') {
+                        let a = clean_line(part);
+                        if !a.is_empty() {
+                            info.authors.push(a);
+                        }
+                    }
+                }
+            }
+            if let Ok(date_obj) = info_dict.get(b"CreationDate") {
+                if let Some(raw) = resolve_pdf_string(&doc, date_obj) {
+                    info.year = raw
+                        .trim()
+                        .strip_prefix("D:")
+                        .and_then(|s| s.get(..4))
+                        .and_then(|y| y.parse::<i32>().ok())
+                        .filter(|y| (1500..=2100).contains(y))
+                        .or_else(|| {
+                            PDF_YEAR_RE
+                                .captures(&raw)
+                                .and_then(|cap| cap[1].parse::<i32>().ok())
+                        });
+                }
+            }
+        }
+    }
+
+    if info.title.is_none() {
+        if let Ok(root_obj) = doc.trailer.get(b"Root") {
+            if let Some(root_dict) = resolve_dict(&doc, root_obj) {
+                if let Ok(meta_ref) = root_dict.get(b"Metadata") {
+                    if let Some(xmp) = resolve_stream_text(&doc, meta_ref) {
+                        if let Some(caps) = DC_TITLE_RE.captures(&xmp) {
+                            if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                                let cleaned = clean_line(m.as_str());
+                                if !cleaned.is_empty() {
+                                    info.title = Some(cleaned);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    info
 }
 
 fn resolve_object<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
@@ -529,6 +618,9 @@ impl<'a> HtmlConverter<'a> {
             || lower.starts_with("data:")
         {
             return None;
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(href.to_string());
         }
         if let Some(base) = self.base_url {
             if let Ok(joined) = base.join(href) {
@@ -1095,8 +1187,17 @@ pub fn extract_local_file(path: &Path) -> Result<Option<String>> {
 
     match ext.as_str() {
         "pdf" => {
+            if let Some(text) = try_pdftotext(path) {
+                if !text.is_empty() {
+                    return Ok(Some(text));
+                }
+            }
+            let meta = std::fs::metadata(path)?;
+            if meta.len() > crate::kb::fetch::MAX_FETCH_BYTES as u64 {
+                return Ok(None);
+            }
             let bytes = std::fs::read(path)?;
-            let text = extract_pdf(&bytes, Some(path))?;
+            let text = extract_pdf(&bytes, None)?;
             Ok(Some(text))
         }
         "html" | "htm" => {

@@ -3,7 +3,7 @@
 //! One change is one commit. Global git config, signing, excludesFile, attributesFile,
 //! and outer-repo `GIT_DIR` are strictly isolated so user settings never leak in.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -653,6 +653,102 @@ impl History {
     }
 }
 
+/// Find the most recent undoable commit on `plane` from a newest-first commit slice.
+///
+/// Properly handles multi-step Undo / Redo chains:
+/// - An active Undo commit (odd undo depth) cancels its target and is not itself
+///   returned for plain undo (undoing an Undo is a Redo).
+/// - An active Redo commit (even undo depth > 0) IS a forward state change and IS
+///   returned as the latest undoable action on its plane.
+/// - An already-undone commit of any depth is skipped without cancelling its own
+///   earlier `undoes` target.
+pub fn find_last_undoable_commit<'a>(commits: &'a [Commit], plane: &str) -> Option<&'a Commit> {
+    let by_rev: HashMap<&str, &Commit> = commits.iter().map(|c| (c.rev.as_str(), c)).collect();
+    let mut depth_cache: HashMap<&str, usize> = HashMap::new();
+
+    fn undo_depth<'a>(
+        rev: &'a str,
+        by_rev: &HashMap<&'a str, &'a Commit>,
+        cache: &mut HashMap<&'a str, usize>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> usize {
+        if let Some(&d) = cache.get(rev) {
+            return d;
+        }
+        let Some(c) = by_rev.get(rev) else {
+            return 0;
+        };
+        let Some(ref target) = c.undoes else {
+            cache.insert(rev, 0);
+            return 0;
+        };
+        if !visiting.insert(rev) {
+            return 1;
+        }
+        let d = if by_rev.contains_key(target.as_str()) {
+            undo_depth(target.as_str(), by_rev, cache, visiting) + 1
+        } else if c.summary.starts_with("Redid: ") {
+            2
+        } else {
+            1
+        };
+        visiting.remove(rev);
+        cache.insert(rev, d);
+        d
+    }
+
+    let mut undone: HashSet<&str> = HashSet::new();
+
+    for commit in commits {
+        if undone.contains(commit.rev.as_str()) {
+            continue;
+        }
+        let mut visiting = HashSet::new();
+        let depth = undo_depth(&commit.rev, &by_rev, &mut depth_cache, &mut visiting);
+        let is_undo = depth % 2 == 1;
+
+        if is_undo {
+            if let Some(ref u) = commit.undoes {
+                undone.insert(u.as_str());
+            }
+            continue;
+        }
+
+        if commit.op == "init" || commit.paths.is_empty() {
+            continue;
+        }
+
+        let matches_plane = match plane {
+            "tasks" => {
+                commit.plane != "kb"
+                    && commit.paths.keys().any(|p| is_tasks_history_path(p))
+            }
+            "kb" => commit.plane == "kb" && commit.paths.keys().any(|p| p.starts_with("kb/")),
+            other => commit.plane == other,
+        };
+
+        if matches_plane {
+            return Some(commit);
+        }
+
+        // An active Redo on another plane still cancels its target undo commit.
+        if depth > 0 {
+            if let Some(ref u) = commit.undoes {
+                undone.insert(u.as_str());
+            }
+        }
+    }
+
+    None
+}
+
+fn is_tasks_history_path(path: &str) -> bool {
+    path == "config.yaml"
+        || path.starts_with("items/")
+        || path.starts_with("files/")
+        || path.starts_with("templates/")
+}
+
 /// Pure-Rust git blob SHA-1: `sha1("blob <len>\0" || content)`.
 pub fn blob_of(content: &[u8]) -> String {
     let mut hasher = Sha1::new();
@@ -1000,5 +1096,54 @@ mod tests {
         fs::write(dir.path().join(".git/MERGE_HEAD"), b"abc\n").unwrap();
         let msg = hist.trouble().expect("should report unfinished merge");
         assert!(msg.contains("merge"));
+    }
+
+    #[test]
+    fn find_last_undoable_commit_handles_undo_edit_redo_undo_chains() {
+        let mk = |rev: &str, plane: &str, op: &str, summary: &str, undoes: Option<&str>, path: &str| {
+            let mut paths = BTreeMap::new();
+            paths.insert(path.to_string(), (None, Some("abc".to_string())));
+            Commit {
+                rev: rev.into(),
+                at: "2026-12-31T10:00:00+00:00".into(),
+                actor: "alice".into(),
+                summary: summary.into(),
+                op: op.into(),
+                plane: plane.into(),
+                undoes: undoes.map(str::to_string),
+                paths,
+            }
+        };
+
+        let c1 = mk("c1", "tasks", "add", "Added task: Task ONE", None, "items/a1.yaml");
+        let u1 = mk("u1", "tasks", "undo", "Undid: Added task: Task ONE", Some("c1"), "items/a1.yaml");
+        let c2 = mk("c2", "tasks", "add", "Added task: Task TWO", None, "items/a2.yaml");
+        let r1 = mk("r1", "tasks", "undo", "Redid: Added task: Task ONE", Some("u1"), "items/a1.yaml");
+        let k1 = mk("k1", "kb", "kb-edit", "Added note", None, "kb/note.md");
+
+        // Newest-first: [k1, r1, c2, u1, c1]
+        // Tasks undo must pick `r1` (the Redo), NOT skip it to delete Task TWO (`c2`)!
+        let log1 = vec![k1.clone(), r1.clone(), c2.clone(), u1.clone(), c1.clone()];
+        assert_eq!(
+            find_last_undoable_commit(&log1, "tasks").map(|c| c.rev.as_str()),
+            Some("r1")
+        );
+        assert_eq!(
+            find_last_undoable_commit(&log1, "kb").map(|c| c.rev.as_str()),
+            Some("k1")
+        );
+
+        // After undoing `r1` with `u2`, next tasks undo must pick `c2` (Task TWO).
+        let u2 = mk("u2", "tasks", "undo", "Undid: Added task: Task ONE", Some("r1"), "items/a1.yaml");
+        let log2 = vec![u2.clone(), k1.clone(), r1.clone(), c2.clone(), u1.clone(), c1.clone()];
+        assert_eq!(
+            find_last_undoable_commit(&log2, "tasks").map(|c| c.rev.as_str()),
+            Some("c2")
+        );
+
+        // After undoing `c2` with `u3`, nothing left on tasks (`u1` already undid `c1`).
+        let u3 = mk("u3", "tasks", "undo", "Undid: Added task: Task TWO", Some("c2"), "items/a2.yaml");
+        let log3 = vec![u3, u2, k1, r1, c2, u1, c1];
+        assert_eq!(find_last_undoable_commit(&log3, "tasks"), None);
     }
 }

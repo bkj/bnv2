@@ -15,14 +15,16 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::{BnError, Result};
+use crate::error::{BnError, Candidate, Result};
 use crate::tasks::capture::{self, Captured};
-use crate::tasks::config::{Config, DateField, Role, TypeSpec};
+use crate::tasks::config::{Config, DEFAULT_CONFIG, DateField, Role, TypeSpec, parse_config};
 use crate::tasks::dates;
+pub use crate::tasks::history::find_last_undoable_commit;
 use crate::tasks::history::{Commit, History, MAX_FILE_MB};
 use crate::tasks::model::{
     Attachment, AttachmentKind, COLORS, Item, Note, Priority, State, check_url, clean_kb_ref,
-    clean_line, clean_number, clean_tags_iter, clean_text, dedup_strings, is_valid_color, stamp,
+    clean_line, clean_number, clean_tags_iter, clean_text, dedup_strings, fold, is_valid_color,
+    stamp,
 };
 use crate::tasks::repeat;
 use crate::tasks::snapshot::Snapshot;
@@ -104,9 +106,16 @@ pub struct UpdatePatch {
     pub status: PatchField<String>,
     pub priority: Option<Priority>,
     pub focus: Option<bool>,
+    /// When `true`, toggles `focus` relative to the locked item inside the transaction.
+    pub focus_toggle: bool,
     pub due: PatchField<String>,
     pub start: PatchField<String>,
     pub end: PatchField<String>,
+    /// Relative date shifts (e.g. `"+1d"`, `"-2w"`) evaluated against the locked item inside the transaction.
+    pub due_shift: Option<String>,
+    pub start_shift: Option<String>,
+    pub end_shift: Option<String>,
+    pub when_shift: Option<String>,
     /// Convenience date setter parsed via `dates::parse_span` into `due` or `start`/`end`.
     /// An empty string clears the governing date field.
     pub when: Option<String>,
@@ -323,9 +332,19 @@ impl Notebook {
     /// Inspect disk and semantic invariants, reporting every problem for `bn doctor`.
     pub fn problems(&self) -> Result<Vec<Problem>> {
         let mut found = Vec::new();
-        let (snap, store_problems, template_names, template_checks) = {
+        let (has_valid_config, snap, store_problems, template_names, template_checks) = {
             let mut store = self.lock_store()?;
-            let config = store.config()?;
+            let (has_valid_config, config) = match store.config() {
+                Ok(c) => (true, c),
+                Err(e) => {
+                    found.push(Problem {
+                        id: None,
+                        path: Some("config.yaml".into()),
+                        message: e.to_string(),
+                    });
+                    (false, parse_config(DEFAULT_CONFIG).expect("default config is valid"))
+                }
+            };
             let items: Vec<Item> = store.items()?.into_values().collect();
             let store_problems = store.problems().clone();
             let names = store.template_names();
@@ -334,6 +353,7 @@ impl Notebook {
                 tpl_res.push((name.clone(), store.template(name)));
             }
             (
+                has_valid_config,
                 Snapshot::new(items, config, self.now()),
                 store_problems,
                 names,
@@ -389,23 +409,25 @@ impl Notebook {
                 });
             };
 
-            match cfg.get_type(&item.item_type) {
-                None => push(
-                    &mut found,
-                    format!("type `{}` is not defined in config.yaml", item.item_type),
-                ),
-                Some(spec) => {
-                    if !item.status.is_empty()
-                        && !spec.has_status(&item.status)
-                        && spec.status_named(&item.status).is_none()
-                    {
-                        push(
-                            &mut found,
-                            format!(
-                                "status `{}` is not valid for type `{}`",
-                                item.status, item.item_type
-                            ),
-                        );
+            if has_valid_config {
+                match cfg.get_type(&item.item_type) {
+                    None => push(
+                        &mut found,
+                        format!("type `{}` is not defined in config.yaml", item.item_type),
+                    ),
+                    Some(spec) => {
+                        if !item.status.is_empty()
+                            && !spec.has_status(&item.status)
+                            && spec.status_named(&item.status).is_none()
+                        {
+                            push(
+                                &mut found,
+                                format!(
+                                    "status `{}` is not valid for type `{}`",
+                                    item.status, item.item_type
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -451,6 +473,12 @@ impl Notebook {
                 if let Err(e) = repeat::read_stored(rep) {
                     push(&mut found, format!("invalid `repeat`: {e}"));
                 }
+                if item.due.is_none() && item.start.is_none() {
+                    push(
+                        &mut found,
+                        "has `repeat` without a `due` or `start` date".into(),
+                    );
+                }
             }
 
             if let Some(ref pid) = item.parent {
@@ -467,12 +495,22 @@ impl Notebook {
             for bid in &item.blocked_by {
                 if bid == &item.id {
                     push(&mut found, "item cannot block itself".into());
-                } else if snap.get(bid).is_none() {
+                } else if let Some(blocker) = snap.get(bid) {
+                    if blocker.repeat.is_some() {
+                        push(
+                            &mut found,
+                            format!("`blocked_by` references repeating item `{bid}`"),
+                        );
+                    }
+                } else {
                     push(
                         &mut found,
                         format!("`blocked_by` references missing item `{bid}`"),
                     );
                 }
+            }
+            if item_has_blocker_cycle(item, &snap) {
+                push(&mut found, "`blocked_by` forms a dependency cycle".into());
             }
 
             for att in &item.attachments {
@@ -498,29 +536,33 @@ impl Notebook {
                     message: e.to_string(),
                 }),
                 Ok(val) => {
-                    if let Err(e) = validate_template_value(&val, cfg) {
-                        found.push(Problem {
-                            id: None,
-                            path: Some(tpath),
-                            message: e.to_string(),
-                        });
+                    if has_valid_config {
+                        if let Err(e) = validate_template_value(&val, cfg) {
+                            found.push(Problem {
+                                id: None,
+                                path: Some(tpath),
+                                message: e.to_string(),
+                            });
+                        }
                     }
                 }
             }
         }
 
         // 5. Config template references.
-        for spec in &cfg.types {
-            if let Some(ref tpl) = spec.template {
-                if !template_names.contains(tpl) {
-                    found.push(Problem {
-                        id: None,
-                        path: Some("config.yaml".into()),
-                        message: format!(
-                            "type `{}` references missing template `{tpl}`",
-                            spec.name
-                        ),
-                    });
+        if has_valid_config {
+            for spec in &cfg.types {
+                if let Some(ref tpl) = spec.template {
+                    if !template_names.contains(tpl) {
+                        found.push(Problem {
+                            id: None,
+                            path: Some("config.yaml".into()),
+                            message: format!(
+                                "type `{}` references missing template `{tpl}`",
+                                spec.name
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -541,15 +583,40 @@ impl Notebook {
 
     /// Parse a one-line capture expression and create the resulting item atomically.
     pub fn capture(&self, line: &str, overrides: Option<AddParams>) -> Result<Item> {
-        let parsed = self.parse(line)?;
+        let type_override = overrides
+            .as_ref()
+            .and_then(|ov| ov.item_type.as_deref())
+            .map(clean_line)
+            .filter(|s| !s.is_empty());
+        let has_override_parent = overrides
+            .as_ref()
+            .and_then(|ov| ov.parent.as_deref())
+            .is_some_and(|p| !p.trim().is_empty());
+
+        let parsed = {
+            let mut store = self.lock_store()?;
+            let config = store.config()?;
+            let items: Vec<Item> = store.items()?.into_values().collect();
+            let names = store.template_names();
+            let snap = Snapshot::new(items, config, self.now());
+            capture::parse_line_with_options(line, &snap, &names, type_override.as_deref())?
+        };
         if let Some(ref unclear) = parsed.unclear {
-            return Err(BnError::ambiguous(unclear.clone(), Vec::new()));
+            let only_place_unclear = has_override_parent
+                && parsed.parent_query.is_some()
+                && parsed.parent_id.is_none()
+                && unclear.starts_with("“@");
+            if !only_place_unclear {
+                return Err(BnError::ambiguous(unclear.clone(), Vec::new()));
+            }
         }
-        if let Some(ref pq) = parsed.parent_query {
-            if parsed.parent_id.is_none() {
-                return Err(BnError::not_found(format!(
-                    "there is no place matching “@{pq}”"
-                )));
+        if !has_override_parent {
+            if let Some(ref pq) = parsed.parent_query {
+                if parsed.parent_id.is_none() {
+                    return Err(BnError::not_found(format!(
+                        "there is no place matching “@{pq}”"
+                    )));
+                }
             }
         }
 
@@ -605,13 +672,28 @@ impl Notebook {
             if ov.focus.is_some() {
                 params.focus = ov.focus;
             }
-            if ov.due.is_some() {
+            let ov_has_due = ov.due.is_some();
+            let ov_has_start = ov.start.is_some();
+            let ov_has_end = ov.end.is_some();
+            if ov_has_due {
                 params.due = ov.due;
+                if !ov_has_start {
+                    params.start = None;
+                    if !ov_has_end {
+                        params.end = None;
+                    }
+                }
             }
-            if ov.start.is_some() {
+            if ov_has_start {
                 params.start = ov.start;
+                if !ov_has_due {
+                    params.due = None;
+                }
+                if !ov_has_end {
+                    params.end = None;
+                }
             }
-            if ov.end.is_some() {
+            if ov_has_end {
                 params.end = ov.end;
             }
             if ov.repeat.is_some() {
@@ -689,7 +771,13 @@ impl Notebook {
         let (item, _) = store.run_change(&actor, None, "update", "tasks", |tx| {
             if let Some(ref expected) = patch.expect_version {
                 let current_head = tx.store().history().head()?.unwrap_or_default();
-                if current_head != *expected {
+                let exp_trimmed = expected.trim();
+                let resolved_expected = tx
+                    .store()
+                    .history()
+                    .resolve(exp_trimmed)
+                    .unwrap_or_else(|_| exp_trimmed.to_string());
+                if current_head != resolved_expected {
                     return Err(BnError::conflict(
                         "notebook changed since you loaded it; refresh and try again",
                     ));
@@ -720,9 +808,17 @@ impl Notebook {
             let snap = self.snapshot()?;
             let item = snap.resolve(ref_str, true)?;
             let kind = snap.effective_type(item);
+            let raw_closed = kind.state(&item.status).is_closed();
+            let eff_closed = snap.state(item).is_closed();
+            if eff_closed && !raw_closed && kind.passes {
+                return Err(BnError::invalid(format!(
+                    "“{}” already passed; reschedule its start date to reopen it",
+                    item.title
+                )));
+            }
             (
                 item.id.clone(),
-                snap.state(item).is_closed(),
+                eff_closed,
                 kind.default_status().to_string(),
             )
         };
@@ -777,9 +873,13 @@ impl Notebook {
 
             if !cancel {
                 if let Some(ref rep) = old.repeat {
-                    let (cur_s, cur_e) = snap.current_span(&old);
-                    let base_str = cur_s
-                        .clone()
+                    // Anchor on the stored on-disk schedule (not dynamically projected `current_span`)
+                    // so completing an elapsed `passes: true` repeating event advances once
+                    // and shifts children by the exact stored-to-next delta.
+                    let stored_s = snap.stored_date(&old);
+                    let stored_e = snap.stored_end(&old);
+                    let base_str = stored_s
+                        .map(str::to_string)
                         .unwrap_or_else(|| finish_day.format("%Y-%m-%d").to_string());
                     let base_day = dates::day(&base_str)?;
                     let rule = repeat::read_stored(rep)?.pinned(base_day);
@@ -793,7 +893,7 @@ impl Notebook {
                         let (moved_s, moved_e) = dates::on_day(
                             &next_day.format("%Y-%m-%d").to_string(),
                             &base_str,
-                            cur_e.as_deref(),
+                            stored_e,
                         )?;
 
                         let mut next_item = old.clone();
@@ -841,9 +941,12 @@ impl Notebook {
             let target_state = if cancel { State::Dropped } else { State::Done };
             let target_status = kind
                 .status_for(target_state)
-                .or_else(|| kind.status_for(State::Done))
-                .or_else(|| kind.status_for(State::Dropped))
-                .unwrap_or_else(|| if cancel { "archived" } else { "done" })
+                .ok_or_else(|| {
+                    BnError::invalid(format!(
+                        "type `{}` has no `{target_state}` status",
+                        kind.name
+                    ))
+                })?
                 .to_string();
 
             let mut updated = old.clone();
@@ -898,8 +1001,12 @@ impl Notebook {
                 .clone()
                 .unwrap_or_else(|| today.format("%Y-%m-%d").to_string());
             let base_day = dates::day(&base_str)?;
-            let rule = repeat::read_stored(rep)?.pinned(base_day);
-            let Some(next_day) = rule.next(base_day, base_day.max(today)) else {
+            let stored_day = snap
+                .stored_date(&old)
+                .and_then(|s| dates::day(s).ok())
+                .unwrap_or(base_day);
+            let rule = repeat::read_stored(rep)?.pinned(stored_day);
+            let Some(next_day) = rule.next(stored_day, base_day.max(today)) else {
                 return Err(BnError::invalid(format!(
                     "“{}” has no further occurrences",
                     old.title
@@ -931,7 +1038,7 @@ impl Notebook {
             next_item.updated = stamp(now);
             next_item.updated_by = actor.clone();
 
-            reopen_children_for_next_round(tx, &snap, &old, base_day, next_day, now, &actor)?;
+            reopen_children_for_next_round(tx, &snap, &old, stored_day, next_day, now, &actor)?;
 
             tx.add_part(format!(
                 "{}: skipped, next {}",
@@ -967,17 +1074,13 @@ impl Notebook {
         )
     }
 
-    /// Set or toggle `focus` on an item.
+    /// Set or toggle `focus` on an item (toggles evaluate under the write lock).
     pub fn focus(&self, ref_str: &str, on: Option<bool>) -> Result<Item> {
-        let (id, next_focus) = {
-            let snap = self.snapshot()?;
-            let item = snap.resolve(ref_str, true)?;
-            (item.id.clone(), on.unwrap_or(!item.focus))
-        };
         self.update(
-            &id,
+            ref_str,
             UpdatePatch {
-                focus: Some(next_focus),
+                focus: on,
+                focus_toggle: on.is_none(),
                 ..Default::default()
             },
         )
@@ -1470,6 +1573,15 @@ impl Notebook {
                 }
             };
 
+            // Keep plane metadata accurate when reverting an explicit KB-only commit.
+            if !target_paths.is_empty()
+                && target_paths
+                    .keys()
+                    .all(|p| p == "kb" || p.starts_with("kb/"))
+            {
+                tx.set_plane("kb");
+            }
+
             for (path, (_, after)) in &target_paths {
                 if current_tree.get(path) != after.as_ref() {
                     return Err(BnError::conflict(format!(
@@ -1478,6 +1590,24 @@ impl Notebook {
                     )));
                 }
             }
+
+            let pre_snap = Snapshot::new(
+                tx.items()?.values().cloned().collect(),
+                config.clone(),
+                now,
+            );
+            let pre_parent_cycled: HashSet<String> = pre_snap
+                .items()
+                .iter()
+                .filter(|i| item_has_parent_cycle(i, &pre_snap))
+                .map(|i| i.id.clone())
+                .collect();
+            let pre_blocker_cycled: HashSet<String> = pre_snap
+                .items()
+                .iter()
+                .filter(|i| item_has_blocker_cycle(i, &pre_snap))
+                .map(|i| i.id.clone())
+                .collect();
 
             // Safety check 1: Refuse undoing a creation if surviving items depend on it as parent.
             let going_ids: HashSet<String> = target_paths
@@ -1504,7 +1634,7 @@ impl Notebook {
                 }
             }
 
-            // Predict post-undo surviving item IDs so we catch restorations into deleted parents.
+            // Predict post-undo surviving item IDs so we catch restorations into deleted parents/blockers.
             let mut post_ids: HashSet<String> = tx.items()?.keys().cloned().collect();
             for (path, (before, _)) in &target_paths {
                 if let Some(id) = item_id_from_path(path) {
@@ -1531,17 +1661,28 @@ impl Notebook {
                         let bytes = blobs.get(sha).ok_or_else(|| {
                             BnError::git(format!("blob {sha} is missing from git history"))
                         })?;
-                        // Safety check 2: If restoring an item whose parent was deleted in a later
-                        // commit, clear its dangling `parent` cleanly instead of corrupting the tree.
+                        // Safety check 2: If restoring an item whose parent or blocker was deleted
+                        // in a later commit, scrub dangling links cleanly instead of corrupting state.
                         if let Some(id) = item_id_from_path(path) {
                             if let Ok(text) = std::str::from_utf8(bytes) {
                                 if let Ok(mut restored) = parse_item(text, id) {
+                                    let mut modified = false;
                                     if let Some(ref pid) = restored.parent {
                                         if !post_ids.contains(pid) {
                                             restored.parent = None;
-                                            tx.write_item(&restored)?;
-                                            continue;
+                                            modified = true;
                                         }
+                                    }
+                                    let orig_blockers = restored.blocked_by.len();
+                                    restored
+                                        .blocked_by
+                                        .retain(|bid| bid != id && post_ids.contains(bid));
+                                    if restored.blocked_by.len() != orig_blockers {
+                                        modified = true;
+                                    }
+                                    if modified {
+                                        tx.write_item(&restored)?;
+                                        continue;
                                     }
                                 }
                             }
@@ -1551,16 +1692,45 @@ impl Notebook {
                 }
             }
 
-            // Guard against introducing a parent cycle via out-of-order undo.
+            // Safety check 3: Scrub dangling `blocked_by` references from surviving items
+            // when undoing an item creation removes those IDs.
+            if !going_ids.is_empty() {
+                let survivors: Vec<Item> = tx
+                    .items()?
+                    .values()
+                    .filter(|i| !going_ids.contains(&i.id))
+                    .cloned()
+                    .collect();
+                for mut surv in survivors {
+                    let orig_len = surv.blocked_by.len();
+                    surv.blocked_by.retain(|bid| !going_ids.contains(bid));
+                    if surv.blocked_by.len() != orig_len {
+                        surv.updated = stamp(now);
+                        surv.updated_by = actor.clone();
+                        tx.write_item(&surv)?;
+                    }
+                }
+            }
+
+            // Guard against introducing a parent or blocker cycle via out-of-order undo.
             let post_snap = Snapshot::new(
                 tx.items()?.values().cloned().collect(),
                 config.clone(),
                 now,
             );
             for item in post_snap.items() {
-                if item_has_parent_cycle(item, &post_snap) {
+                if !pre_parent_cycled.contains(&item.id) && item_has_parent_cycle(item, &post_snap)
+                {
                     return Err(BnError::conflict(format!(
                         "undoing “{}” would create a parent cycle; undo later changes first",
+                        commit.summary
+                    )));
+                }
+                if !pre_blocker_cycled.contains(&item.id)
+                    && item_has_blocker_cycle(item, &post_snap)
+                {
+                    return Err(BnError::conflict(format!(
+                        "undoing “{}” would create a blocker cycle; undo later changes first",
                         commit.summary
                     )));
                 }
@@ -1588,7 +1758,8 @@ impl Notebook {
             .ok_or_else(|| BnError::git("could not read back undo commit"))
     }
 
-    /// Recover a deleted (or historical) item from git history, clearing its parent if missing.
+    /// Recover a deleted (or historical) item from git history, clearing dangling/cyclic
+    /// parent and blocker links and syncing tracked attachment files.
     pub fn restore(&self, id: &str, rev: Option<&str>) -> Result<Item> {
         let now = self.now();
         let actor = self.actor.clone();
@@ -1602,14 +1773,11 @@ impl Notebook {
                 config.clone(),
                 now,
             );
-            let target_id = if snap.get(id).is_some() || is_valid_id(id) {
-                id.to_string()
-            } else {
-                snap.resolve(id, false)?.id.clone()
-            };
+            let target_id = resolve_restore_target_id(id, rev, &snap, &hist)?;
             let rel_item = format!("items/{target_id}.yaml");
+            let head_tree = hist.tree(None)?;
 
-            let (source_rev, blob_sha, tree_rev_for_files) = match rev {
+            let (source_rev, mut restored, tree_rev_for_files) = match rev {
                 Some(r) => {
                     let resolved = hist.resolve(r)?;
                     let tree = hist.tree(Some(&resolved))?;
@@ -1619,90 +1787,79 @@ impl Notebook {
                             &resolved[..7.min(resolved.len())]
                         ))
                     })?;
-                    (resolved.clone(), sha, Some(resolved))
+                    let blobs = hist.blobs(&[sha.clone()])?;
+                    let item_bytes = blobs.get(&sha).ok_or_else(|| {
+                        BnError::git(format!("missing item blob {sha} in history"))
+                    })?;
+                    let item_text = std::str::from_utf8(item_bytes)
+                        .map_err(|_| BnError::invalid("historical item file is not valid UTF-8"))?;
+                    let parsed = parse_item(item_text, &target_id)?;
+                    (resolved.clone(), parsed, Some(resolved))
                 }
                 None => {
-                    let commits =
-                        hist.log(Some(&[rel_item.clone()]), None, None, None)?;
-                    let mut found: Option<(String, String, Option<String>)> = None;
+                    // Walk commits newest-first past any unparseable/corrupt YAML blobs
+                    // (e.g. a hand-corrupted file auto-committed before `restore`).
+                    let commits = hist.log(Some(&[rel_item.clone()]), None, None, None)?;
+                    let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
+                    let mut seen_shas: HashSet<String> = HashSet::new();
                     for c in commits {
                         if let Some((before, after)) = c.paths.get(&rel_item) {
-                            if after.is_none() {
-                                if let Some(bsha) = before {
-                                    // Parent commit has the files right before deletion.
-                                    let parent_tree_rev = hist
-                                        .git(
-                                            &["rev-parse", "-q", "--verify", &format!("{}^", c.rev)],
-                                            None,
-                                            &[0, 1],
-                                        )
-                                        .ok()
-                                        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-                                        .filter(|s| !s.is_empty());
-                                    found = Some((c.rev.clone(), bsha.clone(), parent_tree_rev));
+                            let parent_rev = || {
+                                hist.git(
+                                    &["rev-parse", "-q", "--verify", &format!("{}^", c.rev)],
+                                    None,
+                                    &[0, 1],
+                                )
+                                .ok()
+                                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                                .filter(|s| !s.is_empty())
+                            };
+                            if let Some(asha) = after {
+                                if seen_shas.insert(asha.clone()) {
+                                    candidates.push((c.rev.clone(), asha.clone(), Some(c.rev.clone())));
+                                }
+                            }
+                            if let Some(bsha) = before {
+                                if seen_shas.insert(bsha.clone()) {
+                                    candidates.push((c.rev.clone(), bsha.clone(), parent_rev()));
+                                }
+                            }
+                        }
+                    }
+                    let all_shas: Vec<String> =
+                        candidates.iter().map(|(_, s, _)| s.clone()).collect();
+                    let blobs = hist.blobs(&all_shas)?;
+                    let mut found: Option<(String, Item, Option<String>)> = None;
+                    for (crev, sha, tree_rev) in candidates {
+                        if let Some(bytes) = blobs.get(&sha) {
+                            if let Ok(text) = std::str::from_utf8(bytes) {
+                                if let Ok(parsed) = parse_item(text, &target_id) {
+                                    found = Some((crev, parsed, tree_rev));
                                     break;
                                 }
-                            } else if let Some(asha) = after {
-                                found = Some((c.rev.clone(), asha.clone(), Some(c.rev.clone())));
-                                break;
                             }
                         }
                     }
                     found.ok_or_else(|| {
                         BnError::not_found(format!(
-                            "no history found for item “{target_id}”"
+                            "no valid history found for item “{target_id}”"
                         ))
                     })?
                 }
             };
 
-            let mut shas_to_fetch = vec![blob_sha.clone()];
             let files_tree = match tree_rev_for_files.as_deref() {
                 Some(tr) => hist.tree(Some(tr)).unwrap_or_default(),
                 None => BTreeMap::new(),
             };
-            let files_prefix = format!("files/{target_id}/");
-            for (p, sha) in &files_tree {
-                if p.starts_with(&files_prefix) {
-                    shas_to_fetch.push(sha.clone());
-                }
-            }
-            let blobs = hist.blobs(&shas_to_fetch)?;
-            let item_bytes = blobs.get(&blob_sha).ok_or_else(|| {
-                BnError::git(format!("missing item blob {blob_sha} in history"))
-            })?;
-            let item_text = std::str::from_utf8(item_bytes)
-                .map_err(|_| BnError::invalid("historical item file is not valid UTF-8"))?;
-            let mut restored = parse_item(item_text, &target_id)?;
-
-            // Restore any missing file attachments from the historical tree.
-            for att in &mut restored.attachments {
-                if att.kind == AttachmentKind::File {
-                    let rel_file = format!("files/{target_id}/{}", att.target);
-                    if let Some(fsha) = files_tree.get(&rel_file) {
-                        if let Some(fbytes) = blobs.get(fsha) {
-                            let disk_path = tx.store().home().join(&rel_file);
-                            if disk_path.is_file() {
-                                if fs::read(&disk_path).ok().as_deref() != Some(fbytes.as_slice()) {
-                                    let new_name = free_attachment_name(
-                                        tx.store().home(),
-                                        &target_id,
-                                        &att.target,
-                                    );
-                                    tx.write_bytes(
-                                        &format!("files/{target_id}/{new_name}"),
-                                        Some(fbytes),
-                                        false,
-                                    )?;
-                                    att.target = new_name;
-                                }
-                            } else {
-                                tx.write_bytes(&rel_file, Some(fbytes), false)?;
-                            }
-                        }
-                    }
-                }
-            }
+            restore_item_attachments(
+                tx,
+                &hist,
+                &target_id,
+                &mut restored,
+                &files_tree,
+                &head_tree,
+            )?;
 
             // Clear dangling or cyclic parent cleanly.
             if let Some(ref pid) = restored.parent {
@@ -1715,6 +1872,13 @@ impl Notebook {
                 }
             }
 
+            // Scrub dangling, repeating, or cyclic `blocked_by` references.
+            restored.blocked_by.retain(|bid| {
+                bid != &target_id
+                    && snap.get(bid).is_some_and(|b| b.repeat.is_none())
+                    && !has_blocker_path(&snap, bid, &target_id)
+            });
+
             restored.updated = stamp(now);
             restored.updated_by = actor.clone();
 
@@ -1724,6 +1888,138 @@ impl Notebook {
             Ok(restored)
         })?;
         Ok(item)
+    }
+
+    /// Restore every Plane 1 item touched by commit `rev` in a single atomic transaction:
+    /// - Deletions restore the commit's before-image (from `rev^`).
+    /// - Additions and edits restore the commit's after-image (from `rev`).
+    ///
+    /// Parent and `blocked_by` links are validated against the combined post-restore item set
+    /// so restoring a deleted branch preserves parent-child links regardless of ID ordering.
+    pub fn restore_commit_items(&self, rev: &str) -> Result<usize> {
+        let now = self.now();
+        let actor = self.actor.clone();
+        let mut store = self.lock_store()?;
+        let config = store.config()?;
+
+        let (count, _) = store.run_change(&actor, None, "restore", "tasks", |tx| {
+            let hist = tx.store().history().clone();
+            let commit = hist
+                .log(None, None, Some(rev), Some(1))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| BnError::not_found(format!("there is no revision “{rev}”")))?;
+
+            let mut specs: Vec<(String, String, bool)> = Vec::new();
+            for (path, (before, after)) in &commit.paths {
+                if let Some(id) = item_id_from_path(path) {
+                    if let Some(asha) = after {
+                        specs.push((id.to_string(), asha.clone(), false));
+                    } else if let Some(bsha) = before {
+                        specs.push((id.to_string(), bsha.clone(), true));
+                    }
+                }
+            }
+            if specs.is_empty() {
+                return Ok(0);
+            }
+
+            let head_tree = hist.tree(None)?;
+            let commit_tree = hist.tree(Some(&commit.rev)).unwrap_or_default();
+            let parent_tree = if specs.iter().any(|(_, _, from_parent)| *from_parent) {
+                let parent_rev = hist
+                    .git(
+                        &["rev-parse", "-q", "--verify", &format!("{}^", commit.rev)],
+                        None,
+                        &[0, 1],
+                    )
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match parent_rev.as_deref() {
+                    Some(pr) => hist.tree(Some(pr)).unwrap_or_default(),
+                    None => BTreeMap::new(),
+                }
+            } else {
+                BTreeMap::new()
+            };
+
+            let item_shas: Vec<String> = specs.iter().map(|(_, s, _)| s.clone()).collect();
+            let item_blobs = hist.blobs(&item_shas)?;
+
+            let mut restored_map: BTreeMap<String, (Item, bool)> = BTreeMap::new();
+            for (id, sha, from_parent) in specs {
+                let bytes = item_blobs.get(&sha).ok_or_else(|| {
+                    BnError::git(format!("missing item blob {sha} in history"))
+                })?;
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| BnError::invalid("historical item file is not valid UTF-8"))?;
+                let parsed = parse_item(text, &id)?;
+                restored_map.insert(id, (parsed, from_parent));
+            }
+
+            // Build combined post-restore map so parent & blocker links validate against
+            // BOTH existing surviving items AND every item being restored together.
+            let mut combined: BTreeMap<String, Item> = tx.items()?.clone();
+            for (id, (item, _)) in &restored_map {
+                combined.insert(id.clone(), item.clone());
+            }
+
+            // Clean dangling/cyclic parents and blockers across the restored set.
+            let restored_ids: Vec<String> = restored_map.keys().cloned().collect();
+            for id in &restored_ids {
+                let post_snap = Snapshot::new(
+                    combined.values().cloned().collect(),
+                    config.clone(),
+                    now,
+                );
+                let (item, _) = restored_map.get_mut(id).unwrap();
+                if let Some(ref pid) = item.parent {
+                    if pid == id
+                        || !combined.contains_key(pid)
+                        || item_has_parent_cycle(item, &post_snap)
+                    {
+                        item.parent = None;
+                        if let Some(c) = combined.get_mut(id) {
+                            c.parent = None;
+                        }
+                    }
+                }
+                item.blocked_by.retain(|bid| {
+                    bid != id
+                        && combined.get(bid).is_some_and(|b| b.repeat.is_none())
+                        && !has_blocker_path(&post_snap, bid, id)
+                });
+                if let Some(c) = combined.get_mut(id) {
+                    c.blocked_by = item.blocked_by.clone();
+                }
+            }
+
+            let count = restored_map.len();
+            let short_rev = &commit.rev[..7.min(commit.rev.len())];
+            for (id, (mut item, from_parent)) in restored_map {
+                let files_tree = if from_parent {
+                    &parent_tree
+                } else {
+                    &commit_tree
+                };
+                restore_item_attachments(
+                    tx,
+                    &hist,
+                    &id,
+                    &mut item,
+                    files_tree,
+                    &head_tree,
+                )?;
+                item.updated = stamp(now);
+                item.updated_by = actor.clone();
+                tx.write_item(&item)?;
+            }
+
+            tx.set_summary(format!("Restored {count} item(s) from {short_rev}"));
+            Ok(count)
+        })?;
+        Ok(count)
     }
 
     // --- Editor Round-trip (`as_text` / `replace_text`) ---
@@ -1740,7 +2036,8 @@ impl Notebook {
 
     /// Save edited text back to an item.
     ///
-    /// - When `record_mode == false`: replaces `body` (explicitly allowing clearing to `""`).
+    /// - When `record_mode == false`: replaces `body` (explicitly allowing clearing to `""`),
+    ///   rejecting concurrent edits to `body` with [`BnError::Conflict`].
     /// - When `record_mode == true`: performs a 3-way merge of YAML fields against `original`
     ///   so concurrent edits to untouched fields are preserved while conflicting edits raise
     ///   [`BnError::Conflict`].
@@ -1752,19 +2049,42 @@ impl Notebook {
         record_mode: bool,
     ) -> Result<Item> {
         if !record_mode {
-            if edited == original {
+            let expected_before = clean_text(original);
+            let cleaned_edited = clean_text(edited);
+            if edited == original || cleaned_edited == expected_before {
                 return self.get(ref_str);
             }
-            let cleaned = clean_text(edited);
-            let patch = UpdatePatch {
-                description: if cleaned.is_empty() {
-                    PatchField::Clear
-                } else {
-                    PatchField::Set(cleaned)
-                },
-                ..Default::default()
-            };
-            return self.update(ref_str, patch);
+            let now = self.now();
+            let actor = self.actor.clone();
+            let mut store = self.lock_store()?;
+            let config = store.config()?;
+
+            let (item, _) = store.run_change(&actor, None, "edit", "tasks", |tx| {
+                let snap = Snapshot::new(
+                    tx.items()?.values().cloned().collect(),
+                    config.clone(),
+                    now,
+                );
+                let old = snap.resolve(ref_str, true)?.clone();
+                if old.body != expected_before && old.body != cleaned_edited {
+                    return Err(BnError::conflict(format!(
+                        "the description of “{}” was also changed while you were editing",
+                        old.title
+                    )));
+                }
+                if old.body == cleaned_edited {
+                    return Ok(old);
+                }
+                let mut new = old.clone();
+                new.body = cleaned_edited.clone();
+                new.updated = stamp(now);
+                new.updated_by = actor.clone();
+                let summary = describe_diff(&snap, &old, &new);
+                tx.add_part(format!("{}: {summary}", old.title));
+                tx.write_item(&new)?;
+                Ok(new)
+            })?;
+            return Ok(item);
         }
 
         let now = self.now();
@@ -1966,7 +2286,13 @@ fn create_item_in_tx(
     let mut due = parse_opt_date(params.due.as_deref().or(tpl_fields.due.as_deref()), now_naive)?;
     let mut start =
         parse_opt_date(params.start.as_deref().or(tpl_fields.start.as_deref()), now_naive)?;
-    let mut end = parse_opt_date(params.end.as_deref().or(tpl_fields.end.as_deref()), now_naive)?;
+    let raw_end = params
+        .end
+        .as_deref()
+        .or(tpl_fields.end.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut end: Option<String> = None;
 
     // Repeat rule parsing + initial date fitting.
     let mut repeat_str: Option<String> = None;
@@ -1985,18 +2311,35 @@ fn create_item_in_tx(
             DateField::Due
         };
         if active_field == DateField::Start {
-            if start.is_none() {
+            if let Some(ref existing_s) = start {
+                if let Some(ref ps) = parsed.start {
+                    if ps.contains('T') && !existing_s.contains('T') {
+                        let (ms, me) = dates::on_day(existing_s, ps, parsed.end.as_deref())?;
+                        start = Some(ms);
+                        if raw_end.is_none() && me.is_some() {
+                            end = me;
+                        }
+                    }
+                }
+            } else {
                 start = parsed.start.or_else(|| {
                     Some(rule.first(today).format("%Y-%m-%d").to_string())
                 });
-            }
-            if end.is_none() {
-                end = parsed.end;
+                if raw_end.is_none() {
+                    end = parsed.end;
+                }
             }
             let base_d = dates::day(start.as_deref().unwrap())?;
             repeat_str = Some(rule.pinned(base_d).to_string());
         } else {
-            if due.is_none() {
+            if let Some(ref existing_d) = due {
+                if let Some(ref ps) = parsed.start {
+                    if ps.contains('T') && !existing_d.contains('T') {
+                        let (md, _) = dates::on_day(existing_d, ps, None)?;
+                        due = Some(md);
+                    }
+                }
+            } else {
                 due = parsed.start.or_else(|| {
                     Some(rule.first(today).format("%Y-%m-%d").to_string())
                 });
@@ -2004,6 +2347,15 @@ fn create_item_in_tx(
             let base_d = dates::day(due.as_deref().unwrap())?;
             repeat_str = Some(rule.pinned(base_d).to_string());
         }
+    }
+
+    if let Some(eraw) = raw_end {
+        let Some(st) = start.as_deref() else {
+            return Err(BnError::invalid(
+                "cannot set `end` without a `start` date",
+            ));
+        };
+        end = Some(dates::parse_end(eraw, st, now_naive)?);
     }
 
     if end.is_some() && start.is_none() {
@@ -2062,6 +2414,12 @@ fn create_item_in_tx(
         let blocker = snap.resolve(&raw_b, true)?;
         if blocker.id == id {
             return Err(BnError::invalid("an item cannot block itself"));
+        }
+        if blocker.repeat.is_some() {
+            return Err(BnError::invalid(format!(
+                "repeating item “{}” cannot be a blocker",
+                blocker.title
+            )));
         }
         blocked_by.push(blocker.id.clone());
     }
@@ -2299,14 +2657,15 @@ fn apply_update_patch(
     if let Some(p) = patch.priority {
         new.priority = p;
     }
-    if let Some(f) = patch.focus {
+    if patch.focus_toggle {
+        new.focus = !old.focus;
+    } else if let Some(f) = patch.focus {
         new.focus = f;
     }
 
     // Convenience `when` field.
-    let mut when_touched_dates = false;
+    let mut when_set_span = false;
     if let Some(ref w) = patch.when {
-        when_touched_dates = true;
         let trimmed = w.trim();
         if trimmed.is_empty() {
             match snap.date_field(&new) {
@@ -2321,6 +2680,7 @@ fn apply_update_patch(
         } else {
             let (s, e) = dates::parse_span(trimmed, now_naive)?;
             if e.is_some() {
+                when_set_span = true;
                 new.start = Some(s);
                 new.end = e;
                 new.due = None;
@@ -2332,17 +2692,15 @@ fn apply_update_patch(
                     }
                     DateField::Due => {
                         new.due = Some(s);
-                        if new.start.is_some() && new.end.is_some() {
-                            new.start = None;
-                            new.end = None;
-                        }
+                        new.start = None;
+                        new.end = None;
                     }
                 }
             }
         }
     }
 
-    // Explicit date field patches.
+    // Explicit `due` and `start` patches.
     match &patch.due {
         PatchField::Keep => {}
         PatchField::Clear => new.due = None,
@@ -2353,15 +2711,73 @@ fn apply_update_patch(
         PatchField::Clear => new.start = None,
         PatchField::Set(s) => new.start = Some(dates::parse(s, now_naive)?),
     }
+
+    // Relative date shifts evaluated against the locked item's current dates.
+    if let Some(ref ws) = patch.when_shift {
+        let field = match spec.date {
+            DateField::Due => {
+                if new.due.is_some() {
+                    DateField::Due
+                } else if new.start.is_some() {
+                    DateField::Start
+                } else {
+                    DateField::Due
+                }
+            }
+            DateField::Start => {
+                if new.start.is_some() {
+                    DateField::Start
+                } else if new.due.is_some() {
+                    DateField::Due
+                } else {
+                    DateField::Start
+                }
+            }
+        };
+        match field {
+            DateField::Due => {
+                new.due = Some(dates::shift(new.due.as_deref(), ws, today)?);
+            }
+            DateField::Start => {
+                new.start = Some(dates::shift(new.start.as_deref(), ws, today)?);
+            }
+        }
+    }
+    if let Some(ref ds) = patch.due_shift {
+        new.due = Some(dates::shift(new.due.as_deref(), ds, today)?);
+    }
+    if let Some(ref ss) = patch.start_shift {
+        new.start = Some(dates::shift(new.start.as_deref(), ss, today)?);
+    }
+
+    // Explicit `end` patch anchored to `new.start` (not wall-clock `now`).
     match &patch.end {
         PatchField::Keep => {}
         PatchField::Clear => new.end = None,
-        PatchField::Set(s) => new.end = Some(dates::parse(s, now_naive)?),
+        PatchField::Set(s) => {
+            let Some(st) = new.start.as_deref() else {
+                return Err(BnError::invalid(
+                    "cannot set `end` without a `start` date",
+                ));
+            };
+            new.end = Some(dates::parse_end(s, st, now_naive)?);
+        }
+    }
+    if let Some(ref es) = patch.end_shift {
+        if new.start.is_none() {
+            return Err(BnError::invalid(
+                "cannot set `end` without a `start` date",
+            ));
+        }
+        let base = new.end.as_deref().or(new.start.as_deref());
+        new.end = Some(dates::shift(base, es, today)?);
     }
 
-    // If `start` shifted and `end` was not explicitly touched, preserve duration via `dates::follow`.
-    if !when_touched_dates
+    // If `start` shifted (including via single-date `when=`) and `end` was not explicitly
+    // replaced, preserve duration via `dates::follow`.
+    if !when_set_span
         && patch.end.is_keep()
+        && patch.end_shift.is_none()
         && new.start != old.start
         && old.start.is_some()
         && old.end.is_some()
@@ -2380,7 +2796,7 @@ fn apply_update_patch(
         }
     }
 
-    // Repeat update + fitting.
+    // Repeat update + fitting (including applying explicit repeat times onto existing schedules).
     match &patch.repeat {
         PatchField::Keep => {}
         PatchField::Clear => new.repeat = None,
@@ -2388,6 +2804,16 @@ fn apply_update_patch(
             if raw_rep.trim().is_empty() {
                 new.repeat = None;
             } else {
+                if let Some(dep) = snap
+                    .items()
+                    .iter()
+                    .find(|i| i.id != old.id && i.blocked_by.contains(&old.id))
+                {
+                    return Err(BnError::invalid(format!(
+                        "“{}” blocks “{}”, so it cannot repeat",
+                        old.title, dep.title
+                    )));
+                }
                 let parsed = repeat::parse(raw_rep, now_naive)?;
                 let rule = parsed.rule;
                 let has_date = new.due.is_some() || new.start.is_some();
@@ -2400,6 +2826,40 @@ fn apply_update_patch(
                         new.end = parsed.end;
                     } else {
                         new.due = Some(init_start);
+                    }
+                } else if let Some(ref ps) = parsed.start {
+                    // Apply explicit repeat times (e.g. `every wed 2pm-3pm`) onto the existing schedule.
+                    if ps.contains('T') {
+                        let anchor_str = new
+                            .start
+                            .as_deref()
+                            .or(new.due.as_deref())
+                            .unwrap()
+                            .to_string();
+                        let anchor_day = dates::day(&anchor_str)?;
+                        let day_str = anchor_day.format("%Y-%m-%d").to_string();
+                        let (moved_s, moved_e) =
+                            dates::on_day(&day_str, ps, parsed.end.as_deref())?;
+                        if parsed.end.is_some()
+                            || new.start.is_some()
+                            || spec.date == DateField::Start
+                        {
+                            let prev_start = new.start.clone();
+                            let prev_end = new.end.clone();
+                            new.start = Some(moved_s.clone());
+                            if parsed.end.is_some() {
+                                new.end = moved_e;
+                            } else if let (Some(ps_old), Some(pe_old)) =
+                                (prev_start.as_deref(), prev_end.as_deref())
+                            {
+                                new.end = dates::follow(ps_old, pe_old, &moved_s)?;
+                            }
+                            if parsed.end.is_some() && old.start.is_none() {
+                                new.due = None;
+                            }
+                        } else {
+                            new.due = Some(moved_s);
+                        }
                     }
                 }
                 let anchor_str = new
@@ -2480,25 +2940,22 @@ fn apply_update_patch(
         }
     }
 
-    // Blocked_by.
+    // Blocked_by (with centralized repeating-blocker and direct/transitive cycle validation).
+    let mut blockers_touched = false;
     if let Some(ref replace_blockers) = patch.blocked_by {
+        blockers_touched = true;
         let mut resolved = Vec::new();
         for raw in replace_blockers {
             let b = snap.resolve(raw, true)?;
-            if b.id == old.id {
-                return Err(BnError::invalid("an item cannot block itself"));
-            }
             resolved.push(b.id.clone());
         }
         new.blocked_by = dedup_strings(resolved);
     }
     if !patch.add_blocked_by.is_empty() {
+        blockers_touched = true;
         let mut combined = new.blocked_by.clone();
         for raw in &patch.add_blocked_by {
             let b = snap.resolve(raw, true)?;
-            if b.id == old.id {
-                return Err(BnError::invalid("an item cannot block itself"));
-            }
             combined.push(b.id.clone());
         }
         new.blocked_by = dedup_strings(combined);
@@ -2513,6 +2970,9 @@ fn apply_update_patch(
             }
         }
         new.blocked_by.retain(|bid| !remove_ids.contains(bid));
+    }
+    if blockers_touched {
+        validate_blocker_ids(snap, &old.id, &new.blocked_by)?;
     }
 
     // Description (`body`).
@@ -2571,7 +3031,10 @@ fn reopen_children_for_next_round(
         opt.as_deref().map(|s| {
             if let Ok(d) = dates::day(s) {
                 let moved = d + TimeDelta::days(shift_days);
-                format!("{}{}", moved.format("%Y-%m-%d"), &s[10..])
+                let target = moved.format("%Y-%m-%d").to_string();
+                dates::on_day(&target, s, None)
+                    .map(|(shifted, _)| shifted)
+                    .unwrap_or(target)
             } else {
                 s.to_string()
             }
@@ -2582,11 +3045,23 @@ fn reopen_children_for_next_round(
         if desc.repeat.is_some() {
             continue;
         }
+        let kind = snap.effective_type(desc);
+        if kind.state(&desc.status) == State::Dropped {
+            continue;
+        }
+        let under_dropped_subcontainer = snap
+            .ancestors(&desc.id)
+            .into_iter()
+            .skip_while(|a| a.id != parent.id)
+            .skip(1)
+            .any(|a| snap.effective_type(a).state(&a.status) == State::Dropped);
+        if under_dropped_subcontainer {
+            continue;
+        }
         let mut updated = desc.clone();
         updated.due = shift_date(&desc.due);
         updated.start = shift_date(&desc.start);
         updated.end = shift_date(&desc.end);
-        let kind = snap.effective_type(desc);
         if kind.state(&desc.status) == State::Done {
             updated.status = kind.default_status().to_string();
             updated.closed = None;
@@ -2718,15 +3193,308 @@ fn free_attachment_name(home: &Path, item_id: &str, raw_name: &str) -> String {
 
 fn item_has_parent_cycle(item: &Item, snap: &Snapshot) -> bool {
     let mut visited = HashSet::new();
-    visited.insert(item.id.as_str());
     let mut cur = item.parent.as_deref();
     while let Some(pid) = cur {
-        if !visited.insert(pid) {
+        if pid == item.id.as_str() {
             return true;
+        }
+        if !visited.insert(pid) {
+            // Reached a cycle among ancestors that does not include `item.id`.
+            return false;
         }
         cur = snap.get(pid).and_then(|p| p.parent.as_deref());
     }
     false
+}
+
+fn has_blocker_path(snap: &Snapshot, start_id: &str, target_id: &str) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start_id];
+    while let Some(cur) = stack.pop() {
+        if cur == target_id {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(item) = snap.get(cur) {
+            for next in &item.blocked_by {
+                stack.push(next.as_str());
+            }
+        }
+    }
+    false
+}
+
+fn item_has_blocker_cycle(item: &Item, snap: &Snapshot) -> bool {
+    item.blocked_by
+        .iter()
+        .any(|bid| bid == &item.id || has_blocker_path(snap, bid, &item.id))
+}
+
+fn validate_blocker_ids(snap: &Snapshot, item_id: &str, blocker_ids: &[String]) -> Result<()> {
+    for bid in blocker_ids {
+        if bid == item_id {
+            return Err(BnError::invalid("an item cannot block itself"));
+        }
+        let Some(blocker) = snap.get(bid) else {
+            return Err(BnError::invalid(format!(
+                "`blocked_by` references unknown item “{bid}”"
+            )));
+        };
+        if blocker.repeat.is_some() {
+            return Err(BnError::invalid(format!(
+                "repeating item “{}” cannot be a blocker",
+                blocker.title
+            )));
+        }
+        if has_blocker_path(snap, &blocker.id, item_id) {
+            return Err(BnError::invalid(format!(
+                "blocker cycle: “{}” already depends on this item",
+                blocker.title
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_restore_target_id(
+    id: &str,
+    rev: Option<&str>,
+    snap: &Snapshot,
+    hist: &History,
+) -> Result<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(BnError::invalid("item reference cannot be empty"));
+    }
+
+    // 1. Exact ID on disk.
+    if snap.get(trimmed).is_some() {
+        return Ok(trimmed.to_string());
+    }
+
+    // 2. Strict match against current items (exact title / path / slug).
+    match snap.resolve(trimmed, false) {
+        Ok(item) => return Ok(item.id.clone()),
+        Err(err @ BnError::Ambiguous { .. }) => return Err(err),
+        Err(_) => {}
+    }
+
+    // 3. Scan historical deleted/missing `items/*.yaml` blobs for exact folded title match.
+    let query_folded = fold(trimmed);
+    let commits = hist.log(Some(&["items".to_string()]), None, None, None)?;
+    let mut missing_candidates: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for c in &commits {
+        for (path, (before, after)) in &c.paths {
+            let Some(item_id) = item_id_from_path(path) else {
+                continue;
+            };
+            if snap.get(item_id).is_some() {
+                continue;
+            }
+            let entry = missing_candidates.entry(item_id.to_string()).or_default();
+            if entry.len() >= 16 {
+                continue;
+            }
+            if let Some(asha) = after {
+                if !entry.iter().any(|(s, _)| s == asha) {
+                    entry.push((asha.clone(), c.at.clone()));
+                }
+            }
+            if let Some(bsha) = before {
+                if entry.len() < 16 && !entry.iter().any(|(s, _)| s == bsha) {
+                    entry.push((bsha.clone(), c.at.clone()));
+                }
+            }
+        }
+    }
+
+    if !missing_candidates.is_empty() {
+        let all_shas: Vec<String> = missing_candidates
+            .values()
+            .flat_map(|v| v.iter().map(|(s, _)| s.clone()))
+            .collect();
+        let blobs = hist.blobs(&all_shas)?;
+        let mut matches: Vec<(Item, String)> = Vec::new();
+        for (item_id, shas) in &missing_candidates {
+            for (sha, at) in shas {
+                if let Some(bytes) = blobs.get(sha) {
+                    if let Ok(text) = std::str::from_utf8(bytes) {
+                        if let Ok(parsed) = parse_item(text, item_id) {
+                            if fold(&parsed.title) == query_folded {
+                                matches.push((parsed, at.clone()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return Ok(matches[0].0.id.clone());
+        }
+        if matches.len() > 1 {
+            let candidates: Vec<Candidate> = matches
+                .into_iter()
+                .map(|(item, at)| {
+                    let day_label = dates::day(&at)
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|_| at);
+                    Candidate {
+                        mention: format!("@{}", item.id),
+                        id: item.id,
+                        item_type: item.item_type,
+                        title: item.title,
+                        status: format!("deleted {day_label}"),
+                        path: Vec::new(),
+                    }
+                })
+                .collect();
+            return Err(BnError::ambiguous(
+                format!(
+                    "“{trimmed}” matches {} deleted items; specify an id",
+                    candidates.len()
+                ),
+                candidates,
+            ));
+        }
+    }
+
+    // 3b. When an explicit `--rev` is given, also check titles at that revision
+    // (handles restoring an item by its former title before a later rename).
+    if let Some(r) = rev {
+        let resolved = hist.resolve(r)?;
+        let tree = hist.tree(Some(&resolved))?;
+        if is_valid_id(trimmed) && tree.contains_key(&format!("items/{trimmed}.yaml")) {
+            return Ok(trimmed.to_string());
+        }
+        let mut rev_items: Vec<(String, String)> = Vec::new();
+        for (p, sha) in &tree {
+            if let Some(item_id) = item_id_from_path(p) {
+                rev_items.push((item_id.to_string(), sha.clone()));
+            }
+        }
+        let shas: Vec<String> = rev_items.iter().map(|(_, s)| s.clone()).collect();
+        let blobs = hist.blobs(&shas)?;
+        let mut rev_matches: Vec<Item> = Vec::new();
+        for (item_id, sha) in rev_items {
+            if let Some(bytes) = blobs.get(&sha) {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if let Ok(parsed) = parse_item(text, &item_id) {
+                        if fold(&parsed.title) == query_folded {
+                            rev_matches.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        if rev_matches.len() == 1 {
+            return Ok(rev_matches[0].id.clone());
+        }
+        if rev_matches.len() > 1 {
+            let candidates: Vec<Candidate> = rev_matches
+                .into_iter()
+                .map(|item| Candidate {
+                    mention: format!("@{}", item.id),
+                    id: item.id,
+                    item_type: item.item_type,
+                    title: item.title,
+                    status: item.status,
+                    path: Vec::new(),
+                })
+                .collect();
+            return Err(BnError::ambiguous(
+                format!(
+                    "“{trimmed}” matches {} items at {r}; specify an id",
+                    candidates.len()
+                ),
+                candidates,
+            ));
+        }
+    }
+
+    // 4. Fallback to raw valid item ID (e.g. a deleted or hand-corrupted ID).
+    if is_valid_id(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
+    Err(BnError::not_found(format!(
+        "no item has the id or full title “{trimmed}”"
+    )))
+}
+
+fn restore_item_attachments(
+    tx: &mut crate::tasks::store::ChangeTx<'_>,
+    hist: &History,
+    target_id: &str,
+    restored: &mut Item,
+    files_tree: &BTreeMap<String, String>,
+    head_tree: &BTreeMap<String, String>,
+) -> Result<()> {
+    let files_prefix = format!("files/{target_id}/");
+    let mut shas_to_fetch: Vec<String> = Vec::new();
+    for att in &restored.attachments {
+        if att.kind == AttachmentKind::File {
+            let rel_file = format!("{files_prefix}{}", att.target);
+            if let Some(fsha) = files_tree.get(&rel_file) {
+                shas_to_fetch.push(fsha.clone());
+            }
+        }
+    }
+    let blobs = hist.blobs(&shas_to_fetch)?;
+
+    for att in &mut restored.attachments {
+        if att.kind == AttachmentKind::File {
+            let rel_file = format!("{files_prefix}{}", att.target);
+            if let Some(fsha) = files_tree.get(&rel_file) {
+                if let Some(fbytes) = blobs.get(fsha) {
+                    let disk_path = tx.store().home().join(&rel_file);
+                    if disk_path.is_file() {
+                        if fs::read(&disk_path).ok().as_deref() != Some(fbytes.as_slice()) {
+                            if head_tree.contains_key(&rel_file) {
+                                // Tracked file in git: safely restore historical bytes in place.
+                                tx.write_bytes(&rel_file, Some(fbytes), false)?;
+                            } else {
+                                // Untracked local file: preserve it by allocating a free name.
+                                let new_name = free_attachment_name(
+                                    tx.store().home(),
+                                    target_id,
+                                    &att.target,
+                                );
+                                tx.write_bytes(
+                                    &format!("{files_prefix}{new_name}"),
+                                    Some(fbytes),
+                                    false,
+                                )?;
+                                att.target = new_name;
+                            }
+                        }
+                    } else {
+                        tx.write_bytes(&rel_file, Some(fbytes), false)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Remove tracked `files/<id>/*` blobs from HEAD that are no longer referenced
+    // by the restored item's attachments.
+    let referenced: HashSet<&str> = restored
+        .attachments
+        .iter()
+        .filter(|a| a.kind == AttachmentKind::File)
+        .map(|a| a.target.as_str())
+        .collect();
+    for path in head_tree.keys() {
+        if let Some(fname) = path.strip_prefix(&files_prefix) {
+            if !referenced.contains(fname) {
+                tx.write_bytes(path, None, false)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn is_tasks_path(path: &str) -> bool {
@@ -2742,26 +3510,9 @@ fn item_id_from_path(path: &str) -> Option<&str> {
 
 fn find_last_undoable_tasks_commit(hist: &History) -> Result<Commit> {
     let commits = hist.log(None, None, None, None)?;
-    let mut undone: HashSet<String> = HashSet::new();
-
-    for commit in commits {
-        if undone.contains(&commit.rev) || commit.paths.is_empty() {
-            continue;
-        }
-        if let Some(ref u) = commit.undoes {
-            undone.insert(u.clone());
-            continue;
-        }
-        if commit.plane == "kb" || commit.op == "init" {
-            continue;
-        }
-        if !commit.paths.keys().any(|p| is_tasks_path(p)) {
-            continue;
-        }
-        return Ok(commit);
-    }
-
-    Err(BnError::invalid("there is nothing left to undo"))
+    find_last_undoable_commit(&commits, "tasks")
+        .cloned()
+        .ok_or_else(|| BnError::invalid("there is nothing left to undo"))
 }
 
 fn merge_by_id<T: Clone + PartialEq>(
@@ -2856,18 +3607,36 @@ fn validate_merged_item(
     }
 
     if let Some(ref rep) = merged.repeat {
+        if merged.due.is_none() && merged.start.is_none() {
+            return Err(BnError::invalid(
+                "a repeating item needs a `due` or `start` date",
+            ));
+        }
+        if let Some(dep) = snap
+            .items()
+            .iter()
+            .find(|i| i.id != current.id && i.blocked_by.contains(&current.id))
+        {
+            return Err(BnError::invalid(format!(
+                "“{}” blocks “{}”, so it cannot repeat",
+                merged.title, dep.title
+            )));
+        }
         merged.repeat = Some(repeat::check(rep, now_naive)?);
     }
 
-    for bid in &merged.blocked_by {
-        if bid == &current.id {
-            return Err(BnError::invalid("an item cannot block itself"));
+    validate_blocker_ids(snap, &current.id, &merged.blocked_by)?;
+
+    // Enforce closed / focus lifecycle transitions consistently with `apply_update_patch`.
+    let was_closed = cfg.state(&current.item_type, &current.status).is_closed();
+    let is_closed = spec.state(&merged.status).is_closed();
+    if is_closed {
+        if !(was_closed && merged.closed.is_some()) {
+            merged.closed = Some(stamp(now));
         }
-        if snap.get(bid).is_none() {
-            return Err(BnError::invalid(format!(
-                "`blocked_by` references unknown item “{bid}”"
-            )));
-        }
+        merged.focus = false;
+    } else if was_closed {
+        merged.closed = None;
     }
 
     // Verify any newly referenced file attachments exist on disk.

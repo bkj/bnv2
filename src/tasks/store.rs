@@ -79,7 +79,36 @@ pub fn is_valid_id(id: &str) -> bool {
     ID_RE.is_match(id)
 }
 
-/// Parse an item YAML document, rejecting duplicate mapping keys, and normalize via [`Item::normalize`].
+const KNOWN_ITEM_KEYS: &[&str] = &[
+    "id",
+    "type",
+    "title",
+    "status",
+    "parent",
+    "priority",
+    "focus",
+    "due",
+    "start",
+    "end",
+    "repeat",
+    "tags",
+    "color",
+    "ref",
+    "blocked_by",
+    "order",
+    "created",
+    "created_by",
+    "updated",
+    "updated_by",
+    "closed",
+    "extra",
+    "body",
+    "notes",
+    "attachments",
+];
+
+/// Parse an item YAML document, rejecting duplicate mapping keys, preserving unknown top-level
+/// keys inside [`Item::extra`], and normalizing via [`Item::normalize`].
 pub fn parse_item(text: &str, id: &str) -> Result<Item> {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     let NoDupYaml(mut value) = serde_yaml::from_str::<NoDupYaml>(stripped)
@@ -97,8 +126,37 @@ pub fn parse_item(text: &str, id: &str) -> Result<Item> {
         Some(_) => {}
     }
 
-    let item: Item = serde_yaml::from_value(value)
+    let mut unknown_keys: Vec<serde_yaml::Value> = Vec::new();
+    for k in map.keys() {
+        let ks = k
+            .as_str()
+            .ok_or_else(|| BnError::invalid("item YAML keys must be strings"))?;
+        if !KNOWN_ITEM_KEYS.contains(&ks) {
+            unknown_keys.push(k.clone());
+        }
+    }
+
+    let mut extra_from_top: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for k in unknown_keys {
+        if let Some(v) = map.remove(&k) {
+            let ks = k.as_str().unwrap().to_string();
+            let jv = serde_json::to_value(&v).map_err(|e| {
+                BnError::invalid(format!("unsupported value for field `{ks}`: {e}"))
+            })?;
+            extra_from_top.insert(ks, jv);
+        }
+    }
+
+    let mut item: Item = serde_yaml::from_value(value)
         .map_err(|e| BnError::invalid(format!("invalid item fields: {e}")))?;
+    for (k, v) in extra_from_top {
+        if item.extra.contains_key(&k) {
+            return Err(BnError::invalid(format!(
+                "duplicate field `{k}` in both top-level YAML and `extra`"
+            )));
+        }
+        item.extra.insert(k, v);
+    }
     item.normalize(id)
 }
 
@@ -817,7 +875,7 @@ impl Store {
             },
             None => self.history.log(None, None, None, None)?,
         };
-        Ok(commits.iter().any(|c| c.plane != "kb" && c.op != "hand"))
+        Ok(commits.iter().any(|c| c.op != "hand"))
     }
 }
 
@@ -908,6 +966,11 @@ impl<'a> ChangeTx<'a> {
     /// Mark this transaction as undoing `rev` (`Bn-Undoes:` trailer).
     pub fn set_undoes(&mut self, rev: impl Into<String>) {
         self.undoes = Some(rev.into());
+    }
+
+    /// Override the `Bn-Plane:` trailer for this transaction (e.g. `"kb"` when reverting a KB-only commit).
+    pub fn set_plane(&mut self, plane: impl Into<String>) {
+        self.plane = plane.into();
     }
 
     /// Compute the cleaned single-line commit summary.

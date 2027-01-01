@@ -246,6 +246,8 @@ impl Item {
                 "its `id` ({}) does not match its file name ({expected_id})",
                 self.id
             )));
+        } else {
+            self.id = expected_id.to_string();
         }
         self.title = clean_line(&self.title);
         if self.title.is_empty() {
@@ -260,6 +262,20 @@ impl Item {
             .parent
             .map(|p| clean_line(&p))
             .filter(|p| !p.is_empty());
+        let clean_opt_date = |opt: Option<String>| -> Option<String> {
+            opt.map(|d| {
+                let trimmed = clean_line(&d);
+                crate::tasks::dates::check(&trimmed).unwrap_or(trimmed)
+            })
+            .filter(|d| !d.is_empty())
+        };
+        self.due = clean_opt_date(self.due);
+        self.start = clean_opt_date(self.start);
+        self.end = clean_opt_date(self.end);
+        self.repeat = self
+            .repeat
+            .map(|r| clean_line(&r))
+            .filter(|r| !r.is_empty());
         self.color = self
             .color
             .map(|c| clean_line(&c).to_ascii_lowercase())
@@ -355,7 +371,7 @@ static SCHEME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]+:").unwrap());
 static HOST_PORT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:localhost|[\w-]+(?:\.[\w-]+)+):\d+(?:/|$)").unwrap());
-static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}_]+").unwrap());
+static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}]+").unwrap());
 
 /// Clean a single-line string: strip terminal control chars and collapse whitespace.
 pub fn clean_line(input: &str) -> String {
@@ -457,7 +473,7 @@ pub fn slugify(text: &str) -> String {
     let lower = text.nfc().collect::<String>().to_lowercase();
     SLUG_RE
         .replace_all(&lower, "-")
-        .trim_matches(|c| c == '-' || c == '_')
+        .trim_matches('-')
         .to_string()
 }
 

@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::thread;
@@ -33,7 +33,7 @@ use crate::error::{BnError, Candidate, Result};
 use crate::kb::extract;
 use crate::kb::fetch::{self, FetchedSource, HttpClient, Identified, MAX_FETCH_BYTES};
 use crate::kb::frontmatter;
-use crate::kb::index::{IndexedEntry, KbIndex};
+use crate::kb::index::{IndexEntryMeta, IndexedEntry, KbIndex};
 use crate::kb::model::{
     Doc, DocStatus, KbEntry, ReadingStatus, ScopeSummary, SearchHit, Source, normalize_topic,
     topic_matches_scope,
@@ -144,6 +144,41 @@ impl Drop for LockGuard {
     }
 }
 
+/// In-memory snapshot of indexed KB entry metadata and scopes for O(1) resolution
+/// across batches of references (e.g. `Bridge::tasks_for_scope`, `Bridge::doctor`,
+/// and pre-move `Bridge::move_kb_entry`) without re-walking disk or re-parsing YAML.
+#[derive(Debug, Clone)]
+pub struct VaultLookup {
+    metas: Vec<IndexEntryMeta>,
+    scopes: Vec<ScopeSummary>,
+}
+
+impl VaultLookup {
+    pub fn metas(&self) -> &[IndexEntryMeta] {
+        &self.metas
+    }
+
+    pub fn scopes(&self) -> &[ScopeSummary] {
+        &self.scopes
+    }
+
+    pub fn has_scope(&self, norm_scope: &str) -> bool {
+        !norm_scope.is_empty()
+            && self
+                .scopes
+                .iter()
+                .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, norm_scope))
+    }
+
+    pub fn resolve_exact_meta(&self, query: &str) -> Result<&IndexEntryMeta> {
+        resolve_exact_in_metas(&self.metas, query)
+    }
+
+    pub fn resolve_fuzzy_meta(&self, query: &str) -> Result<&IndexEntryMeta> {
+        resolve_fuzzy_in_metas(&self.metas, query)
+    }
+}
+
 /// High-level Plane 2 Knowledge Base engine.
 pub struct Vault {
     home: PathBuf,
@@ -153,12 +188,40 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// Open (or initialize) a Knowledge Base vault inside `home`.
+    /// Open an existing Knowledge Base vault inside an initialized notebook `home`.
     ///
-    /// Ensures `kb/`, `kb/sources/`, `kb/sources/files/`, and `.cache/text/` exist,
-    /// initializes git with `.gitignore` if `.git/` is absent, opens `.cache/kb.sqlite`,
-    /// and runs an incremental [`Vault::sync_index`] so external editor changes are visible.
+    /// Requires `config.yaml` or `kb/` to already exist — never creates `kb/`, `.gitignore`,
+    /// or `.git/` in an uninitialized directory. Use [`Vault::create`] to initialize a new vault.
     pub fn open(home: impl AsRef<Path>, actor: impl Into<String>) -> Result<Self> {
+        let home = resolve_home_path(home.as_ref());
+        if !home.join("config.yaml").is_file() && !home.join("kb").is_dir() {
+            return Err(BnError::not_found(format!(
+                "there is no notebook at {}; run `bn init`",
+                home.display()
+            )));
+        }
+
+        let actor = actor.into();
+        let history = History::new(home.clone());
+        let db_path = home.join(".cache").join("kb.sqlite");
+        let index = KbIndex::open(&db_path)?;
+
+        let mut vault = Self {
+            home,
+            actor,
+            history,
+            index,
+        };
+        vault.sync_index()?;
+        Ok(vault)
+    }
+
+    /// Initialize (or open and ensure structure for) a Knowledge Base vault inside `home`.
+    ///
+    /// Creates `kb/`, `kb/sources/`, `kb/sources/files/`, and `.cache/text/`, initializes git
+    /// with `.gitignore` if `.git/` is absent, opens `.cache/kb.sqlite`, and runs an incremental
+    /// [`Vault::sync_index`].
+    pub fn create(home: impl AsRef<Path>, actor: impl Into<String>) -> Result<Self> {
         let home = resolve_home_path(home.as_ref());
         let actor = actor.into();
 
@@ -172,14 +235,24 @@ impl Vault {
             history.init()?;
         }
 
-        let gitignore_changed = ensure_gitignore(&home)?;
-        if git_was_missing && gitignore_changed {
-            let mut init_files = BTreeMap::new();
-            init_files.insert(
-                ".gitignore".to_string(),
-                FileContent::Path(home.join(".gitignore")),
-            );
-            history.commit("Initialized KB repository", &actor, "init", "kb", None, &init_files)?;
+        {
+            let _lock = acquire_lock_at(&home, &history)?;
+            let gitignore_changed = ensure_gitignore(&home)?;
+            if git_was_missing && gitignore_changed {
+                let mut init_files = BTreeMap::new();
+                init_files.insert(
+                    ".gitignore".to_string(),
+                    FileContent::Path(home.join(".gitignore")),
+                );
+                history.commit(
+                    "Initialized KB repository",
+                    &actor,
+                    "init",
+                    "kb",
+                    None,
+                    &init_files,
+                )?;
+            }
         }
 
         let db_path = home.join(".cache").join("kb.sqlite");
@@ -232,43 +305,62 @@ impl Vault {
     }
 
     /// Resolve a `kb/`-relative path (e.g. `"sources/smith-2025.md"` or `"scify/legibility/index.md"`)
-    /// to an absolute path on disk, rejecting path traversal (`..`, absolute paths, null bytes).
+    /// to an absolute path on disk, rejecting path traversal (`..`, absolute paths, null bytes)
+    /// and symlink escapes pointing outside canonical `kb/`.
     pub fn abs_path(&self, kb_rel_path: &str) -> Result<PathBuf> {
         let clean = validate_kb_rel_path(kb_rel_path)?;
-        Ok(self.kb_dir().join(clean))
+        let kb_dir = self.kb_dir();
+        ensure_within_kb_dir(&kb_dir, &clean)?;
+        Ok(kb_dir.join(clean))
     }
 
-    /// Incrementally synchronize `.cache/kb.sqlite` with all Markdown files under `kb/`.
+    /// Return a deterministic generation token combining SQLite `PRAGMA data_version`,
+    /// indexed entry timestamps/sizes, and git HEAD so external KB edits made by another
+    /// process are detected reliably even when that other process already synced SQLite.
+    pub fn index_generation(&mut self) -> Result<u64> {
+        self.sync_index()?;
+        let fp = self.index.content_fingerprint()?;
+        let head = read_git_head_fast(&self.home);
+        let mut hasher = Sha256::new();
+        hasher.update(fp.to_le_bytes());
+        if let Some(h) = head {
+            hasher.update(h.as_bytes());
+        }
+        let digest = hasher.finalize();
+        Ok(u64::from_le_bytes(digest[0..8].try_into().unwrap()))
+    }
+
+    /// Incrementally synchronize `.cache/kb.sqlite` with all Markdown files under `kb/`
+    /// in a single batched SQLite transaction.
     ///
     /// Returns the number of added, updated, or deleted index entries.
     pub fn sync_index(&mut self) -> Result<usize> {
         let disk_files = self.walk_kb_markdown_files()?;
         let disk_set: HashSet<&str> = disk_files.iter().map(|(p, _)| p.as_str()).collect();
-        let indexed_paths = self.index.all_paths()?;
+        let cached_stats = self.index.all_cached_stats()?;
 
         // Fast bulk rebuild path when the index is completely empty and disk has entries.
-        if indexed_paths.is_empty() && !disk_files.is_empty() {
+        if cached_stats.is_empty() && !disk_files.is_empty() {
             let owned = self.load_owned_index_rows(&disk_files);
             let refs: Vec<IndexedEntry<'_>> = owned.iter().map(OwnedIndexRow::as_ref).collect();
             self.index.rebuild(&refs)?;
             return Ok(owned.len());
         }
 
-        let mut changed = 0usize;
-
-        for old_path in &indexed_paths {
-            if !disk_set.contains(old_path.as_str()) {
-                self.index.remove(old_path)?;
-                changed += 1;
-            }
-        }
+        let mut removed: Vec<String> = cached_stats
+            .keys()
+            .filter(|old_path| !disk_set.contains(old_path.as_str()))
+            .cloned()
+            .collect();
+        let mut upserts: Vec<OwnedIndexRow> = Vec::new();
+        let mut changed = removed.len();
 
         for (rel_path, abs_path) in &disk_files {
             let Ok(meta) = fs::metadata(abs_path) else {
                 continue;
             };
             let (mtime_ns, file_size) = self.effective_stat(rel_path, &meta);
-            if let Some((cached_mtime, cached_size)) = self.index.cached_stat(rel_path)? {
+            if let Some(&(cached_mtime, cached_size)) = cached_stats.get(rel_path) {
                 if cached_mtime == mtime_ns && cached_size == file_size {
                     continue;
                 }
@@ -277,8 +369,10 @@ impl Vault {
             let Ok(entry) = self.parse_entry_from_disk(rel_path) else {
                 // Remove stale index rows if a previously indexed file became unparseable;
                 // `doctor()` will report the parse error cleanly.
-                let _ = self.index.remove(rel_path);
-                changed += 1;
+                if cached_stats.contains_key(rel_path) {
+                    removed.push(rel_path.clone());
+                    changed += 1;
+                }
                 continue;
             };
             let links = frontmatter::extract_links(entry.body());
@@ -286,15 +380,20 @@ impl Vault {
                 KbEntry::Source(s) => self.extracted_text(&s.slug).unwrap_or_default(),
                 KbEntry::Doc(_) => String::new(),
             };
-            let item = IndexedEntry {
-                entry: &entry,
-                links: &links,
-                extracted_text: &extracted,
+            upserts.push(OwnedIndexRow {
+                entry,
+                links,
+                extracted,
                 mtime_ns,
                 file_size,
-            };
-            self.index.upsert(&item)?;
+            });
             changed += 1;
+        }
+
+        if !removed.is_empty() || !upserts.is_empty() {
+            let upsert_refs: Vec<IndexedEntry<'_>> =
+                upserts.iter().map(OwnedIndexRow::as_ref).collect();
+            self.index.apply_sync_batch(&removed, &upsert_refs)?;
         }
 
         Ok(changed)
@@ -438,116 +537,44 @@ impl Vault {
         self.parse_entry_from_disk(&clean)
     }
 
+    /// Sync the SQLite index once and return an in-memory lookup snapshot for fast resolution.
+    pub fn build_lookup(&mut self) -> Result<VaultLookup> {
+        self.sync_index()?;
+        let metas = self.index.all_entry_metas()?;
+        let scopes = self.index.scopes()?;
+        Ok(VaultLookup { metas, scopes })
+    }
+
+    /// Strictly resolve a KB reference using exact identity tiers ONLY (via SQLite metadata,
+    /// reading only the single winning `.md` file from disk):
+    /// 1. Exact `kb_rel_path` (explicit `.md` paths stop here — never fuzzily guessed!)
+    /// 2. `<path>.md`
+    /// 3. `<scope>/index.md`
+    /// 4. `sources/<slug>.md` (when query has no `/`)
+    /// 5. Unique exact leaf stem (when query has no `/`)
+    ///
+    /// Never matches by slug prefix, title prefix, or title substring.
+    pub fn resolve_exact(&mut self, query: &str) -> Result<KbEntry> {
+        self.sync_index()?;
+        let metas = self.index.all_entry_metas()?;
+        let winning_path = resolve_exact_in_metas(&metas, query)?.path.clone();
+        self.parse_entry_from_disk(&winning_path)
+    }
+
+    /// Interactively resolve a KB reference: tries [`Vault::resolve_exact`] first, then
+    /// falls back to path suffix, exact title, slug prefix, title prefix, and title substring
+    /// (still refusing fuzzy guesses for explicit `.md` paths).
+    pub fn resolve_fuzzy(&mut self, query: &str) -> Result<KbEntry> {
+        self.sync_index()?;
+        let metas = self.index.all_entry_metas()?;
+        let winning_path = resolve_fuzzy_in_metas(&metas, query)?.path.clone();
+        self.parse_entry_from_disk(&winning_path)
+    }
+
     /// Resolve a flexible user reference (`path`, `path-without-.md`, `scope`, `source-slug`,
     /// unique stem/suffix, or title) into a [`KbEntry`].
     pub fn resolve(&mut self, ref_str: &str) -> Result<KbEntry> {
-        self.sync_index()?;
-        let cleaned = clean_user_ref(ref_str);
-        if cleaned.is_empty() {
-            return Err(BnError::not_found("empty KB reference"));
-        }
-
-        let folded_ref = fold(&cleaned);
-        let folded_no_ext = folded_ref
-            .strip_suffix(".md")
-            .unwrap_or(&folded_ref)
-            .to_string();
-
-        let entries = self.load_all_entries()?;
-
-        // 1. Exact kb_rel_path
-        let exact: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.path()) == folded_ref)
-            .collect();
-        if let Some(res) = pick_unique(ref_str, exact)? {
-            return Ok(res);
-        }
-
-        // 2. Exact kb_rel_path with `.md` appended
-        let with_md = format!("{folded_no_ext}.md");
-        let md_matches: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.path()) == with_md)
-            .collect();
-        if let Some(res) = pick_unique(ref_str, md_matches)? {
-            return Ok(res);
-        }
-
-        // 3. `<ref>/index.md`
-        let scope_index = format!("{folded_no_ext}/index.md");
-        let idx_matches: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.path()) == scope_index)
-            .collect();
-        if let Some(res) = pick_unique(ref_str, idx_matches)? {
-            return Ok(res);
-        }
-
-        // 4. `sources/<ref>.md`
-        let source_path = format!("sources/{folded_no_ext}.md");
-        let src_matches: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.path()) == source_path)
-            .collect();
-        if let Some(res) = pick_unique(ref_str, src_matches)? {
-            return Ok(res);
-        }
-
-        // 5. Folded stem or path suffix match
-        let suffix_with_md = format!("/{folded_no_ext}.md");
-        let stem_matches: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| {
-                let fp = fold(e.path());
-                fold(e.slug()) == folded_no_ext || fp.ends_with(&suffix_with_md)
-            })
-            .collect();
-        if let Some(res) = pick_unique(ref_str, stem_matches)? {
-            return Ok(res);
-        }
-
-        // 5b. Folded slug prefix match (e.g. `ortiz` -> `ortiz-2025-legible-sensor-placement`)
-        if !folded_no_ext.is_empty() && !folded_no_ext.contains('/') {
-            let slug_prefix_matches: Vec<&KbEntry> = entries
-                .iter()
-                .filter(|e| fold(e.slug()).starts_with(&folded_no_ext))
-                .collect();
-            if let Some(res) = pick_unique(ref_str, slug_prefix_matches)? {
-                return Ok(res);
-            }
-        }
-
-        // 6. Exact folded title match
-        let title_exact: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.title()) == folded_ref)
-            .collect();
-        if let Some(res) = pick_unique(ref_str, title_exact)? {
-            return Ok(res);
-        }
-
-        // 7a. Title prefix match
-        let title_prefix: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.title()).starts_with(&folded_ref))
-            .collect();
-        if let Some(res) = pick_unique(ref_str, title_prefix)? {
-            return Ok(res);
-        }
-
-        // 7b. Title substring match
-        let title_sub: Vec<&KbEntry> = entries
-            .iter()
-            .filter(|e| fold(e.title()).contains(&folded_ref))
-            .collect();
-        if let Some(res) = pick_unique(ref_str, title_sub)? {
-            return Ok(res);
-        }
-
-        Err(BnError::not_found(format!(
-            "no KB entry matching “{ref_str}”"
-        )))
+        self.resolve_fuzzy(ref_str)
     }
 
     /// Return hierarchical scope summaries across the vault.
@@ -573,25 +600,37 @@ impl Vault {
             Some(fetched.trouble.join("; "))
         };
 
-        // Resolve local file bytes / hash before taking the lock.
-        let mut local_bytes_opt: Option<Vec<u8>> = None;
-        let incoming_hash: Option<String> = if let Some(ref bytes) = fetched.raw_bytes {
-            Some(sha256_hex(bytes))
-        } else if let Some(ref lp) = fetched.local_path {
+        // Canonicalize local path (essential for relative `--link` paths) and compute hash before locking.
+        let canonical_local_path: Option<PathBuf> = if let Some(ref lp) = fetched.local_path {
             if !lp.is_file() {
                 return Err(BnError::not_found(format!(
                     "local file not found: {}",
                     lp.display()
                 )));
             }
+            if link_local_only {
+                Some(fs::canonicalize(lp)?)
+            } else {
+                Some(fs::canonicalize(lp).unwrap_or_else(|_| lp.clone()))
+            }
+        } else {
+            None
+        };
+
+        let mut local_bytes_opt: Option<Vec<u8>> = None;
+        let incoming_hash: Option<String> = if let Some(ref bytes) = fetched.raw_bytes {
+            Some(sha256_hex(bytes))
+        } else if let Some(ref lp) = canonical_local_path {
             let meta = fs::metadata(lp)?;
             if meta.len() <= MAX_FETCH_BYTES as u64 {
-                let bytes = fs::read(lp)?;
-                let h = sha256_hex(&bytes);
-                if !link_local_only {
+                if link_local_only {
+                    Some(sha256_file(lp)?)
+                } else {
+                    let bytes = fs::read(lp)?;
+                    let h = sha256_hex(&bytes);
                     local_bytes_opt = Some(bytes);
+                    Some(h)
                 }
-                Some(h)
             } else if !link_local_only {
                 return Err(BnError::invalid(format!(
                     "local file {} ({} bytes) exceeds {} byte limit; pass --link to reference it in place",
@@ -606,9 +645,22 @@ impl Vault {
             None
         };
 
-        let _lock = self.acquire_lock()?;
+        let ext = fetched
+            .raw_ext
+            .as_deref()
+            .or_else(|| {
+                canonical_local_path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+            })
+            .map(clean_ext)
+            .filter(|e| !e.is_empty());
 
-        // Check existing sources for deduplication.
+        let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
+
+        // Check existing sources for deduplication (and repair missing/unfetched artifacts).
         if let Some(existing) = self.find_duplicate_source(&fetched, incoming_hash.as_deref())? {
             let mut merged_topics = existing.topics.clone();
             for t in &new_topics {
@@ -624,16 +676,76 @@ impl Vault {
             }
 
             let abs = self.abs_path(&existing.path)?;
+            let raw = fs::read_to_string(&abs)?;
+            let mut updates: BTreeMap<String, Option<YamlValue>> = BTreeMap::new();
+
+            if merged_topics != existing.topics {
+                updates.insert("topics".to_string(), yaml_opt_string_seq(&merged_topics));
+            }
+            if merged_tags != existing.tags {
+                updates.insert("tags".to_string(), yaml_opt_string_seq(&merged_tags));
+            }
+
+            // Repair missing or previously absent source file/hash while preserving user prose & metadata.
+            let existing_file_ok = existing
+                .file
+                .as_ref()
+                .and_then(|_| self.resolve_source_file_path(&existing))
+                .is_some_and(|p| p.is_file());
+            let mut repaired_artifact: Option<PathBuf> = None;
+
+            if !existing_file_ok {
+                if link_local_only {
+                    if let Some(ref lp) = canonical_local_path {
+                        updates.insert(
+                            "file".to_string(),
+                            Some(YamlValue::String(lp.to_string_lossy().into_owned())),
+                        );
+                        repaired_artifact = Some(lp.clone());
+                    }
+                } else if let Some(ref bytes) = fetched.raw_bytes {
+                    let file_ext = ext.as_deref().unwrap_or("bin");
+                    let (file_rel, dest) =
+                        self.store_managed_source_file(&existing.slug, file_ext, bytes)?;
+                    updates.insert("file".to_string(), Some(YamlValue::String(file_rel)));
+                    repaired_artifact = Some(dest);
+                } else if let Some(ref lp) = canonical_local_path {
+                    if let Ok(rel_in_files) = lp.strip_prefix(self.files_dir()) {
+                        let rel_str = path_to_slash(rel_in_files);
+                        updates.insert(
+                            "file".to_string(),
+                            Some(YamlValue::String(format!("sources/files/{rel_str}"))),
+                        );
+                        repaired_artifact = Some(lp.clone());
+                    } else {
+                        let file_ext = ext.as_deref().unwrap_or("bin");
+                        let bytes_owned;
+                        let bytes_slice = if let Some(ref b) = local_bytes_opt {
+                            b.as_slice()
+                        } else {
+                            bytes_owned = fs::read(lp)?;
+                            bytes_owned.as_slice()
+                        };
+                        let (file_rel, dest) =
+                            self.store_managed_source_file(&existing.slug, file_ext, bytes_slice)?;
+                        updates.insert("file".to_string(), Some(YamlValue::String(file_rel)));
+                        repaired_artifact = Some(dest);
+                    }
+                }
+            }
+
+            if (existing.hash.is_none() || repaired_artifact.is_some())
+                && incoming_hash.is_some()
+            {
+                if let Some(ref h) = incoming_hash {
+                    if existing.hash.as_deref() != Some(h.as_str()) {
+                        updates.insert("hash".to_string(), Some(YamlValue::String(h.clone())));
+                    }
+                }
+            }
+
             let mut changed = false;
-            if merged_topics != existing.topics || merged_tags != existing.tags {
-                let raw = fs::read_to_string(&abs)?;
-                let mut updates: BTreeMap<String, Option<YamlValue>> = BTreeMap::new();
-                if merged_topics != existing.topics {
-                    updates.insert("topics".to_string(), yaml_opt_string_seq(&merged_topics));
-                }
-                if merged_tags != existing.tags {
-                    updates.insert("tags".to_string(), yaml_opt_string_seq(&merged_tags));
-                }
+            if !updates.is_empty() {
                 let updated_text = frontmatter::update_frontmatter_keys(&raw, &updates)?;
                 if updated_text != raw {
                     atomic_write(&abs, updated_text.as_bytes())?;
@@ -641,24 +753,38 @@ impl Vault {
                 }
             }
 
-            // Populate extracted text cache if previously missing.
-            if self.extracted_text_path(&existing.slug).is_none() {
-                if let Some(ref text) = fetched.extracted_text {
-                    if !text.trim().is_empty() {
-                        let cache_path =
-                            self.text_cache_dir().join(format!("{}.md", existing.slug));
-                        atomic_write(&cache_path, text.as_bytes())?;
-                    }
+            // Populate or refresh extracted text cache when missing or after repairing a missing artifact.
+            if self.extracted_text_path(&existing.slug).is_none() || repaired_artifact.is_some() {
+                let extracted_opt = match fetched.extracted_text {
+                    Some(ref t) if !t.trim().is_empty() => Some(t.clone()),
+                    _ => repaired_artifact
+                        .as_deref()
+                        .and_then(|p| extract::extract_local_file(p).ok().flatten())
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            fetched
+                                .abstract_text
+                                .as_ref()
+                                .filter(|a| !a.trim().is_empty())
+                                .cloned()
+                        }),
+                };
+                if let Some(ref text) = extracted_opt {
+                    let cache_path =
+                        self.text_cache_dir().join(format!("{}.md", existing.slug));
+                    atomic_write(&cache_path, text.as_bytes())?;
                 }
             }
 
             if changed {
                 let mut commit_files = BTreeMap::new();
                 commit_files.insert(format!("kb/{}", existing.path), FileContent::Path(abs));
-                self.commit_kb_changes(
-                    &commit_files,
-                    &format!("Updated source topics: {}", existing.title),
-                )?;
+                let summary = if repaired_artifact.is_some() {
+                    format!("Updated source artifact: {}", existing.title)
+                } else {
+                    format!("Updated source topics: {}", existing.title)
+                };
+                self.commit_kb_changes(&commit_files, &summary)?;
             }
 
             drop(_lock);
@@ -688,51 +814,37 @@ impl Vault {
         let slug = self.allocate_unique_source_slug(&base_slug)?;
         let rel_path = format!("sources/{slug}.md");
 
-        // Store or link raw artifact.
-        let ext = fetched
-            .raw_ext
-            .as_deref()
-            .or_else(|| {
-                fetched
-                    .local_path
-                    .as_deref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-            })
-            .map(clean_ext)
-            .filter(|e| !e.is_empty());
-
+        // Store or link raw artifact without ever clobbering existing managed files.
         let mut file_field: Option<String> = None;
         let mut artifact_abs: Option<PathBuf> = None;
 
         if link_local_only {
-            if let Some(ref lp) = fetched.local_path {
+            if let Some(ref lp) = canonical_local_path {
                 file_field = Some(lp.to_string_lossy().into_owned());
                 artifact_abs = Some(lp.clone());
             }
         } else if let Some(ref bytes) = fetched.raw_bytes {
             let file_ext = ext.as_deref().unwrap_or("bin");
-            let filename = format!("{slug}.{file_ext}");
-            let dest = self.files_dir().join(&filename);
-            atomic_write(&dest, bytes)?;
-            file_field = Some(format!("sources/files/{filename}"));
+            let (file_rel, dest) = self.store_managed_source_file(&slug, file_ext, bytes)?;
+            file_field = Some(file_rel);
             artifact_abs = Some(dest);
-        } else if let Some(ref lp) = fetched.local_path {
+        } else if let Some(ref lp) = canonical_local_path {
             if let Ok(rel_in_files) = lp.strip_prefix(self.files_dir()) {
                 let rel_str = path_to_slash(rel_in_files);
                 file_field = Some(format!("sources/files/{rel_str}"));
                 artifact_abs = Some(lp.clone());
             } else {
                 let file_ext = ext.as_deref().unwrap_or("bin");
-                let filename = format!("{slug}.{file_ext}");
-                let dest = self.files_dir().join(&filename);
-                if let Some(ref bytes) = local_bytes_opt {
-                    atomic_write(&dest, bytes)?;
+                let bytes_owned;
+                let bytes_slice = if let Some(ref b) = local_bytes_opt {
+                    b.as_slice()
                 } else {
-                    fs::create_dir_all(self.files_dir())?;
-                    fs::copy(lp, &dest)?;
-                }
-                file_field = Some(format!("sources/files/{filename}"));
+                    bytes_owned = fs::read(lp)?;
+                    bytes_owned.as_slice()
+                };
+                let (file_rel, dest) =
+                    self.store_managed_source_file(&slug, file_ext, bytes_slice)?;
+                file_field = Some(file_rel);
                 artifact_abs = Some(dest);
             }
         }
@@ -792,7 +904,12 @@ impl Vault {
 
         let mut commit_files = BTreeMap::new();
         commit_files.insert(format!("kb/{rel_path}"), FileContent::Bytes(rendered.into_bytes()));
-        self.commit_kb_changes(&commit_files, &format!("Added source: {effective_title}"))?;
+        if let Err(err) =
+            self.commit_kb_changes(&commit_files, &format!("Added source: {effective_title}"))
+        {
+            let _ = fs::remove_file(&md_abs);
+            return Err(err);
+        }
 
         drop(_lock);
         self.sync_index()?;
@@ -836,6 +953,35 @@ impl Vault {
 
         let fetched = if no_fetch {
             fetch::unfetched(input, None)?
+        } else if link_local_only && matches!(identified, Identified::LocalFile(_)) {
+            // Bypass `fetch_local_file`'s MAX_FETCH_BYTES copy-read when `--link` is requested;
+            // canonicalize the path and extract text directly via `extract::extract_local_file`.
+            let mut stub = fetch::unfetched(input, None)?;
+            if let Some(ref lp) = stub.local_path {
+                let canon = fs::canonicalize(lp)?;
+                stub.local_path = Some(canon.clone());
+                let meta = fs::metadata(&canon)?;
+                if stub.raw_ext.as_deref() == Some("pdf") && meta.len() <= MAX_FETCH_BYTES as u64 {
+                    if let Ok(bytes) = fs::read(&canon) {
+                        let info = extract::extract_pdf_info(&bytes);
+                        if let Some(t) = info.title {
+                            stub.title = t;
+                        }
+                        if !info.authors.is_empty() {
+                            stub.authors = info.authors;
+                        }
+                        if info.year.is_some() {
+                            stub.year = info.year;
+                        }
+                    }
+                }
+                if let Ok(Some(text)) = extract::extract_local_file(&canon) {
+                    if !text.trim().is_empty() {
+                        stub.extracted_text = Some(text);
+                    }
+                }
+            }
+            stub
         } else {
             match fetch::fetch_with(input, None, client) {
                 Ok(f) => f,
@@ -955,6 +1101,8 @@ impl Vault {
             )));
         }
 
+        self.preflight_and_settle_kb_locked()?;
+
         let slug = slug_from_rel_path(&rel_path);
         let doc_scope = scope_from_rel_path(&rel_path);
         let mut all_topics = Vec::new();
@@ -990,7 +1138,12 @@ impl Vault {
 
         let mut commit_files = BTreeMap::new();
         commit_files.insert(format!("kb/{rel_path}"), FileContent::Bytes(rendered.into_bytes()));
-        self.commit_kb_changes(&commit_files, &format!("Created note: {derived_title}"))?;
+        if let Err(err) =
+            self.commit_kb_changes(&commit_files, &format!("Created note: {derived_title}"))
+        {
+            let _ = fs::remove_file(&abs);
+            return Err(err);
+        }
 
         drop(_lock);
         self.sync_index()?;
@@ -1019,6 +1172,7 @@ impl Vault {
         };
 
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
         let abs = self.abs_path(&path)?;
         let raw = fs::read_to_string(&abs)?;
         let meta = fs::metadata(&abs)?;
@@ -1096,10 +1250,13 @@ impl Vault {
                 format!("kb/{path}"),
                 FileContent::Bytes(updated_text.into_bytes()),
             );
-            self.commit_kb_changes(
+            if let Err(err) = self.commit_kb_changes(
                 &commit_files,
                 &format!("Updated source metadata: {}", current.title),
-            )?;
+            ) {
+                let _ = atomic_write(&abs, raw.as_bytes());
+                return Err(err);
+            }
         }
 
         drop(_lock);
@@ -1124,6 +1281,7 @@ impl Vault {
         };
 
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
         let abs = self.abs_path(&path)?;
         let raw = fs::read_to_string(&abs)?;
         let meta = fs::metadata(&abs)?;
@@ -1196,10 +1354,13 @@ impl Vault {
                 format!("kb/{path}"),
                 FileContent::Bytes(updated_text.into_bytes()),
             );
-            self.commit_kb_changes(
+            if let Err(err) = self.commit_kb_changes(
                 &commit_files,
                 &format!("Updated document metadata: {}", current.title),
-            )?;
+            ) {
+                let _ = atomic_write(&abs, raw.as_bytes());
+                return Err(err);
+            }
         }
 
         drop(_lock);
@@ -1216,7 +1377,22 @@ impl Vault {
     /// Writes atomically under `.git/bn.lock`, auto-commits `kb/<path>` with `Bn-Plane: kb`,
     /// synchronizes `.cache/kb.sqlite`, and returns the refreshed [`KbEntry`].
     pub fn update_entry_body(&mut self, kb_rel_path: &str, new_body: &str) -> Result<KbEntry> {
-        let clean = validate_kb_rel_path(kb_rel_path)?;
+        self.update_entry_body_checked(kb_rel_path, None, new_body)
+    }
+
+    /// Optimistically-checked variant of [`Vault::update_entry_body`].
+    ///
+    /// When `expected_body` is `Some(expected)`, verifies under `.git/bn.lock` that the current
+    /// on-disk body matches `expected` (with `\r\n`/`\r` normalized to `\n`), returning
+    /// [`BnError::Conflict`] if another writer modified the body concurrently. Concurrent
+    /// frontmatter-only edits are preserved automatically.
+    pub fn update_entry_body_checked(
+        &mut self,
+        rel_path: &str,
+        expected_body: Option<&str>,
+        new_body: &str,
+    ) -> Result<KbEntry> {
+        let clean = validate_kb_rel_path(rel_path)?;
         if is_source_files_path(&clean) {
             return Err(BnError::invalid(
                 "cannot edit binary files inside kb/sources/files/",
@@ -1224,13 +1400,30 @@ impl Vault {
         }
 
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
         let abs = self.abs_path(&clean)?;
         if !abs.is_file() {
             return Err(BnError::not_found(format!("KB entry not found: {clean}")));
         }
 
         let raw = fs::read_to_string(&abs)?;
-        let (top, _old_body) = frontmatter::split(&raw);
+        let (top, old_raw_body) = frontmatter::split(&raw);
+        let current_body = if top.is_empty() {
+            old_raw_body
+        } else {
+            old_raw_body
+                .strip_prefix("\r\n")
+                .or_else(|| old_raw_body.strip_prefix('\n'))
+                .unwrap_or(old_raw_body)
+        };
+
+        if let Some(expected) = expected_body {
+            if normalize_body_compare(current_body) != normalize_body_compare(expected) {
+                return Err(BnError::conflict(format!(
+                    "“{clean}” was modified on disk by another writer since it was loaded; reload before saving"
+                )));
+            }
+        }
 
         let mut normalized_body = new_body.replace("\r\n", "\n").replace('\r', "\n");
         if !normalized_body.is_empty() && !normalized_body.ends_with('\n') {
@@ -1266,7 +1459,10 @@ impl Vault {
                 format!("kb/{clean}"),
                 FileContent::Bytes(combined.into_bytes()),
             );
-            self.commit_kb_changes(&commit_files, &format!("Edited {title}"))?;
+            if let Err(err) = self.commit_kb_changes(&commit_files, &format!("Edited {title}")) {
+                let _ = atomic_write(&abs, raw.as_bytes());
+                return Err(err);
+            }
         }
 
         drop(_lock);
@@ -1281,11 +1477,13 @@ impl Vault {
         title: &str,
     ) -> Result<Option<String>> {
         let clean = validate_kb_rel_path(kb_rel_path)?;
+        let target_git_path = format!("kb/{clean}");
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked_except(Some(&target_git_path))?;
         let abs = self.abs_path(&clean)?;
         let bytes = fs::read(&abs)?;
         let mut files = BTreeMap::new();
-        files.insert(format!("kb/{clean}"), FileContent::Bytes(bytes));
+        files.insert(target_git_path, FileContent::Bytes(bytes));
         let rev = self.commit_kb_changes(&files, &format!("Edited KB entry: {title}"))?;
         drop(_lock);
         self.sync_index()?;
@@ -1365,11 +1563,9 @@ impl Vault {
         }
     }
 
-    /// Move or rename a KB entry, rewriting `[[wikilinks]]` across all other KB notes in one git commit.
-    pub fn move_entry(&mut self, from_ref: &str, to_path: &str) -> Result<MoveReport> {
-        let resolved = self.resolve(from_ref)?;
-        let old_path = resolved.path().to_string();
-        let old_filename = old_path.rsplit('/').next().unwrap_or(&old_path);
+    /// Validate and compute the destination `kb/`-relative path for moving `old_path` to `to_path`.
+    pub(crate) fn plan_move_destination(&self, old_path: &str, to_path: &str) -> Result<String> {
+        let old_filename = old_path.rsplit('/').next().unwrap_or(old_path);
 
         let raw_to = to_path.trim().replace('\\', "/");
         let stripped_to = raw_to
@@ -1399,21 +1595,29 @@ impl Vault {
                 "cannot move a Markdown entry into kb/sources/files/",
             ));
         }
-        if is_source_rel_path(&old_path) != is_source_rel_path(&new_path) {
+        if is_source_rel_path(old_path) != is_source_rel_path(&new_path) {
             return Err(BnError::invalid(
                 "cannot move between sources/ and notes scopes (use `bn kb tag` to assign topics to a source)",
             ));
         }
-        if is_source_rel_path(&new_path)
-            && new_path
-                .split('/')
-                .count()
-                > 2
-        {
+        if is_source_rel_path(&new_path) && new_path.split('/').count() > 2 {
             return Err(BnError::invalid(
                 "source files must live directly under sources/<slug>.md",
             ));
         }
+        Ok(new_path)
+    }
+
+    /// Move or rename a KB entry, rewriting `[[wikilinks]]` across all other KB notes in one git commit.
+    ///
+    /// Uses strict exact resolution for `from_ref`, performs git preflight and settles uncommitted
+    /// KB hand edits before touching disk, renames unshared managed `sources/files/<old_stem>.<ext>`
+    /// artifacts to match the new stem, and rewrites `<old_scope>` wikilinks when moving an
+    /// `<old_scope>/index.md` that empties `<old_scope>`.
+    pub fn move_entry(&mut self, from_ref: &str, to_path: &str) -> Result<MoveReport> {
+        let resolved = self.resolve_exact(from_ref)?;
+        let old_path = resolved.path().to_string();
+        let new_path = self.plan_move_destination(&old_path, to_path)?;
 
         if old_path == new_path {
             return Ok(MoveReport {
@@ -1428,14 +1632,19 @@ impl Vault {
         let new_abs = self.abs_path(&new_path)?;
 
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
 
+        if !old_abs.is_file() {
+            return Err(BnError::not_found(format!("KB entry not found: {old_path}")));
+        }
         if new_abs.exists() && fold(&old_path) != fold(&new_path) {
             return Err(BnError::conflict(format!(
                 "destination already exists: {new_path}"
             )));
         }
 
-        // Count stem occurrences before moving so we only rewrite bare-stem links when unambiguous.
+        // Count stem occurrences & scope membership before moving so bare-stem and scope-alias
+        // replacements are strictly unambiguous.
         let all_before = self.walk_kb_markdown_files()?;
         let old_no_ext = strip_md_ext(&old_path);
         let new_no_ext = strip_md_ext(&new_path);
@@ -1451,7 +1660,7 @@ impl Vault {
         let mut replacements: BTreeMap<String, String> = BTreeMap::new();
         replacements.insert(old_no_ext.to_string(), new_no_ext.to_string());
         replacements.insert(old_path.clone(), new_no_ext.to_string());
-        if stem_count == 1 && fold(&old_stem) != fold(&new_stem) {
+        if stem_count == 1 && fold(&old_stem) != fold(&new_stem) && old_stem_folded != "index" {
             let bare_target = if is_source_rel_path(&new_path) {
                 new_stem.clone()
             } else {
@@ -1460,39 +1669,141 @@ impl Vault {
             replacements.insert(old_stem.clone(), bare_target);
         }
 
-        // Move file on disk.
+        // If moving `<old_scope>/index.md` empties `<old_scope>`, rewrite `[[<old_scope>]]`
+        // links to `<new_scope>` (or `<new_no_ext>` if destination is not an index.md).
+        if old_path.to_ascii_lowercase().ends_with("/index.md") {
+            let old_scope = scope_from_rel_path(&old_path);
+            if !old_scope.is_empty() {
+                let scope_survives = all_before.iter().any(|(p, _)| {
+                    if fold(p) == fold(&old_path) {
+                        return false;
+                    }
+                    let doc_scope = scope_from_rel_path(p);
+                    if !doc_scope.is_empty() && topic_matches_scope(&doc_scope, &old_scope) {
+                        return true;
+                    }
+                    self.parse_entry_from_disk(p)
+                        .ok()
+                        .is_some_and(|e| e.topics().iter().any(|t| topic_matches_scope(t, &old_scope)))
+                });
+                if !scope_survives {
+                    let alias_target = if new_path.to_ascii_lowercase().ends_with("/index.md") {
+                        let new_scope = scope_from_rel_path(&new_path);
+                        if !new_scope.is_empty() {
+                            new_scope
+                        } else {
+                            new_no_ext.to_string()
+                        }
+                    } else {
+                        new_no_ext.to_string()
+                    };
+                    if fold(&old_scope) != fold(&alias_target) {
+                        replacements.insert(old_scope, alias_target);
+                    }
+                }
+            }
+        }
+
+        // Read original bytes before touching disk (enables full rollback if commit fails).
+        let old_md_raw = fs::read_to_string(&old_abs)?;
+        let mut moved_md_text = old_md_raw.clone();
+
+        // If moving a source whose file is an unshared managed `sources/files/<old_stem>.<ext>`,
+        // rename the managed artifact to match `new_stem` and update frontmatter `file:`.
+        let mut renamed_managed: Option<(PathBuf, PathBuf)> = None;
+        if is_source_rel_path(&old_path) && old_stem != new_stem {
+            if let Ok(KbEntry::Source(src_before)) = self.parse_entry_from_disk(&old_path) {
+                if let Some(old_managed_rel) = self.managed_source_file_rel(&src_before) {
+                    let old_managed_abs = self.kb_dir().join(&old_managed_rel);
+                    let old_managed_stem = old_managed_abs
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if old_managed_abs.is_file()
+                        && fold(old_managed_stem) == old_stem_folded
+                        && !self.is_managed_file_shared(&old_managed_rel, Some(&old_path))?
+                    {
+                        let ext = old_managed_abs
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(clean_ext)
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or_else(|| "bin".to_string());
+                        let (new_managed_rel, new_managed_abs) = self
+                            .allocate_managed_rename_target(
+                                &new_stem,
+                                &ext,
+                                &old_managed_rel,
+                            )?;
+                        if new_managed_abs != old_managed_abs {
+                            if let Some(parent) = new_managed_abs.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::rename(&old_managed_abs, &new_managed_abs)?;
+                            renamed_managed = Some((old_managed_abs, new_managed_abs));
+                        }
+                        if fold(&new_managed_rel) != fold(&old_managed_rel)
+                            || new_managed_rel != old_managed_rel
+                        {
+                            let mut fm_updates = BTreeMap::new();
+                            fm_updates.insert(
+                                "file".to_string(),
+                                Some(YamlValue::String(new_managed_rel)),
+                            );
+                            moved_md_text =
+                                frontmatter::update_frontmatter_keys(&moved_md_text, &fm_updates)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write moved Markdown file on disk.
+        let is_case_only_rename = fold(&old_path) == fold(&new_path);
         if let Some(parent) = new_abs.parent() {
             fs::create_dir_all(parent)?;
         }
-        if fs::rename(&old_abs, &new_abs).is_err() {
-            let bytes = fs::read(&old_abs)?;
-            atomic_write(&new_abs, &bytes)?;
+        if is_case_only_rename {
+            let _ = fs::rename(&old_abs, &new_abs);
+            atomic_write(&new_abs, moved_md_text.as_bytes())?;
+        } else {
+            atomic_write(&new_abs, moved_md_text.as_bytes())?;
             fs::remove_file(&old_abs)?;
         }
 
         // Move cached extracted text if a source slug changed.
+        let mut renamed_text_cache: Option<(PathBuf, PathBuf)> = None;
         if is_source_rel_path(&old_path) && old_stem != new_stem {
             let old_text = self.text_cache_dir().join(format!("{old_stem}.md"));
             let new_text = self.text_cache_dir().join(format!("{new_stem}.md"));
-            if old_text.is_file() {
-                let _ = fs::rename(&old_text, &new_text);
+            if old_text.is_file() && (!new_text.exists() || fold(&old_stem) == fold(&new_stem)) {
+                if fs::rename(&old_text, &new_text).is_ok() {
+                    renamed_text_cache = Some((old_text, new_text));
+                }
             }
         }
 
-        self.prune_empty_parents(&old_abs);
+        if !is_case_only_rename {
+            self.prune_empty_parents(&old_abs);
+        }
 
         // Rewrite `[[wikilinks]]` across all Markdown files in `kb/`.
         let mut commit_files: BTreeMap<String, FileContent> = BTreeMap::new();
         commit_files.insert(format!("kb/{old_path}"), FileContent::Deleted);
-        commit_files.insert(format!("kb/{new_path}"), FileContent::Path(new_abs.clone()));
+        commit_files.insert(
+            format!("kb/{new_path}"),
+            FileContent::Bytes(moved_md_text.as_bytes().to_vec()),
+        );
 
         let mut updated_files = Vec::new();
+        let mut backups: Vec<(PathBuf, String)> = Vec::new();
         for (rel_path, abs_path) in self.walk_kb_markdown_files()? {
             let Ok(text) = fs::read_to_string(&abs_path) else {
                 continue;
             };
             let rewritten = frontmatter::relink(&text, &replacements);
             if rewritten != text {
+                backups.push((abs_path.clone(), text));
                 atomic_write(&abs_path, rewritten.as_bytes())?;
                 updated_files.push(rel_path.clone());
                 commit_files.insert(
@@ -1503,10 +1814,29 @@ impl Vault {
         }
         updated_files.sort();
 
-        self.commit_kb_changes(
+        if let Err(err) = self.commit_kb_changes(
             &commit_files,
             &format!("Moved {old_path} to {new_path}"),
-        )?;
+        ) {
+            // Roll back all disk changes on commit failure.
+            for (abs_path, orig) in backups {
+                let _ = atomic_write(&abs_path, orig.as_bytes());
+            }
+            if is_case_only_rename {
+                let _ = fs::rename(&new_abs, &old_abs);
+                let _ = atomic_write(&old_abs, old_md_raw.as_bytes());
+            } else {
+                let _ = atomic_write(&old_abs, old_md_raw.as_bytes());
+                let _ = fs::remove_file(&new_abs);
+            }
+            if let Some((old_m, new_m)) = renamed_managed {
+                let _ = fs::rename(&new_m, &old_m);
+            }
+            if let Some((old_t, new_t)) = renamed_text_cache {
+                let _ = fs::rename(&new_t, &old_t);
+            }
+            return Err(err);
+        }
 
         drop(_lock);
         self.sync_index()?;
@@ -1519,31 +1849,79 @@ impl Vault {
         })
     }
 
-    /// Delete a KB Markdown entry from `kb/` (preserving any raw file in `kb/sources/files/`).
+    /// Delete a KB Markdown entry from `kb/` (also removing unshared vault-managed artifacts
+    /// in `kb/sources/files/` by default).
     pub fn delete_entry(&mut self, ref_str: &str) -> Result<KbEntry> {
-        let entry = self.resolve(ref_str)?;
+        self.delete_entry_with_options(ref_str, false)
+    }
+
+    /// Delete a KB Markdown entry using strict exact resolution.
+    ///
+    /// - Runs git preflight and settles any uncommitted KB hand edits BEFORE deleting so
+    ///   detached HEAD never unlinks files and hand-edited/untracked prose remains recoverable
+    ///   in git history.
+    /// - When `keep_file` is `false` (default), deletes unshared vault-managed artifacts inside
+    ///   `kb/sources/files/` (never deleting external `--link` files or artifacts shared by
+    ///   another source). When `keep_file` is `true`, preserves the raw artifact in `kb/sources/files/`.
+    pub fn delete_entry_with_options(
+        &mut self,
+        query: &str,
+        keep_file: bool,
+    ) -> Result<KbEntry> {
+        let entry = self.resolve_exact(query)?;
         let path = entry.path().to_string();
         let abs = self.abs_path(&path)?;
 
         let _lock = self.acquire_lock()?;
+        self.preflight_and_settle_kb_locked()?;
+
         if !abs.is_file() {
             return Err(BnError::not_found(format!("KB entry not found: {path}")));
         }
+        // Re-read under lock so settled hand edits are reflected in returned entry & file check.
+        let current_entry = self.parse_entry_from_disk(&path).unwrap_or(entry);
+
+        let mut managed_artifact_to_delete: Option<PathBuf> = None;
+        if !keep_file {
+            if let KbEntry::Source(ref s) = current_entry {
+                if let Some(managed_rel) = self.managed_source_file_rel(s) {
+                    if !self.is_managed_file_shared(&managed_rel, Some(&path))? {
+                        let candidate = self.kb_dir().join(&managed_rel);
+                        if candidate.is_file() {
+                            if let (Ok(canon_files), Ok(canon_cand)) =
+                                (fs::canonicalize(self.files_dir()), fs::canonicalize(&candidate))
+                            {
+                                if canon_cand.starts_with(&canon_files) {
+                                    managed_artifact_to_delete = Some(candidate);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Commit deletion to git FIRST so a commit failure leaves disk untouched.
+        let mut commit_files = BTreeMap::new();
+        commit_files.insert(format!("kb/{path}"), FileContent::Deleted);
+        self.commit_kb_changes(
+            &commit_files,
+            &format!("Deleted KB entry: {}", current_entry.title()),
+        )?;
 
         fs::remove_file(&abs)?;
-        if let KbEntry::Source(ref s) = entry {
+        if let KbEntry::Source(ref s) = current_entry {
             let cache_path = self.text_cache_dir().join(format!("{}.md", s.slug));
             let _ = fs::remove_file(cache_path);
         }
+        if let Some(artifact) = managed_artifact_to_delete {
+            let _ = fs::remove_file(artifact);
+        }
         self.prune_empty_parents(&abs);
-
-        let mut commit_files = BTreeMap::new();
-        commit_files.insert(format!("kb/{path}"), FileContent::Deleted);
-        self.commit_kb_changes(&commit_files, &format!("Deleted KB entry: {}", entry.title()))?;
 
         drop(_lock);
         self.index.remove(&path)?;
-        Ok(entry)
+        Ok(current_entry)
     }
 
     /// Full-text search across notes, source metadata, and optionally extracted full source text.
@@ -1666,6 +2044,22 @@ impl Vault {
                                         path: Some(s.path.clone()),
                                         message: format!("missing source file “{raw_file}”"),
                                     });
+                                } else if abs_file.starts_with(&files_dir) {
+                                    if let Some(ref expected_hash) = s.hash {
+                                        let expected = expected_hash.trim();
+                                        if !expected.is_empty() {
+                                            if let Ok(actual) = sha256_file(&abs_file) {
+                                                if !actual.eq_ignore_ascii_case(expected) {
+                                                    problems.push(KbProblem {
+                                                        path: Some(s.path.clone()),
+                                                        message: format!(
+                                                            "source file “{raw_file}” sha256 mismatch (expected {expected}, found {actual})"
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if let Ok(rel_from_files) = abs_file.strip_prefix(&files_dir) {
                                     let rel_f = path_to_slash(rel_from_files);
@@ -1729,48 +2123,43 @@ impl Vault {
     // --- Internal helpers ---
 
     fn acquire_lock(&self) -> Result<LockGuard> {
-        let lock_path = self.home.join(".git").join("bn.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                if let Some(trouble) = self.history.trouble() {
-                    BnError::git(trouble)
-                } else {
-                    BnError::io(format!(
-                        "{} cannot be locked: {e}",
-                        self.home.display()
-                    ))
-                }
-            })?;
+        acquire_lock_at(&self.home, &self.history)
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(LOCK_PATIENCE_SECS);
-        let contended_raw = fs2::lock_contended_error().raw_os_error();
+    /// Run git preflight (e.g. reject detached HEAD / unfinished merge) and commit any
+    /// uncommitted `kb/` hand edits into `"Edited by hand"` (`Bn-Plane: kb`, `Bn-Op: hand`)
+    /// BEFORE a Vault mutation touches disk.
+    fn preflight_and_settle_kb_locked(&self) -> Result<()> {
+        self.preflight_and_settle_kb_locked_except(None)
+    }
 
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(LockGuard(file)),
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock
-                        || (contended_raw.is_some() && e.raw_os_error() == contended_raw) =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(BnError::conflict(format!(
-                            "another program has been changing this notebook for {LOCK_PATIENCE_SECS} seconds"
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(BnError::io(format!(
-                        "could not lock {}: {e}",
-                        lock_path.display()
-                    )));
-                }
+    fn preflight_and_settle_kb_locked_except(&self, skip_git_path: Option<&str>) -> Result<()> {
+        if let Some(trouble) = self.history.trouble() {
+            return Err(BnError::git(trouble));
+        }
+
+        let pending = self.history.pending()?;
+        let mut kb_hand: BTreeMap<String, FileContent> = BTreeMap::new();
+        for (path, content) in pending {
+            if skip_git_path.is_some_and(|skip| path == skip) {
+                continue;
+            }
+            let low = path.to_ascii_lowercase();
+            if low.starts_with("kb/") && !low.starts_with("kb/sources/files/") {
+                kb_hand.insert(path, content);
             }
         }
+        if !kb_hand.is_empty() {
+            self.history.commit(
+                "Edited by hand",
+                &self.actor,
+                "hand",
+                "kb",
+                None,
+                &kb_hand,
+            )?;
+        }
+        Ok(())
     }
 
     fn commit_kb_changes(
@@ -1990,6 +2379,28 @@ impl Vault {
                 }
             }
         }
+        if self.files_dir().is_dir() {
+            for entry in fs::read_dir(self.files_dir())? {
+                let entry = entry?;
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
+                        taken.insert(fold(stem));
+                    }
+                }
+            }
+        }
+        if self.text_cache_dir().is_dir() {
+            for entry in fs::read_dir(self.text_cache_dir())? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name
+                    .strip_suffix(".md")
+                    .or_else(|| name.strip_suffix(".MD"))
+                {
+                    taken.insert(fold(stem));
+                }
+            }
+        }
 
         let seed = if base.is_empty() { "source" } else { base };
         if !taken.contains(&fold(seed)) {
@@ -2004,6 +2415,135 @@ impl Vault {
         Err(BnError::conflict(format!(
             "could not allocate unique slug for “{seed}”"
         )))
+    }
+
+    /// Store raw bytes inside `kb/sources/files/` without EVER clobbering an existing file
+    /// that holds different content. Reuses an existing file ONLY if its SHA-256 hash matches.
+    fn store_managed_source_file(
+        &self,
+        preferred_stem: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<(String, PathBuf)> {
+        fs::create_dir_all(self.files_dir())?;
+        let incoming_hash = sha256_hex(bytes);
+        let seed = if preferred_stem.is_empty() {
+            "source"
+        } else {
+            preferred_stem
+        };
+
+        for idx in 1..10_000u32 {
+            let filename = if idx == 1 {
+                format!("{seed}.{ext}")
+            } else {
+                format!("{seed}-{idx}.{ext}")
+            };
+            let dest = self.files_dir().join(&filename);
+            if dest.exists() {
+                if dest.is_file() {
+                    if let Ok(existing_hash) = sha256_file(&dest) {
+                        if existing_hash.eq_ignore_ascii_case(&incoming_hash) {
+                            return Ok((format!("sources/files/{filename}"), dest));
+                        }
+                    }
+                }
+                continue;
+            }
+            match atomic_write_noclobber(&dest, bytes) {
+                Ok(()) => return Ok((format!("sources/files/{filename}"), dest)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(BnError::io(format!(
+                        "failed writing {}: {err}",
+                        dest.display()
+                    )));
+                }
+            }
+        }
+        Err(BnError::conflict(format!(
+            "could not allocate unique managed file for “{seed}.{ext}”"
+        )))
+    }
+
+    /// Allocate a non-clobbering destination inside `kb/sources/files/` when renaming a managed artifact.
+    fn allocate_managed_rename_target(
+        &self,
+        new_stem: &str,
+        ext: &str,
+        old_managed_rel: &str,
+    ) -> Result<(String, PathBuf)> {
+        let seed = if new_stem.is_empty() {
+            "source"
+        } else {
+            new_stem
+        };
+        for idx in 1..10_000u32 {
+            let filename = if idx == 1 {
+                format!("{seed}.{ext}")
+            } else {
+                format!("{seed}-{idx}.{ext}")
+            };
+            let rel = format!("sources/files/{filename}");
+            let dest = self.files_dir().join(&filename);
+            if !dest.exists() || fold(&rel) == fold(old_managed_rel) {
+                return Ok((rel, dest));
+            }
+        }
+        Err(BnError::conflict(format!(
+            "could not allocate unique destination for managed file “{seed}.{ext}”"
+        )))
+    }
+
+    /// If `source.file` refers to a vault-managed file under `kb/sources/files/`, return its
+    /// normalized `kb/`-relative path (e.g. `"sources/files/foo.pdf"`). Returns `None` for
+    /// external linked files (absolute or `~` paths).
+    fn managed_source_file_rel(&self, source: &Source) -> Option<String> {
+        let raw = source.file.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let expanded = expand_tilde_path(raw);
+        if expanded.is_absolute() {
+            return None;
+        }
+        let stripped = raw.replace('\\', "/");
+        let no_kb = stripped.strip_prefix("kb/").unwrap_or(&stripped);
+        let clean = validate_kb_rel_path(no_kb).ok()?;
+        if is_source_files_path(&clean) && clean != "sources/files" {
+            Some(clean)
+        } else if !clean.contains('/') && self.files_dir().join(&clean).is_file() {
+            Some(format!("sources/files/{clean}"))
+        } else {
+            None
+        }
+    }
+
+    /// Return `true` if any source `.md` file (other than `exclude_source_path`) references
+    /// the given managed `sources/files/...` path.
+    fn is_managed_file_shared(
+        &self,
+        managed_rel: &str,
+        exclude_source_path: Option<&str>,
+    ) -> Result<bool> {
+        let target_folded = fold(managed_rel);
+        for (rel_path, _) in self.walk_kb_markdown_files()? {
+            if !is_source_rel_path(&rel_path) {
+                continue;
+            }
+            if exclude_source_path.is_some_and(|ex| fold(ex) == fold(&rel_path)) {
+                continue;
+            }
+            let Ok(KbEntry::Source(other)) = self.parse_entry_from_disk(&rel_path) else {
+                continue;
+            };
+            if let Some(other_managed) = self.managed_source_file_rel(&other) {
+                if fold(&other_managed) == target_folded {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn resolve_source_file_path(&self, source: &Source) -> Option<PathBuf> {
@@ -2115,6 +2655,151 @@ fn ensure_gitignore(home: &Path) -> Result<bool> {
     }
     atomic_write(&path, next.as_bytes())?;
     Ok(true)
+}
+
+fn acquire_lock_at(home: &Path, history: &History) -> Result<LockGuard> {
+    let lock_path = home.join(".git").join("bn.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            if let Some(trouble) = history.trouble() {
+                BnError::git(trouble)
+            } else {
+                BnError::io(format!("{} cannot be locked: {e}", home.display()))
+            }
+        })?;
+
+    let deadline = Instant::now() + Duration::from_secs(LOCK_PATIENCE_SECS);
+    let contended_raw = fs2::lock_contended_error().raw_os_error();
+
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(LockGuard(file)),
+            Err(e)
+                if e.kind() == ErrorKind::WouldBlock
+                    || (contended_raw.is_some() && e.raw_os_error() == contended_raw) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(BnError::conflict(format!(
+                        "another program has been changing this notebook for {LOCK_PATIENCE_SECS} seconds"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(BnError::io(format!(
+                    "could not lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
+fn ensure_within_kb_dir(kb_dir: &Path, clean_rel: &str) -> Result<()> {
+    if !kb_dir.exists() {
+        return Ok(());
+    }
+    let canon_kb = fs::canonicalize(kb_dir)?;
+    let mut cur = kb_dir.to_path_buf();
+    for seg in clean_rel.split('/').filter(|s| !s.is_empty()) {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let resolved = fs::canonicalize(&cur).map_err(|_| {
+                        BnError::invalid(format!(
+                            "symlink escape or dangling symlink inside kb/ is not allowed: “{clean_rel}”"
+                        ))
+                    })?;
+                    if !resolved.starts_with(&canon_kb) {
+                        return Err(BnError::invalid(format!(
+                            "symlink escape outside kb/ is not allowed: “{clean_rel}”"
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(BnError::io(format!(
+                    "could not inspect {}: {e}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_git_head_fast(home: &Path) -> Option<String> {
+    let git_dir = home.join(".git");
+    let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head_raw.trim();
+    if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+        let ref_rel = ref_name.trim();
+        let ref_path = git_dir.join(ref_rel);
+        if let Ok(oid) = fs::read_to_string(&ref_path) {
+            return Some(oid.trim().to_string());
+        }
+        if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with('^') {
+                    continue;
+                }
+                if let Some((oid, name)) = l.split_once(' ') {
+                    if name.trim() == ref_rel {
+                        return Some(oid.trim().to_string());
+                    }
+                }
+            }
+        }
+        return Some(trimmed.to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+fn atomic_write_noclobber(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("path {} has no parent directory", path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn normalize_body_compare(s: &str) -> String {
+    let norm = s.replace("\r\n", "\n").replace('\r', "\n");
+    norm.strip_suffix('\n').unwrap_or(&norm).to_string()
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2280,12 +2965,170 @@ fn clean_user_ref(raw: &str) -> String {
     s.trim_matches('/').to_string()
 }
 
-fn pick_unique(ref_str: &str, matches: Vec<&KbEntry>) -> Result<Option<KbEntry>> {
+fn resolve_exact_in_metas<'a>(
+    metas: &'a [IndexEntryMeta],
+    ref_str: &str,
+) -> Result<&'a IndexEntryMeta> {
+    let cleaned = clean_user_ref(ref_str);
+    if cleaned.is_empty() {
+        return Err(BnError::not_found("empty KB reference"));
+    }
+
+    let folded_ref = fold(&cleaned);
+    let has_md_ext = folded_ref.ends_with(".md");
+    let folded_no_ext = folded_ref.strip_suffix(".md").unwrap_or(&folded_ref);
+
+    // 1. Exact kb_rel_path
+    let exact: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.path) == folded_ref)
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, exact)? {
+        return Ok(res);
+    }
+
+    // Explicit `.md` paths MUST match exact `kb_rel_path` — never guess another path or stem!
+    if has_md_ext {
+        return Err(BnError::not_found(format!(
+            "no KB entry matching “{ref_str}”"
+        )));
+    }
+
+    // 2. Exact kb_rel_path with `.md` appended
+    let with_md = format!("{folded_no_ext}.md");
+    let md_matches: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.path) == with_md)
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, md_matches)? {
+        return Ok(res);
+    }
+
+    // 3. `<scope>/index.md`
+    let scope_index = format!("{folded_no_ext}/index.md");
+    let idx_matches: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.path) == scope_index)
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, idx_matches)? {
+        return Ok(res);
+    }
+
+    // 4 & 5: Bare references without `/`
+    if !folded_no_ext.contains('/') {
+        // 4. `sources/<slug>.md`
+        let source_path = format!("sources/{folded_no_ext}.md");
+        let src_matches: Vec<&IndexEntryMeta> = metas
+            .iter()
+            .filter(|m| fold(&m.path) == source_path)
+            .collect();
+        if let Some(res) = pick_unique_meta(ref_str, src_matches)? {
+            return Ok(res);
+        }
+
+        // 5. Unique exact leaf stem
+        let stem_matches: Vec<&IndexEntryMeta> = metas
+            .iter()
+            .filter(|m| fold(&m.slug) == folded_no_ext)
+            .collect();
+        if let Some(res) = pick_unique_meta(ref_str, stem_matches)? {
+            return Ok(res);
+        }
+    }
+
+    Err(BnError::not_found(format!(
+        "no KB entry matching “{ref_str}”"
+    )))
+}
+
+fn resolve_fuzzy_in_metas<'a>(
+    metas: &'a [IndexEntryMeta],
+    ref_str: &str,
+) -> Result<&'a IndexEntryMeta> {
+    match resolve_exact_in_metas(metas, ref_str) {
+        Ok(m) => return Ok(m),
+        Err(err @ BnError::Ambiguous { .. }) => return Err(err),
+        Err(BnError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+
+    let cleaned = clean_user_ref(ref_str);
+    if cleaned.is_empty() {
+        return Err(BnError::not_found("empty KB reference"));
+    }
+    let folded_ref = fold(&cleaned);
+    // Never fuzzily guess when an explicit `.md` path was supplied.
+    if folded_ref.ends_with(".md") {
+        return Err(BnError::not_found(format!(
+            "no KB entry matching “{ref_str}”"
+        )));
+    }
+    let folded_no_ext = folded_ref.as_str();
+
+    // 5a. Path suffix match (when query contains `/`)
+    if folded_no_ext.contains('/') {
+        let suffix_with_md = format!("/{folded_no_ext}.md");
+        let suffix_matches: Vec<&IndexEntryMeta> = metas
+            .iter()
+            .filter(|m| fold(&m.path).ends_with(&suffix_with_md))
+            .collect();
+        if let Some(res) = pick_unique_meta(ref_str, suffix_matches)? {
+            return Ok(res);
+        }
+    }
+
+    // 6. Exact folded title match (before slug prefix so exact titles never lose)
+    let title_exact: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.title) == folded_ref)
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, title_exact)? {
+        return Ok(res);
+    }
+
+    // 7a. Folded slug prefix match (e.g. `ortiz` -> `ortiz-2025-legible-sensor-placement`)
+    if !folded_no_ext.is_empty() && !folded_no_ext.contains('/') {
+        let slug_prefix: Vec<&IndexEntryMeta> = metas
+            .iter()
+            .filter(|m| fold(&m.slug).starts_with(folded_no_ext))
+            .collect();
+        if let Some(res) = pick_unique_meta(ref_str, slug_prefix)? {
+            return Ok(res);
+        }
+    }
+
+    // 7b. Title prefix match
+    let title_prefix: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.title).starts_with(&folded_ref))
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, title_prefix)? {
+        return Ok(res);
+    }
+
+    // 7c. Title substring match
+    let title_sub: Vec<&IndexEntryMeta> = metas
+        .iter()
+        .filter(|m| fold(&m.title).contains(&folded_ref))
+        .collect();
+    if let Some(res) = pick_unique_meta(ref_str, title_sub)? {
+        return Ok(res);
+    }
+
+    Err(BnError::not_found(format!(
+        "no KB entry matching “{ref_str}”"
+    )))
+}
+
+fn pick_unique_meta<'a>(
+    ref_str: &str,
+    matches: Vec<&'a IndexEntryMeta>,
+) -> Result<Option<&'a IndexEntryMeta>> {
     match matches.len() {
         0 => Ok(None),
-        1 => Ok(Some(matches[0].clone())),
+        1 => Ok(Some(matches[0])),
         _ => {
-            let candidates: Vec<Candidate> = matches.into_iter().map(entry_to_candidate).collect();
+            let candidates: Vec<Candidate> = matches.into_iter().map(meta_to_candidate).collect();
             Err(BnError::ambiguous(
                 format!(
                     "“{ref_str}” matches {} KB entries; be more specific",
@@ -2297,31 +3140,40 @@ fn pick_unique(ref_str: &str, matches: Vec<&KbEntry>) -> Result<Option<KbEntry>>
     }
 }
 
-fn entry_to_candidate(entry: &KbEntry) -> Candidate {
-    match entry {
-        KbEntry::Source(s) => Candidate {
-            id: s.path.clone(),
-            item_type: format!("source:{}", s.kind.as_str()),
-            title: s.title.clone(),
-            status: s.status.as_str().to_string(),
-            path: s.topics.clone(),
-            mention: format!("[[{}]]", s.slug),
-        },
-        KbEntry::Doc(d) => Candidate {
-            id: d.path.clone(),
-            item_type: d.kind.clone().unwrap_or_else(|| "note".to_string()),
-            title: d.title.clone(),
-            status: d
-                .status
-                .map(|st| st.as_str().to_string())
-                .unwrap_or_default(),
-            path: if d.scope.is_empty() {
+fn meta_to_candidate(meta: &IndexEntryMeta) -> Candidate {
+    if meta.entry_type == "source" {
+        Candidate {
+            id: meta.path.clone(),
+            item_type: format!(
+                "source:{}",
+                if meta.kind.is_empty() {
+                    "paper"
+                } else {
+                    meta.kind.as_str()
+                }
+            ),
+            title: meta.title.clone(),
+            status: meta.status.clone().unwrap_or_default(),
+            path: meta.topics.clone(),
+            mention: format!("[[{}]]", meta.slug),
+        }
+    } else {
+        Candidate {
+            id: meta.path.clone(),
+            item_type: if meta.kind.is_empty() {
+                "note".to_string()
+            } else {
+                meta.kind.clone()
+            },
+            title: meta.title.clone(),
+            status: meta.status.clone().unwrap_or_default(),
+            path: if meta.scope.is_empty() {
                 Vec::new()
             } else {
-                d.scope.split('/').map(String::from).collect()
+                meta.scope.split('/').map(String::from).collect()
             },
-            mention: format!("[[{}]]", strip_md_ext(&d.path)),
-        },
+            mention: format!("[[{}]]", strip_md_ext(&meta.path)),
+        }
     }
 }
 
@@ -2358,8 +3210,9 @@ fn resolve_note_target(
 
     if is_explicit_path {
         let mut clean = validate_kb_rel_path(raw)?;
-        if !clean.contains('/') {
-            if let Some(sc) = norm_scope {
+        if let Some(sc) = norm_scope {
+            let prefix = format!("{sc}/");
+            if !fold(&clean).starts_with(&fold(&prefix)) {
                 clean = format!("{sc}/{clean}");
             }
         }
@@ -2583,7 +3436,7 @@ mod tests {
 
     fn open_test_vault() -> (TempDir, Vault) {
         let tmp = TempDir::new().unwrap();
-        let vault = Vault::open(tmp.path(), "alice").unwrap();
+        let vault = Vault::create(tmp.path(), "alice").unwrap();
         (tmp, vault)
     }
 
@@ -3160,30 +4013,54 @@ mod tests {
     }
 
     #[test]
-    fn delete_entry_removes_markdown_and_text_cache_but_keeps_raw_pdf() {
+    fn delete_entry_cleans_up_managed_pdf_by_default_and_respects_keep_file() {
         let (_tmp, mut vault) = open_test_vault();
 
-        let src = FetchedSource {
+        // 1. Default delete_entry removes markdown, text cache, AND unshared managed raw PDF (leaving doctor clean).
+        let src1 = FetchedSource {
+            kind: SourceKind::Paper,
+            title: "Clean Up My PDF".into(),
+            raw_bytes: Some(b"%PDF-1.4\ncleanup-default".to_vec()),
+            raw_ext: Some("pdf".into()),
+            extracted_text: Some("searchable text 1".into()),
+            ..Default::default()
+        };
+        let added1 = vault
+            .add_source_from_fetched(src1, &["scify".into()], &[], None, false)
+            .unwrap();
+        let pdf1_abs = vault.kb_dir().join(added1.source.file.as_ref().unwrap());
+        assert!(pdf1_abs.is_file());
+        assert!(vault.extracted_text_path(&added1.source.slug).is_some());
+
+        let deleted1 = vault.delete_entry(&added1.source.slug).unwrap();
+        assert_eq!(deleted1.path(), added1.source.path);
+        assert!(!vault.abs_path(&added1.source.path).unwrap().exists());
+        assert!(vault.extracted_text_path(&added1.source.slug).is_none());
+        assert!(!pdf1_abs.exists(), "default delete should clean up unshared managed PDF");
+        assert!(vault.doctor().unwrap().is_empty());
+
+        // 2. delete_entry_with_options(..., keep_file = true) preserves raw PDF.
+        let src2 = FetchedSource {
             kind: SourceKind::Paper,
             title: "Keep My PDF".into(),
             raw_bytes: Some(b"%PDF-1.4\nprecious".to_vec()),
             raw_ext: Some("pdf".into()),
-            extracted_text: Some("searchable text".into()),
+            extracted_text: Some("searchable text 2".into()),
             ..Default::default()
         };
-        let added = vault
-            .add_source_from_fetched(src, &["scify".into()], &[], None, false)
+        let added2 = vault
+            .add_source_from_fetched(src2, &["scify".into()], &[], None, false)
             .unwrap();
-        let pdf_abs = vault.kb_dir().join(added.source.file.as_ref().unwrap());
-        assert!(pdf_abs.is_file());
-        assert!(vault.extracted_text_path(&added.source.slug).is_some());
+        let pdf2_abs = vault.kb_dir().join(added2.source.file.as_ref().unwrap());
+        assert!(pdf2_abs.is_file());
 
-        let deleted = vault.delete_entry(&added.source.slug).unwrap();
-        assert_eq!(deleted.path(), added.source.path);
-        assert!(!vault.abs_path(&added.source.path).unwrap().exists());
-        assert!(vault.extracted_text_path(&added.source.slug).is_none());
-        // Raw PDF is preserved!
-        assert!(pdf_abs.is_file());
+        let deleted2 = vault
+            .delete_entry_with_options(&added2.source.slug, true)
+            .unwrap();
+        assert_eq!(deleted2.path(), added2.source.path);
+        assert!(!vault.abs_path(&added2.source.path).unwrap().exists());
+        assert!(vault.extracted_text_path(&added2.source.slug).is_none());
+        assert!(pdf2_abs.is_file(), "keep_file = true should preserve raw PDF");
     }
 
     #[test]

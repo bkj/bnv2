@@ -21,11 +21,12 @@ use std::time::Duration;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
-use scraper::{ElementRef, Html, Node, Selector};
+use scraper::{Html, Selector};
 use serde_json::Value;
 use url::{Host, Url};
 
 use crate::error::{BnError, Result};
+use crate::kb::extract;
 use crate::kb::model::SourceKind;
 use crate::tasks::model::{clean_line, clean_text};
 
@@ -284,6 +285,26 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
                 );
                 return is_blocked_ip(IpAddr::V4(v4));
             }
+            // IPv4-translated IPv6 ::ffff:0:a.b.c.d
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
             let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
@@ -388,11 +409,19 @@ pub fn identify(source: &str) -> Result<Identified> {
         return Ok(Identified::Doi(doi, url));
     }
 
-    // 6. URL handling (http/https or bare host/path)
+    // 6. URL handling (http/https or bare host/path — require `.` in the authority BEFORE `/`)
     let candidate_url = if SCHEME_PREFIX_RE.is_match(raw) {
         raw.to_string()
-    } else if raw.contains('.') && !raw.contains(char::is_whitespace) {
+    } else if !raw.contains(char::is_whitespace)
+        && !raw.contains('\\')
+        && raw.split('/').next().is_some_and(|auth| {
+            let host = auth.split(':').next().unwrap_or(auth);
+            host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+        })
+    {
         format!("https://{raw}")
+    } else if looks_like_relative_local_doc(raw) {
+        return Ok(Identified::LocalFile(expand_tilde(raw)));
     } else {
         return Err(BnError::invalid(format!(
             "cannot identify source “{raw}” as a URL, DOI, arXiv ID, or local file"
@@ -488,12 +517,25 @@ fn looks_like_bare_local_doc(raw: &str) -> bool {
     if SCHEME_PREFIX_RE.is_match(raw) || raw.contains('/') || raw.contains('\\') {
         return false;
     }
-    let Some((_, ext)) = raw.rsplit_once('.') else {
+    has_local_doc_extension(raw)
+}
+
+fn looks_like_relative_local_doc(raw: &str) -> bool {
+    if SCHEME_PREFIX_RE.is_match(raw) || raw.contains(char::is_whitespace) {
+        return false;
+    }
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    has_local_doc_extension(leaf)
+}
+
+fn has_local_doc_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "pdf" | "md" | "txt" | "tex" | "bib" | "csv" | "json" | "yaml" | "yml" | "toml"
+        "pdf" | "md" | "txt" | "tex" | "bib" | "csv" | "json" | "yaml" | "yml" | "toml" | "html"
+            | "htm"
     )
 }
 
@@ -967,7 +1009,7 @@ fn fetch_web(
     }
     merge_html_meta(&mut out, &meta, true);
 
-    let md = html_to_markdown(&decoded);
+    let md = extract::extract_html_to_markdown(&decoded, Some(&reply.url)).markdown;
     if !md.is_empty() {
         out.extracted_text = Some(md);
     }
@@ -1041,7 +1083,7 @@ fn fetch_local_file(
         let html = decode_bytes(&bytes, "text/html");
         let html_meta = parse_html_meta(&html, "");
         merge_html_meta(&mut out, &html_meta, true);
-        let md = html_to_markdown(&html);
+        let md = extract::extract_html_to_markdown(&html, None).markdown;
         if !md.is_empty() {
             out.extracted_text = Some(md);
         }
@@ -1113,9 +1155,12 @@ fn try_attach_pdf(out: &mut FetchedSource, pdf_url: &str, client: &dyn HttpClien
 }
 
 fn ingest_pdf_bytes(out: &mut FetchedSource, bytes: Vec<u8>) {
-    let (meta_title, meta_authors, meta_year, text) = extract_pdf_info_and_text(&bytes);
+    let info = extract::extract_pdf_info(&bytes);
+    let text = extract::extract_pdf(&bytes, out.local_path.as_deref())
+        .ok()
+        .filter(|s| !s.is_empty());
 
-    if let Some(t) = meta_title {
+    if let Some(t) = info.title {
         if out.title.is_empty()
             || out.title.starts_with("arXiv:")
             || out.title.starts_with("10.")
@@ -1130,11 +1175,11 @@ fn ingest_pdf_bytes(out: &mut FetchedSource, bytes: Vec<u8>) {
             out.title = t;
         }
     }
-    if out.authors.is_empty() && !meta_authors.is_empty() {
-        out.authors = meta_authors;
+    if out.authors.is_empty() && !info.authors.is_empty() {
+        out.authors = info.authors;
     }
-    if out.year.is_none() && meta_year.is_some() {
-        out.year = meta_year;
+    if out.year.is_none() && info.year.is_some() {
+        out.year = info.year;
     }
     if let Some(extracted) = text {
         out.extracted_text = Some(extracted);
@@ -1142,85 +1187,6 @@ fn ingest_pdf_bytes(out: &mut FetchedSource, bytes: Vec<u8>) {
 
     out.raw_ext = Some("pdf".into());
     out.raw_bytes = Some(bytes);
-}
-
-fn extract_pdf_info_and_text(
-    bytes: &[u8],
-) -> (Option<String>, Vec<String>, Option<i32>, Option<String>) {
-    let doc = match lopdf::Document::load_mem(bytes) {
-        Ok(d) => d,
-        Err(_) => return (None, Vec::new(), None, None),
-    };
-
-    let mut title = None;
-    let mut authors = Vec::new();
-    let mut year = None;
-
-    let info_dict = doc.trailer.get(b"Info").ok().and_then(|obj| match obj {
-        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        lopdf::Object::Dictionary(dict) => Some(dict),
-        _ => None,
-    });
-
-    if let Some(dict) = info_dict {
-        if let Ok(obj) = dict.get(b"Title") {
-            let s = clean_line(&decode_pdf_object_string(obj));
-            if !s.is_empty() {
-                title = Some(s);
-            }
-        }
-        if let Ok(obj) = dict.get(b"Author") {
-            let raw = decode_pdf_object_string(obj);
-            for part in raw.split(|c| c == ';' || c == '&') {
-                let a = clean_line(part);
-                if !a.is_empty() {
-                    authors.push(a);
-                }
-            }
-        }
-        if let Ok(obj) = dict.get(b"CreationDate") {
-            let raw = decode_pdf_object_string(obj);
-            year = raw
-                .trim()
-                .strip_prefix("D:")
-                .and_then(|s| s.get(..4))
-                .and_then(|y| y.parse::<i32>().ok())
-                .filter(|y| (1500..=2100).contains(y))
-                .or_else(|| extract_year(&raw));
-        }
-    }
-
-    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
-    let text = if pages.is_empty() {
-        None
-    } else {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.extract_text(&pages)))
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|s| clean_text(&s))
-            .filter(|s| !s.is_empty())
-    };
-
-    (title, authors, year, text)
-}
-
-fn decode_pdf_object_string(obj: &lopdf::Object) -> String {
-    match obj {
-        lopdf::Object::String(bytes, _) => {
-            if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-                let units: Vec<u16> = bytes[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
-                String::from_utf16_lossy(&units)
-            } else if let Ok(s) = std::str::from_utf8(bytes) {
-                s.to_string()
-            } else {
-                decode_windows_1252(bytes)
-            }
-        }
-        _ => String::new(),
-    }
 }
 
 // --- arXiv Atom XML parser ---
@@ -1273,9 +1239,7 @@ fn parse_arxiv_atom(xml: &str) -> Option<ArxivMeta> {
             Ok(Event::Text(e)) => {
                 if in_entry && !current_tag.is_empty() {
                     if let Ok(raw) = std::str::from_utf8(e.as_ref()) {
-                        let decoded = quick_xml::escape::unescape(raw)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| raw.to_string());
+                        let decoded = unescape_xml_lenient(raw);
                         buf.push_str(&decoded);
                     }
                 }
@@ -1321,6 +1285,38 @@ fn parse_arxiv_atom(xml: &str) -> Option<ArxivMeta> {
     }
 
     if found_entry { Some(meta) } else { None }
+}
+
+fn unescape_xml_lenient(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    if let Ok(decoded) = quick_xml::escape::unescape(raw) {
+        return decoded.into_owned();
+    }
+    // Fallback when text mixes valid entities with a bare `&` or unknown entity:
+    // resolve valid predefined and numeric references individually instead of dropping unescaping.
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let token = &after_amp[..semi];
+            if !token.is_empty() && token.len() <= 16 && !token.contains(['&', '<', '>', ' ']) {
+                let candidate = &rest[amp..amp + 1 + semi + 1];
+                if let Ok(unesc) = quick_xml::escape::unescape(candidate) {
+                    out.push_str(&unesc);
+                    rest = &after_amp[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn capture_arxiv_pdf_link(
@@ -1732,216 +1728,6 @@ fn resolve_relative_url(base_url: &str, candidate: &str) -> String {
         }
     }
     candidate.to_string()
-}
-
-fn html_to_markdown(html: &str) -> String {
-    let doc = Html::parse_document(html);
-    let root = ["article", "main", "[role='main']", "body"]
-        .iter()
-        .find_map(|sel_str| {
-            Selector::parse(sel_str)
-                .ok()
-                .and_then(|sel| doc.select(&sel).next())
-        });
-
-    let mut out = String::new();
-    match root {
-        Some(el) => render_element_md(el, &mut out, false),
-        None => render_element_md(doc.root_element(), &mut out, false),
-    }
-
-    normalize_markdown_spacing(&out)
-}
-
-fn render_element_md(el: ElementRef<'_>, out: &mut String, in_pre: bool) {
-    let tag = el.value().name();
-    if matches!(
-        tag,
-        "script"
-            | "style"
-            | "noscript"
-            | "nav"
-            | "header"
-            | "footer"
-            | "aside"
-            | "svg"
-            | "form"
-            | "iframe"
-            | "template"
-    ) {
-        return;
-    }
-
-    match tag {
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            let level = tag[1..].parse::<usize>().unwrap_or(1);
-            let text = clean_line(&el.text().collect::<String>());
-            if !text.is_empty() {
-                push_blank_line(out);
-                for _ in 0..level {
-                    out.push('#');
-                }
-                out.push(' ');
-                out.push_str(&text);
-                out.push_str("\n\n");
-            }
-        }
-        "pre" => {
-            let code = el.text().collect::<String>();
-            let trimmed = code.trim_matches('\n');
-            if !trimmed.is_empty() {
-                push_blank_line(out);
-                out.push_str("```\n");
-                out.push_str(trimmed);
-                out.push_str("\n```\n\n");
-            }
-        }
-        "code" if !in_pre => {
-            let code = clean_line(&el.text().collect::<String>());
-            if !code.is_empty() {
-                out.push('`');
-                out.push_str(&code);
-                out.push('`');
-            }
-        }
-        "blockquote" => {
-            let mut inner = String::new();
-            render_children_md(el, &mut inner, false);
-            let cleaned = normalize_markdown_spacing(&inner);
-            if !cleaned.is_empty() {
-                push_blank_line(out);
-                for line in cleaned.lines() {
-                    out.push_str("> ");
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                out.push('\n');
-            }
-        }
-        "li" => {
-            let mut inner = String::new();
-            render_children_md(el, &mut inner, false);
-            let item = clean_line(&inner);
-            if !item.is_empty() {
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str("- ");
-                out.push_str(&item);
-                out.push('\n');
-            }
-        }
-        "ul" | "ol" => {
-            push_blank_line(out);
-            render_children_md(el, out, false);
-            out.push('\n');
-        }
-        "p" => {
-            let mut inner = String::new();
-            render_children_md(el, &mut inner, false);
-            let para = clean_line(&inner);
-            if !para.is_empty() {
-                push_blank_line(out);
-                out.push_str(&para);
-                out.push_str("\n\n");
-            }
-        }
-        "br" => {
-            out.push('\n');
-        }
-        "a" => {
-            let label = clean_line(&el.text().collect::<String>());
-            let href = el.value().attr("href").map(str::trim).unwrap_or("");
-            if label.is_empty() {
-                return;
-            }
-            if (href.starts_with("http://") || href.starts_with("https://")) && href != label {
-                out.push('[');
-                out.push_str(&label);
-                out.push_str("](");
-                out.push_str(href);
-                out.push(')');
-            } else {
-                out.push_str(&label);
-            }
-        }
-        _ => {
-            let is_block = matches!(tag, "div" | "section" | "article" | "main" | "tr");
-            if is_block && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            render_children_md(el, out, in_pre);
-            if is_block && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-    }
-}
-
-fn render_children_md(el: ElementRef<'_>, out: &mut String, in_pre: bool) {
-    for child in el.children() {
-        match child.value() {
-            Node::Text(t) => {
-                let text: &str = t;
-                if in_pre {
-                    out.push_str(text);
-                } else {
-                    let collapsed: String =
-                        text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !collapsed.is_empty() {
-                        if !out.is_empty()
-                            && !out.ends_with(['\n', ' ', '(', '['])
-                            && !collapsed.starts_with([',', '.', ';', ':', '!', '?', ')', ']'])
-                        {
-                            out.push(' ');
-                        }
-                        out.push_str(&collapsed);
-                    }
-                }
-            }
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    render_element_md(child_el, out, in_pre);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn push_blank_line(out: &mut String) {
-    if out.is_empty() {
-        return;
-    }
-    if out.ends_with("\n\n") {
-        return;
-    }
-    if out.ends_with('\n') {
-        out.push('\n');
-    } else {
-        out.push_str("\n\n");
-    }
-}
-
-fn normalize_markdown_spacing(raw: &str) -> String {
-    let mut lines = Vec::new();
-    let mut blanks = 0usize;
-    for line in raw.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            blanks += 1;
-            if blanks <= 1 && !lines.is_empty() {
-                lines.push("");
-            }
-        } else {
-            blanks = 0;
-            lines.push(trimmed);
-        }
-    }
-    while lines.last() == Some(&"") {
-        lines.pop();
-    }
-    lines.join("\n")
 }
 
 // --- Tweet helpers ---

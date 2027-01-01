@@ -18,9 +18,9 @@ use crate::error::{BnError, Result};
 use crate::kb::model::{
     Doc, DocStatus, KbEntry, Source, normalize_topic, topic_matches_scope,
 };
-use crate::kb::vault::{KbFilter, KbProblem, MoveReport, Vault};
-use crate::tasks::model::{Item, State, clean_kb_ref, fold, slugify};
-use crate::tasks::notebook::{AddParams, Notebook, PatchField, Problem, UpdatePatch};
+use crate::kb::vault::{KbFilter, KbProblem, MoveReport, Vault, VaultLookup};
+use crate::tasks::model::{Item, State, clean_kb_ref, fold, slugify, stamp};
+use crate::tasks::notebook::{AddParams, Notebook, Problem};
 use crate::tasks::snapshot::{ItemView, Snapshot};
 
 /// Resolved Plane 2 target for a Plane 1 `Item.kb_ref`.
@@ -267,7 +267,8 @@ impl Bridge {
         &mut self.vault
     }
 
-    /// Resolve a Plane 1 item's `kb_ref` into a KB entry or hierarchical scope.
+    /// Resolve a Plane 1 item's `kb_ref` into a KB entry or hierarchical scope using strict
+    /// exact resolution (never fuzzy prefix or title-substring matching).
     pub fn resolve_task_ref(&mut self, item: &Item) -> Result<Option<KbTarget>> {
         let Some(ref raw_ref) = item.kb_ref else {
             return Ok(None);
@@ -277,31 +278,38 @@ impl Bridge {
             return Ok(None);
         }
 
-        // 1. Try direct entry resolution (handles paths, stems, source slugs, and <scope>/index.md).
-        if let Ok(entry) = self.vault.resolve(&cleaned) {
-            return Ok(Some(KbTarget::Entry(entry)));
+        // 1. Try strict exact entry resolution (paths, <path>.md, <scope>/index.md,
+        //    sources/<slug>.md, unique exact stem). Never fuzzily guess stored links!
+        match self.vault.resolve_exact(&cleaned) {
+            Ok(entry) => return Ok(Some(KbTarget::Entry(entry))),
+            Err(err @ BnError::Ambiguous { .. }) => return Err(err),
+            Err(BnError::NotFound(_)) => {}
+            Err(err) => return Err(err),
         }
 
-        // 2. Check whether it matches an existing KB scope (even without an index.md).
-        let norm_scope = normalize_kb_scope(&cleaned);
-        if !norm_scope.is_empty() {
-            let scopes = self.vault.scopes()?;
-            if scopes
-                .iter()
-                .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, &norm_scope))
-            {
-                let overview = self
-                    .vault
-                    .get_entry(&format!("{norm_scope}/index.md"))
-                    .ok()
-                    .and_then(|e| match e {
-                        KbEntry::Doc(d) => Some(d),
-                        KbEntry::Source(_) => None,
-                    });
-                return Ok(Some(KbTarget::Scope {
-                    scope: norm_scope,
-                    overview,
-                }));
+        // 2. Check whether it matches an existing KB scope (even without an index.md),
+        //    unless the stored ref explicitly named a `.md` file.
+        if !cleaned.to_ascii_lowercase().ends_with(".md") {
+            let norm_scope = normalize_kb_scope(&cleaned);
+            if !norm_scope.is_empty() {
+                let scopes = self.vault.scopes()?;
+                if scopes
+                    .iter()
+                    .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, &norm_scope))
+                {
+                    let overview = self
+                        .vault
+                        .get_entry(&format!("{norm_scope}/index.md"))
+                        .ok()
+                        .and_then(|e| match e {
+                            KbEntry::Doc(d) => Some(d),
+                            KbEntry::Source(_) => None,
+                        });
+                    return Ok(Some(KbTarget::Scope {
+                        scope: norm_scope,
+                        overview,
+                    }));
+                }
             }
         }
 
@@ -387,18 +395,76 @@ impl Bridge {
             }
         }
 
-        // Pass 3: fallback — unique live container whose slug/title matches the scope segment
-        // (deepest first), validating ancestor chain when nested.
-        for cand in &candidates {
-            let seg = cand.rsplit('/').next().unwrap_or(cand);
+        // Pass 3: fallback — unique live container whose slug/title matches a scope segment
+        // (deepest first), skipping leaf `.md` filenames & `sources/`, excluding containers
+        // claiming a different `kb_ref`, and validating parent scope ancestry when nested.
+        let norm_input = normalize_ref_for_match(kb_ref);
+        let input_is_specific_file = is_specific_doc_path(&norm_input);
+        let input_no_ext = strip_md(&norm_input);
+        let mut scope_candidates: Vec<String> = Vec::new();
+        if !norm_input.to_ascii_lowercase().starts_with("sources/")
+            && !norm_input.eq_ignore_ascii_case("sources")
+        {
+            let scope_start = if input_is_specific_file {
+                input_no_ext.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+            } else {
+                input_no_ext.strip_suffix("/index").unwrap_or(input_no_ext)
+            };
+            let mut cur = scope_start;
+            while !cur.is_empty() {
+                if !scope_candidates.iter().any(|c| fold(c) == fold(cur)) {
+                    scope_candidates.push(cur.to_string());
+                }
+                match cur.rsplit_once('/') {
+                    Some((parent, _)) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+
+        for cand in &scope_candidates {
+            let (parent_scope, seg) = match cand.rsplit_once('/') {
+                Some((p, leaf)) => (Some(p), leaf),
+                None => (None, cand.as_str()),
+            };
             let seg_slug = slugify(seg);
             if seg_slug.is_empty() {
                 continue;
             }
+            let cand_norm_scope = normalize_kb_scope(cand);
             let matching_places: Vec<&Item> = live_items
                 .iter()
                 .copied()
-                .filter(|item| snap.is_place(item) && slugify(&item.title) == seg_slug)
+                .filter(|item| {
+                    if !snap.is_place(item) || slugify(&item.title) != seg_slug {
+                        return false;
+                    }
+                    // Reject containers that explicitly claim a different KB scope/doc.
+                    if let Some(ref existing_ref) = item.kb_ref {
+                        let ex_scope = normalize_kb_scope(existing_ref);
+                        if !ex_scope.is_empty() && fold(&ex_scope) != fold(&cand_norm_scope) {
+                            return false;
+                        }
+                    }
+                    // For nested scopes (e.g. `bizdev/harbor`), require an ancestor container
+                    // matching the parent scope (`bizdev`) so unrelated same-named places never hijack.
+                    if let Some(parent_sc) = parent_scope {
+                        let parent_leaf = parent_sc.rsplit('/').next().unwrap_or(parent_sc);
+                        let parent_slug = slugify(parent_leaf);
+                        let parent_norm = normalize_kb_scope(parent_sc);
+                        let has_matching_ancestor = snap.ancestors(&item.id).iter().any(|anc| {
+                            slugify(&anc.title) == parent_slug
+                                || anc.kb_ref.as_deref().is_some_and(|r| {
+                                    let anc_sc = normalize_kb_scope(r);
+                                    !anc_sc.is_empty() && fold(&anc_sc) == fold(&parent_norm)
+                                })
+                        });
+                        if !has_matching_ancestor {
+                            return false;
+                        }
+                    }
+                    true
+                })
                 .collect();
             if matching_places.len() == 1 {
                 return Some(matching_places[0].id.clone());
@@ -422,7 +488,7 @@ impl Bridge {
         let canonical_ref = self.canonicalize_kb_ref(kb_ref)?;
         let source_topics: Vec<String> = self
             .vault
-            .resolve(&canonical_ref)
+            .resolve_exact(&canonical_ref)
             .ok()
             .map(|e| match e {
                 KbEntry::Source(s) => s.topics,
@@ -458,29 +524,34 @@ impl Bridge {
 
     /// Query live (or all, if `include_closed`) Plane 1 tasks associated with a KB scope or entry.
     ///
-    /// Matches tasks whose own `kb_ref` points to this entry/scope (including bare stems and
-    /// sources tagged with this scope), as well as tasks without a conflicting specific `kb_ref`
-    /// whose ancestor claims this entry/scope.
+    /// Uses a single SQLite-backed [`VaultLookup`] built once per call (O(T) in-memory lookups,
+    /// avoiding O(T × N) full-vault scans) and strict exact resolution for stored task `kb_ref`s.
     pub fn tasks_for_scope(
         &mut self,
         scope_or_path: &str,
         include_closed: bool,
     ) -> Result<Vec<ItemView>> {
         let snap = self.notebook.snapshot()?;
-        let raw_trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
-        let raw_scope = normalize_kb_scope(raw_trimmed);
-        let scope_exists = !raw_scope.is_empty()
-            && self
-                .vault
-                .scopes()
-                .ok()
-                .is_some_and(|ss| ss.iter().any(|s| s.scope == raw_scope || topic_matches_scope(&s.scope, &raw_scope)));
+        let lookup = self.vault.build_lookup()?;
 
-        let target_norm = if !raw_trimmed.to_ascii_lowercase().ends_with(".md") && scope_exists {
+        let raw_trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
+        let raw_has_md = raw_trimmed.to_ascii_lowercase().ends_with(".md");
+        let raw_scope = normalize_kb_scope(raw_trimmed);
+
+        let target_norm = if let Ok(meta) = lookup.resolve_exact_meta(raw_trimmed) {
+            if !raw_has_md && meta.path.to_ascii_lowercase().ends_with("/index.md") {
+                raw_scope.clone()
+            } else {
+                meta.path.clone()
+            }
+        } else if !raw_has_md && lookup.has_scope(&raw_scope) {
             raw_scope.clone()
+        } else if let Ok(meta) = lookup.resolve_fuzzy_meta(raw_trimmed) {
+            meta.path.clone()
         } else {
-            self.canonicalize_query_ref(scope_or_path)
+            normalize_ref_for_match(raw_trimmed)
         };
+
         let is_specific_file = is_specific_doc_path(&target_norm);
         let target_stem = strip_md(&target_norm);
         let target_scope = if is_specific_file {
@@ -500,15 +571,15 @@ impl Bridge {
                 if ref_matches_target(r, &target_norm, target_stem, target_scope.as_deref()) {
                     return true;
                 }
-                // Resolve bare stems or sources tagged under `target_scope`.
-                if let Ok(entry) = self.vault.resolve(r) {
-                    if fold(entry.path()) == fold(&target_norm) {
+                // Strictly resolve bare stems or sources tagged under `target_scope` in memory.
+                if let Ok(meta) = lookup.resolve_exact_meta(r) {
+                    if fold(&meta.path) == fold(&target_norm) {
                         return true;
                     }
                     if let Some(sc) = target_scope.as_deref() {
                         if !sc.is_empty()
-                            && entry
-                                .topics()
+                            && meta
+                                .topics
                                 .iter()
                                 .any(|t| topic_matches_scope(t, sc))
                         {
@@ -568,73 +639,174 @@ impl Bridge {
     }
 
     /// Move a KB entry, rewriting all KB `[[wikilinks]]` AND updating any Plane 1 `Item.kb_ref`
-    /// pointers that referenced the old path.
+    /// pointers that canonically resolved to the moved entry before the move.
+    ///
+    /// Pre-validates Plane 1 (config + items) and git state BEFORE mutating the vault, computes
+    /// exact pre-move ref matches (never hijacking `budget.md` when moving `sources/budget.md`),
+    /// rewrites `<old_scope> -> <new_scope>` when moving an emptying `<old_scope>/index.md`, and
+    /// applies all Plane 1 task `kb_ref` updates in a single atomic Plane 1 commit.
     pub fn move_kb_entry(
         &mut self,
         from_ref: &str,
         to_path: &str,
     ) -> Result<(MoveReport, Vec<String>)> {
-        let report = self.vault.move_entry(from_ref, to_path)?;
-        let old_norm = normalize_ref_for_match(&report.old_path);
-        let old_no_ext = strip_md(&old_norm);
-        let old_leaf_stem = old_no_ext.rsplit('/').next().unwrap_or(old_no_ext);
-        let old_slug = report
-            .old_path
-            .strip_prefix("sources/")
-            .and_then(|s| s.strip_suffix(".md"));
-
-        // Do not clobber a container's scope `kb_ref` if a scope with `old_no_ext` still exists.
-        let scope_still_exists = self
-            .vault
-            .scopes()
-            .ok()
-            .is_some_and(|ss| ss.iter().any(|s| fold(&s.scope) == fold(old_no_ext)));
-        let stem_is_unique_after_move = self.vault.resolve(old_leaf_stem).is_err();
-
+        // 1. Pre-validate Plane 1 (config.yaml + items) and git state BEFORE mutating the vault.
         let snap = self.notebook.snapshot()?;
-        let mut updated_task_ids = Vec::new();
+        if let Some(trouble) = self.vault.history().trouble() {
+            return Err(BnError::git(trouble));
+        }
 
+        // 2. Build pre-move KB lookup and resolve exact source + destination paths.
+        let pre_lookup = self.vault.build_lookup()?;
+        let old_path = pre_lookup.resolve_exact_meta(from_ref)?.path.clone();
+        let new_path = self.vault.plan_move_destination(&old_path, to_path)?;
+
+        if old_path == new_path {
+            let report = self.vault.move_entry(from_ref, to_path)?;
+            return Ok((report, Vec::new()));
+        }
+
+        let old_is_scope_index = old_path.to_ascii_lowercase().ends_with("/index.md");
+        let old_scope = if old_is_scope_index {
+            Some(normalize_kb_scope(&old_path))
+        } else {
+            None
+        };
+        let new_scope = if new_path.to_ascii_lowercase().ends_with("/index.md") {
+            let sc = normalize_kb_scope(&new_path);
+            if sc.is_empty() { None } else { Some(sc) }
+        } else {
+            None
+        };
+        let old_scope_emptied = old_scope.as_deref().is_some_and(|sc| {
+            !sc.is_empty()
+                && !pre_lookup.metas().iter().any(|m| {
+                    fold(&m.path) != fold(&old_path)
+                        && (topic_matches_scope(&m.scope, sc)
+                            || m.topics.iter().any(|t| topic_matches_scope(t, sc)))
+                })
+        });
+
+        // 3. Determine every Plane 1 item whose canonical pre-move target is `old_path`.
+        let mut planned_updates: Vec<(String, String)> = Vec::new();
         for item in snap.items() {
-            let Some(ref kb_ref) = item.kb_ref else {
+            let Some(ref raw_ref) = item.kb_ref else {
                 continue;
             };
-            let item_norm = normalize_ref_for_match(kb_ref);
-            let item_no_ext = strip_md(&item_norm);
+            let cleaned = clean_kb_ref(raw_ref);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let Ok(resolved_meta) = pre_lookup.resolve_exact_meta(&cleaned) else {
+                continue;
+            };
+            if fold(&resolved_meta.path) != fold(&old_path) {
+                continue;
+            }
 
-            let matches_exact_path = fold(&item_norm) == fold(&old_norm);
-            let matches_no_ext = fold(item_no_ext) == fold(old_no_ext)
-                && !(scope_still_exists && snap.is_place(item) && !item_norm.to_ascii_lowercase().ends_with(".md"));
-            let matches_source_slug = old_slug.is_some_and(|slug| {
-                fold(&item_norm) == fold(slug) || fold(item_no_ext) == fold(slug)
-            });
-            let matches_bare_stem = stem_is_unique_after_move
-                && !item_norm.contains('/')
-                && fold(item_no_ext) == fold(old_leaf_stem)
-                && !(scope_still_exists && snap.is_place(item));
+            let item_norm = normalize_ref_for_match(&cleaned);
+            let item_has_md = item_norm.to_ascii_lowercase().ends_with(".md");
+            let is_scope_alias_ref = old_is_scope_index
+                && !item_has_md
+                && old_scope
+                    .as_deref()
+                    .is_some_and(|sc| fold(&normalize_kb_scope(&item_norm)) == fold(sc));
 
-            if matches_exact_path || matches_no_ext || matches_source_slug || matches_bare_stem {
-                self.notebook.update(
-                    &item.id,
-                    UpdatePatch {
-                        kb_ref: PatchField::Set(report.new_path.clone()),
-                        ..UpdatePatch::default()
-                    },
-                )?;
-                updated_task_ids.push(item.id.clone());
+            if is_scope_alias_ref {
+                if !old_scope_emptied && snap.is_place(item) {
+                    // Scope still has surviving docs/sources — keep container's scope ref intact.
+                    continue;
+                }
+                let next_ref = if old_scope_emptied {
+                    new_scope.clone().unwrap_or_else(|| new_path.clone())
+                } else {
+                    new_path.clone()
+                };
+                planned_updates.push((item.id.clone(), next_ref));
+            } else {
+                planned_updates.push((item.id.clone(), new_path.clone()));
             }
         }
+
+        // 4. Perform the vault move (rewrites KB wikilinks, managed source file, git commit).
+        let report = self.vault.move_entry(from_ref, to_path)?;
+
+        // 5. Apply all Plane 1 `kb_ref` updates in ONE atomic journaled Plane 1 commit.
+        let updated_task_ids = if planned_updates.is_empty() {
+            Vec::new()
+        } else {
+            let now_stamp = stamp(self.notebook.now());
+            let actor = self.notebook.actor().to_string();
+            let summary = format!(
+                "Updated KB refs for moved {} -> {}",
+                report.old_path, report.new_path
+            );
+            let store_arc = self.notebook.store();
+            let mut store = store_arc
+                .lock()
+                .map_err(|_| BnError::io("notebook store lock was poisoned"))?;
+            let (ids, _change) =
+                store.run_change(&actor, Some(&summary), "set", "tasks", |tx| {
+                    let mut ids = Vec::new();
+                    for (id, next_ref) in &planned_updates {
+                        let Some(mut item) = tx.items()?.get(id).cloned() else {
+                            continue;
+                        };
+                        if item.kb_ref.as_deref() != Some(next_ref.as_str()) {
+                            item.kb_ref = Some(next_ref.clone());
+                            item.updated = now_stamp.clone();
+                            tx.write_item(&item)?;
+                            ids.push(id.clone());
+                        }
+                    }
+                    Ok(ids)
+                })?;
+            ids
+        };
 
         Ok((report, updated_task_ids))
     }
 
     /// Assemble a full context briefing for a KB scope, document, or source.
+    ///
+    /// Resolves `scope_or_doc` in strict precedence order:
+    /// 1. Exact entry (`resolve_exact`)
+    /// 2. Exact existing KB scope (`vault.scopes()`) — never hijacked by unrelated titles/prefixes
+    /// 3. Interactive fuzzy fallback (`resolve_fuzzy`)
+    ///
+    /// Collects outgoing cited sources from both `target` and `overview` (`<scope>/index.md`)
+    /// with canonical-path deduplication.
     pub fn context(&mut self, scope_or_doc: &str) -> Result<ContextBundle> {
         let trimmed = scope_or_doc.trim().trim_matches(|c| c == '[' || c == ']');
         if trimmed.is_empty() {
             return Err(BnError::invalid("context requires a scope or document reference"));
         }
 
-        let resolved_entry = self.vault.resolve(trimmed).ok();
+        let lookup = self.vault.build_lookup()?;
+        let has_md_ext = trimmed.to_ascii_lowercase().ends_with(".md");
+        let norm_scope = normalize_kb_scope(trimmed);
+
+        let resolved_entry: Option<KbEntry> = match lookup.resolve_exact_meta(trimmed) {
+            Ok(meta) => Some(self.vault.get_entry(&meta.path)?),
+            Err(exact_err) => {
+                if !has_md_ext && lookup.has_scope(&norm_scope) {
+                    None
+                } else if matches!(exact_err, BnError::Ambiguous { .. }) {
+                    return Err(exact_err);
+                } else {
+                    match lookup.resolve_fuzzy_meta(trimmed) {
+                        Ok(meta) => Some(self.vault.get_entry(&meta.path)?),
+                        Err(err @ BnError::Ambiguous { .. }) => return Err(err),
+                        Err(_) => {
+                            return Err(BnError::not_found(format!(
+                                "no KB document or scope matching “{trimmed}”"
+                            )));
+                        }
+                    }
+                }
+            }
+        };
+
         let (scope, target, mut overview) = match resolved_entry {
             Some(KbEntry::Doc(d)) if d.path.ends_with("/index.md") => {
                 let sc = d.scope.clone();
@@ -660,25 +832,15 @@ impl Bridge {
                 (sc, Some(KbEntry::Source(s)), None)
             }
             None => {
-                let sc = normalize_kb_scope(trimmed);
-                let scopes = self.vault.scopes()?;
-                let known = scopes
-                    .iter()
-                    .any(|s| s.scope == sc || topic_matches_scope(&s.scope, &sc));
-                if !known {
-                    return Err(BnError::not_found(format!(
-                        "no KB document or scope matching “{trimmed}”"
-                    )));
-                }
                 let ov = self
                     .vault
-                    .get_entry(&format!("{sc}/index.md"))
+                    .get_entry(&format!("{norm_scope}/index.md"))
                     .ok()
                     .and_then(|e| match e {
                         KbEntry::Doc(od) => Some(od),
                         KbEntry::Source(_) => None,
                     });
-                (sc, None, ov)
+                (norm_scope, None, ov)
             }
         };
 
@@ -729,14 +891,21 @@ impl Bridge {
             });
         }
 
-        // Gather outgoing linked sources when targeting a specific doc (even if tagged elsewhere).
-        if let Some(ref tgt) = target {
-            let outgoing = self.vault.outgoing_links(tgt.path())?;
-            let existing_src: HashSet<String> =
-                sources.iter().map(|cs| cs.source.path.clone()).collect();
+        // Gather outgoing linked sources from BOTH `target` and `overview` (`<scope>/index.md`),
+        // deduplicating by canonical source path.
+        let mut existing_src: HashSet<String> =
+            sources.iter().map(|cs| cs.source.path.clone()).collect();
+        let citation_sources: Vec<String> = target
+            .as_ref()
+            .map(|t| t.path().to_string())
+            .into_iter()
+            .chain(overview.as_ref().map(|o| o.path.clone()))
+            .collect();
+        for cite_path in citation_sources {
+            let outgoing = self.vault.outgoing_links(&cite_path)?;
             for (_, resolved) in outgoing {
                 if let Some(KbEntry::Source(s)) = resolved {
-                    if !existing_src.contains(&s.path) {
+                    if existing_src.insert(s.path.clone()) {
                         let txt_path = self
                             .vault
                             .extracted_text_path(&s.slug)
@@ -801,18 +970,21 @@ impl Bridge {
     }
 
     /// Run health checks across Plane 1, Plane 2, and all cross-plane `Item.kb_ref` pointers.
+    ///
+    /// Uses a single [`VaultLookup`] built once and strict exact resolution (never fuzzy).
     pub fn doctor(&mut self) -> Result<DoctorReport> {
         let task_problems = self.notebook.problems()?;
         let kb_problems = self.vault.doctor()?;
         let mut bridge_problems = Vec::new();
 
         let snap = self.notebook.snapshot()?;
+        let lookup = self.vault.build_lookup()?;
         for item in snap.items() {
             if !snap.is_live(item) {
                 continue;
             }
             if let Some(ref kb_ref) = item.kb_ref {
-                if self.resolve_task_ref(item).is_err() {
+                if !stored_ref_resolves_exact(&lookup, kb_ref) {
                     bridge_problems.push(BridgeProblem {
                         task_id: item.id.clone(),
                         kb_ref: kb_ref.clone(),
@@ -837,30 +1009,47 @@ impl Bridge {
         if cleaned.is_empty() {
             return Err(BnError::invalid("KB reference cannot be empty"));
         }
-        if let Ok(entry) = self.vault.resolve(&cleaned) {
-            return Ok(entry.path().to_string());
-        }
+        let lookup = self.vault.build_lookup()?;
+        let has_md_ext = cleaned.to_ascii_lowercase().ends_with(".md");
         let norm_scope = normalize_kb_scope(&cleaned);
-        if !norm_scope.is_empty() {
-            let scopes = self.vault.scopes()?;
-            if scopes
-                .iter()
-                .any(|s| s.scope == norm_scope || topic_matches_scope(&s.scope, &norm_scope))
-            {
-                return Ok(norm_scope);
+
+        // 1. Exact entry match
+        match lookup.resolve_exact_meta(&cleaned) {
+            Ok(meta) => return Ok(meta.path.clone()),
+            Err(exact_err) => {
+                // 2. Exact existing KB scope match (before fuzzy fallback!)
+                if !has_md_ext && lookup.has_scope(&norm_scope) {
+                    return Ok(norm_scope);
+                }
+                if matches!(exact_err, BnError::Ambiguous { .. }) {
+                    return Err(exact_err);
+                }
             }
         }
-        Err(BnError::not_found(format!(
-            "no KB document or scope matching “{cleaned}”"
-        )))
-    }
 
-    fn canonicalize_query_ref(&mut self, scope_or_path: &str) -> String {
-        let trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
-        if let Ok(entry) = self.vault.resolve(trimmed) {
-            return entry.path().to_string();
+        // 3. Interactive fuzzy fallback
+        match lookup.resolve_fuzzy_meta(&cleaned) {
+            Ok(meta) => Ok(meta.path.clone()),
+            Err(err @ BnError::Ambiguous { .. }) => Err(err),
+            Err(_) => Err(BnError::not_found(format!(
+                "no KB document or scope matching “{cleaned}”"
+            ))),
         }
-        normalize_ref_for_match(trimmed)
+    }
+}
+
+fn stored_ref_resolves_exact(lookup: &VaultLookup, raw_ref: &str) -> bool {
+    let cleaned = clean_kb_ref(raw_ref);
+    if cleaned.is_empty() {
+        return true;
+    }
+    match lookup.resolve_exact_meta(&cleaned) {
+        Ok(_) => true,
+        Err(BnError::NotFound(_)) => {
+            !cleaned.to_ascii_lowercase().ends_with(".md")
+                && lookup.has_scope(&normalize_kb_scope(&cleaned))
+        }
+        Err(_) => false,
     }
 }
 

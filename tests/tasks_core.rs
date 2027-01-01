@@ -510,3 +510,1124 @@ fn bad_yaml_resilience_preserves_valid_items_and_surfaces_in_problems() {
         "expected corrupt99 in problems(), got: {problems:?}"
     );
 }
+
+#[test]
+fn ambiguous_items_and_places_return_candidates_without_stack_overflow() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    // Agy 1.1: two `/opportunity` projects create identically named `"Proposal"` children.
+    nb.capture("Harbor /opportunity", None).unwrap();
+    nb.capture("Atlas /opportunity", None).unwrap();
+
+    // Codex 12: two root-level projects sharing the exact same title `"Planning"`.
+    let p1 = nb
+        .add(AddParams {
+            title: "Planning".into(),
+            item_type: Some("project".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let p2 = nb
+        .add(AddParams {
+            title: "Planning".into(),
+            item_type: Some("project".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Agy 1.8 #6: strict resolution when 1 live and 1 closed item share a title.
+    let live_dup = nb
+        .add(AddParams {
+            title: "Draft intro".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let closed_dup = nb
+        .add(AddParams {
+            title: "Draft intro".into(),
+            status: Some("done".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let snap = nb.snapshot().unwrap();
+
+    // Ambiguous `"Proposal"` must return BnError::Ambiguous with qualified @mentions, never SIGABRT.
+    match snap.resolve("Proposal", true).unwrap_err() {
+        BnError::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+            let mentions: Vec<&str> = candidates.iter().map(|c| c.mention.as_str()).collect();
+            assert!(mentions.contains(&"@harbor/proposal"), "got {mentions:?}");
+            assert!(mentions.contains(&"@atlas/proposal"), "got {mentions:?}");
+        }
+        other => panic!("expected Ambiguous for Proposal, got {other:?}"),
+    }
+
+    assert!(matches!(
+        snap.place("proposal"),
+        Err(BnError::Ambiguous { .. })
+    ));
+    let parsed_prop = nb.parse("Review @proposal tomorrow").unwrap();
+    assert!(parsed_prop.unclear.is_some());
+
+    // Two identical root projects fall back cleanly to `@<id>` mentions.
+    match snap.resolve("Planning", true).unwrap_err() {
+        BnError::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+            let mentions: Vec<&str> = candidates.iter().map(|c| c.mention.as_str()).collect();
+            assert!(mentions.contains(&format!("@{}", p1.id).as_str()));
+            assert!(mentions.contains(&format!("@{}", p2.id).as_str()));
+        }
+        other => panic!("expected Ambiguous for Planning, got {other:?}"),
+    }
+    let parsed_plan = nb.parse("Agenda @Planning every mon").unwrap();
+    assert!(parsed_plan.unclear.is_some());
+
+    // Fuzzy resolves single live item; strict (`fuzzy == false`) reports BOTH live and closed candidates!
+    assert_eq!(snap.resolve("Draft intro", true).unwrap().id, live_dup.id);
+    match snap.resolve("Draft intro", false).unwrap_err() {
+        BnError::Ambiguous {
+            message,
+            candidates,
+        } => {
+            assert!(
+                message.contains("matches 2 items"),
+                "unexpected message: {message}"
+            );
+            assert_eq!(candidates.len(), 2);
+            let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+            assert!(ids.contains(&live_dup.id.as_str()));
+            assert!(ids.contains(&closed_dup.id.as_str()));
+        }
+        other => panic!("expected Ambiguous for strict Draft intro, got {other:?}"),
+    }
+}
+
+#[test]
+fn undo_after_redo_undoes_redo_instead_of_deleting_unrelated_task() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    let t1 = nb
+        .add(AddParams {
+            title: "Task ONE".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let u1 = nb.undo(None).unwrap();
+    assert!(nb.get(&t1.id).is_err());
+
+    let t2 = nb
+        .add(AddParams {
+            title: "Task TWO".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(nb.get(&t2.id).is_ok());
+
+    // Redo Task ONE by undoing `u1`.
+    let r1 = nb.undo(Some(&u1.rev)).unwrap();
+    assert!(r1.summary.starts_with("Redid:"), "got {}", r1.summary);
+    assert!(nb.get(&t1.id).is_ok());
+    assert!(nb.get(&t2.id).is_ok());
+
+    // Plain `undo(None)` must undo `r1` (removing Task ONE) and leave Task TWO intact!
+    let u2 = nb.undo(None).unwrap();
+    assert!(u2.summary.starts_with("Undid:"), "got {}", u2.summary);
+    assert!(nb.get(&t1.id).is_err(), "Task ONE should be undone");
+    assert!(nb.get(&t2.id).is_ok(), "Task TWO must remain alive");
+
+    // Next `undo(None)` undoes Task TWO.
+    nb.undo(None).unwrap();
+    assert!(nb.get(&t2.id).is_err());
+    assert!(nb.get(&t1.id).is_err());
+
+    // Nothing left to undo.
+    assert!(nb.undo(None).is_err());
+}
+
+#[test]
+fn rescheduling_spanned_events_standalone_end_and_repeat_time_on_existing_schedule() {
+    let tmp = TempDir::new().unwrap();
+    // 2026-12-31 at 16:05 (after 4pm)
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 16, 5));
+
+    // 1. Spanned event rescheduled forward & backward via `when=` preserves duration.
+    let ev = nb
+        .capture("Standup /event 2027-01-10 2pm-3pm", None)
+        .unwrap();
+    assert_eq!(ev.start.as_deref(), Some("2027-01-10T14:00"));
+    assert_eq!(ev.end.as_deref(), Some("2027-01-10T15:00"));
+
+    // Postpone past old end (previously failed with `end date cannot be before start date`).
+    let postponed = nb
+        .update(
+            &ev.id,
+            UpdatePatch {
+                when: Some("2027-01-15 2pm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(postponed.start.as_deref(), Some("2027-01-15T14:00"));
+    assert_eq!(postponed.end.as_deref(), Some("2027-01-15T15:00"));
+
+    // Move earlier (previously stretched into a multi-day event).
+    let earlier = nb
+        .update(
+            &ev.id,
+            UpdatePatch {
+                when: Some("2027-01-08 10am".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(earlier.start.as_deref(), Some("2027-01-08T10:00"));
+    assert_eq!(earlier.end.as_deref(), Some("2027-01-08T11:00"));
+
+    // 2. Standalone `--end` / `end=` anchors to `start`, not wall-clock `now`.
+    let review = nb
+        .add(AddParams {
+            title: "Review".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-02-10 2pm".into()),
+            end: Some("4pm".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(review.start.as_deref(), Some("2027-02-10T14:00"));
+    assert_eq!(review.end.as_deref(), Some("2027-02-10T16:00"));
+
+    // At 16:05 wall clock, setting `end=4pm` on today's 2pm event stays on today (not tomorrow!).
+    let today_ev = nb
+        .add(AddParams {
+            title: "Afternoon sync".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-12-31T14:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let updated_end = nb
+        .update(
+            &today_ev.id,
+            UpdatePatch {
+                end: PatchField::Set("4pm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated_end.end.as_deref(), Some("2026-12-31T16:00"));
+
+    // Overnight wrap: 10pm start + `end=1am` -> next day 01:00.
+    let overnight = nb
+        .add(AddParams {
+            title: "Maintenance window".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-02-10 10pm".into()),
+            end: Some("1am".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(overnight.start.as_deref(), Some("2027-02-10T22:00"));
+    assert_eq!(overnight.end.as_deref(), Some("2027-02-11T01:00"));
+
+    // 3. Setting `repeat=every wed 2pm-3pm` on a dated event applies the explicit times.
+    let meeting = nb
+        .add(AddParams {
+            title: "Meeting".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-04T09:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let repeating = nb
+        .update(
+            &meeting.id,
+            UpdatePatch {
+                repeat: PatchField::Set("every wed 2pm-3pm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(repeating.start.as_deref(), Some("2027-01-04T14:00"));
+    assert_eq!(repeating.end.as_deref(), Some("2027-01-04T15:00"));
+    assert_eq!(repeating.repeat.as_deref(), Some("every wednesday"));
+
+    let snap = nb.snapshot().unwrap();
+    let cal = snap.calendar_month(2027, 1);
+    let wed = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
+    let entry = cal
+        .get(&wed)
+        .unwrap()
+        .iter()
+        .find(|e| e.id == meeting.id)
+        .expect("Wednesday occurrence present");
+    assert_eq!(entry.time_label.as_deref(), Some("2pm–3pm"));
+}
+
+#[test]
+fn capture_overrides_start_plus_due_quoted_places_and_nl_dates() {
+    let tmp = TempDir::new().unwrap();
+    // Thursday 2026-12-31 10:00
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    let biz = nb
+        .add(AddParams {
+            title: "Biz Dev".into(),
+            item_type: Some("project".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. `--type event` override applied BEFORE routing captured dates & repeat times.
+    let webinar = nb
+        .capture(
+            "Webinar every fri 3pm",
+            Some(AddParams {
+                item_type: Some("event".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(webinar.item_type, "event");
+    assert_eq!(webinar.start.as_deref(), Some("2027-01-01T15:00"));
+    assert_eq!(webinar.due, None);
+    assert_eq!(webinar.repeat.as_deref(), Some("every friday"));
+
+    let kickoff = nb
+        .capture(
+            "Kickoff tomorrow 2pm",
+            Some(AddParams {
+                item_type: Some("event".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(kickoff.start.as_deref(), Some("2027-01-01T14:00"));
+    assert_eq!(kickoff.due, None);
+
+    // 2. Overriding `--due` on a captured span clears stale `start`/`end`.
+    let summit = nb
+        .capture(
+            "Summit jan 12-14",
+            Some(AddParams {
+                due: Some("2027-01-20".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(summit.due.as_deref(), Some("2027-01-20"));
+    assert_eq!(summit.start, None);
+    assert_eq!(summit.end, None);
+
+    // 3. Explicit `--under` override skips unmatched `@dana` place failure.
+    let email = nb
+        .capture(
+            "Email @dana",
+            Some(AddParams {
+                parent: Some("Biz Dev".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(email.parent.as_deref(), Some(biz.id.as_str()));
+
+    // 4. Explicit `start:` + `due:` together are both preserved.
+    let publish = nb
+        .capture("Publish start:2027-01-04 due:2027-01-08", None)
+        .unwrap();
+    assert_eq!(publish.start.as_deref(), Some("2027-01-04"));
+    assert_eq!(publish.due.as_deref(), Some("2027-01-08"));
+
+    // 5. Quoted `@"Biz Dev"` and underscored `@Biz_Dev` both resolve to `"Biz Dev"`.
+    let quoted_place = nb.capture("Call @\"Biz Dev\" tomorrow", None).unwrap();
+    assert_eq!(quoted_place.parent.as_deref(), Some(biz.id.as_str()));
+    assert_eq!(quoted_place.due.as_deref(), Some("2027-01-01"));
+
+    let under_place = nb.capture("Pitch @Biz_Dev tomorrow", None).unwrap();
+    assert_eq!(under_place.parent.as_deref(), Some(biz.id.as_str()));
+    assert_eq!(under_place.due.as_deref(), Some("2027-01-01"));
+
+    // 6. `DAY_PART_RE` handles two-digit days (`10..=31`) and `"a"` no longer blocks trailing dates.
+    let flight = nb.capture("Flight jan 15 morning", None).unwrap();
+    assert_eq!(flight.title, "Flight");
+    assert_eq!(flight.due.as_deref(), Some("2027-01-15"));
+
+    let plan_a = nb.capture("Review Plan A tomorrow", None).unwrap();
+    assert_eq!(plan_a.title, "Review Plan A");
+    assert_eq!(plan_a.due.as_deref(), Some("2027-01-01"));
+}
+
+#[test]
+fn passes_repeating_finish_skip_toggle_until_monthly_pin_and_select_overlap() {
+    let tmp = TempDir::new().unwrap();
+    // Thursday 2026-12-31 08:31 (1 minute after an 08:00-08:30 meeting ended)
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 8, 31));
+
+    // 1. Codex 17: recording yesterday's completion on a daily event must advance to TODAY, not tomorrow.
+    let calibrate = nb
+        .add(AddParams {
+            title: "Calibrate".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-12-30".into()),
+            repeat: Some("every day".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let cal_after = nb
+        .finish(&calibrate.id, None, Some("yesterday"), false)
+        .unwrap();
+    assert_eq!(cal_after.start.as_deref(), Some("2026-12-31"));
+    assert_eq!(cal_after.closed.as_deref(), Some("2026-12-30"));
+
+    // 2. Agy 1.4: completing an elapsed weekly event advances ONCE (to Jan 7, not Jan 14),
+    // reopens done children synced to Jan 7, and skips dropped/archived children.
+    let standup = nb
+        .add(AddParams {
+            title: "Weekly standup".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-12-31T08:00".into()),
+            end: Some("2026-12-31T08:30".into()),
+            repeat: Some("every week".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let done_child = nb
+        .add(AddParams {
+            title: "Prepare slides".into(),
+            parent: Some(standup.id.clone()),
+            due: Some("2026-12-31T07:30".into()),
+            status: Some("done".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let dropped_child = nb
+        .add(AddParams {
+            title: "Retired metric".into(),
+            parent: Some(standup.id.clone()),
+            due: Some("2026-12-31".into()),
+            status: Some("archived".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let after_done = nb
+        .finish(&standup.id, Some("Synced roadmap"), None, false)
+        .unwrap();
+    assert_eq!(after_done.start.as_deref(), Some("2027-01-07T08:00"));
+    assert_eq!(after_done.end.as_deref(), Some("2027-01-07T08:30"));
+
+    let reloaded_done_child = nb.get(&done_child.id).unwrap();
+    assert_eq!(reloaded_done_child.status, "todo");
+    assert_eq!(reloaded_done_child.due.as_deref(), Some("2027-01-07T07:30"));
+
+    let reloaded_dropped = nb.get(&dropped_child.id).unwrap();
+    assert_eq!(reloaded_dropped.status, "archived");
+    assert_eq!(reloaded_dropped.due.as_deref(), Some("2026-12-31"));
+
+    // 3. `skip` on an elapsed repeating event keeps child dates synced to the parent.
+    let elapsed_ev = nb
+        .add(AddParams {
+            title: "Elapsed weekly".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-12-17T08:00".into()),
+            end: Some("2026-12-17T08:30".into()),
+            repeat: Some("every week".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let elapsed_child = nb
+        .add(AddParams {
+            title: "Prep notes".into(),
+            parent: Some(elapsed_ev.id.clone()),
+            due: Some("2026-12-17".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // Clock is 2026-12-31 08:31 -> projected current_span is 2027-01-07 -> skip jumps to 2027-01-14.
+    let after_skip = nb.skip(&elapsed_ev.id).unwrap();
+    assert_eq!(after_skip.start.as_deref(), Some("2027-01-14T08:00"));
+    assert_eq!(
+        nb.get(&elapsed_child.id).unwrap().due.as_deref(),
+        Some("2027-01-14")
+    );
+
+    // 4. `toggle` on a passed one-off event returns an explicit error (not a silent no-op).
+    let passed_ev = nb
+        .add(AddParams {
+            title: "Yesterday demo".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-12-30T10:00".into()),
+            end: Some("2026-12-30T11:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(nb.toggle(&passed_ev.id), Err(BnError::Invalid(_))));
+
+    // 5. `finish` on an `area` (no `done` status) returns Invalid rather than silently archiving.
+    let area = nb
+        .add(AddParams {
+            title: "Work".into(),
+            item_type: Some("area".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        nb.finish(&area.id, None, None, false),
+        Err(BnError::Invalid(_))
+    ));
+    assert_eq!(nb.get(&area.id).unwrap().status, "active");
+    // Explicit cancel (`archived`) still works.
+    let archived_area = nb.finish(&area.id, None, None, true).unwrap();
+    assert_eq!(archived_area.status, "archived");
+
+    // 6. Closed repeating item must not advertise a fake `next_occurrence`.
+    let rent = nb
+        .add(AddParams {
+            title: "Rent".into(),
+            due: Some("2027-01-01".into()),
+            repeat: Some("every month on the 1st".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    nb.update(
+        &rent.id,
+        UpdatePatch {
+            status: PatchField::Set("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let snap_now = nb.snapshot().unwrap();
+    assert_eq!(
+        snap_now.next_occurrence(snap_now.get(&rent.id).unwrap(), None),
+        None
+    );
+
+    // 7. Expired `passes: true` series past `until` rests on last occurrence <= until, not initial start.
+    let nb_jan = nb.clone().with_clock(fixed_clock(2026, 1, 1, 9, 0));
+    let expired = nb_jan
+        .add(AddParams {
+            title: "Spring seminar".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-01-01T10:00".into()),
+            end: Some("2026-01-01T11:00".into()),
+            repeat: Some("every week until 2026-06-30".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let snap_exp = nb.snapshot().unwrap();
+    let exp_item = snap_exp.get(&expired.id).unwrap();
+    // Thursdays in June 2026: 4, 11, 18, 25 -> last <= June 30 is 2026-06-25.
+    assert_eq!(
+        snap_exp.current_span(exp_item),
+        (
+            Some("2026-06-25T10:00".into()),
+            Some("2026-06-25T11:00".into())
+        )
+    );
+    assert_eq!(snap_exp.state(exp_item), State::Done);
+
+    // 8. Monthly recurrence starting Jan 31 queried during Feb stays pinned to the 31st.
+    let nb_feb = nb.clone().with_clock(fixed_clock(2026, 2, 15, 10, 0));
+    let monthly = nb_feb
+        .add(AddParams {
+            title: "Month-end close".into(),
+            item_type: Some("event".into()),
+            start: Some("2026-01-31T10:00".into()),
+            repeat: Some("every month".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let snap_feb = nb_feb.snapshot().unwrap();
+    let m_item = snap_feb.get(&monthly.id).unwrap();
+    let occs = snap_feb.occurrences(
+        m_item,
+        NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 5, 31).unwrap(),
+    );
+    assert_eq!(
+        occs,
+        vec![
+            NaiveDate::from_ymd_opt(2026, 2, 28).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 4, 30).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 5, 31).unwrap(),
+        ]
+    );
+
+    // 9. `Snapshot::select` `--before`/`--after` tests `[start_day, end_day]` overlap.
+    let conf = nb
+        .add(AddParams {
+            title: "Multi-day conference".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-03-05".into()),
+            end: Some("2027-03-10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let snap_sel = nb.snapshot().unwrap();
+    let hits = snap_sel.select(&bn::tasks::snapshot::Filter {
+        after: Some(NaiveDate::from_ymd_opt(2027, 3, 7).unwrap()),
+        before: Some(NaiveDate::from_ymd_opt(2027, 3, 8).unwrap()),
+        ..Default::default()
+    });
+    assert!(hits.iter().any(|i| i.id == conf.id));
+}
+
+#[test]
+fn calendar_sorts_intra_day_chronologically_and_board_for_all_sorts_old_closed() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2027, 1, 1, 8, 0));
+
+    let e_10pm = nb
+        .add(AddParams {
+            title: "Late deploy".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-15T22:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let e_2pm = nb
+        .add(AddParams {
+            title: "Afternoon review".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-15T14:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let e_10am = nb
+        .add(AddParams {
+            title: "Design sync".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-15T10:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let e_9am = nb
+        .add(AddParams {
+            title: "Morning coffee".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-15T09:00".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let e_allday = nb
+        .add(AddParams {
+            title: "All-day deadline".into(),
+            due: Some("2027-01-15".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // Repeating occurrence starting earlier in the month at 8:30am must sort BEFORE 9am!
+    let e_rep_830 = nb
+        .add(AddParams {
+            title: "Daily standup".into(),
+            item_type: Some("event".into()),
+            start: Some("2027-01-01T08:30".into()),
+            repeat: Some("every day".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let snap = nb.snapshot().unwrap();
+    let jan = snap.calendar_month(2027, 1);
+    let jan15 = NaiveDate::from_ymd_opt(2027, 1, 15).unwrap();
+    let ids: Vec<&str> = jan
+        .get(&jan15)
+        .unwrap()
+        .iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            e_rep_830.id.as_str(),
+            e_9am.id.as_str(),
+            e_10am.id.as_str(),
+            e_2pm.id.as_str(),
+            e_10pm.id.as_str(),
+            e_allday.id.as_str(),
+        ]
+    );
+
+    // `board_for_all(..., true)` includes >14-day old closed items sorted by `cmp_agenda_item`.
+    let old_high = nb
+        .add(AddParams {
+            title: "Old high priority".into(),
+            priority: Some(Priority::High),
+            ..Default::default()
+        })
+        .unwrap();
+    let old_low = nb
+        .add(AddParams {
+            title: "Old low priority".into(),
+            priority: Some(Priority::Low),
+            ..Default::default()
+        })
+        .unwrap();
+    nb.finish(&old_low.id, None, Some("2026-11-01"), false)
+        .unwrap();
+    nb.finish(&old_high.id, None, Some("2026-11-01"), false)
+        .unwrap();
+
+    let snap2 = nb.snapshot().unwrap();
+    let recent_done = snap2
+        .board_for(None, None)
+        .into_iter()
+        .find(|(c, _)| c == "done")
+        .unwrap()
+        .1;
+    assert!(recent_done.is_empty());
+
+    let all_done = snap2
+        .board_for_all(None, None, true)
+        .into_iter()
+        .find(|(c, _)| c == "done")
+        .unwrap()
+        .1;
+    assert_eq!(all_done.len(), 2);
+    assert_eq!(all_done[0].id, old_high.id);
+    assert_eq!(all_done[1].id, old_low.id);
+}
+
+#[test]
+fn undo_kb_plane_blocker_cycles_repeating_blockers_and_dangling_scrub() {
+    let tmp = TempDir::new().unwrap();
+    let mut bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+
+    // 1. Explicit `undo(Some(&kb_rev))` labels the revert commit `Bn-Plane: kb`.
+    bridge
+        .vault_mut()
+        .create_note(
+            "notes/alpha.md",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            Some("# Alpha\n"),
+        )
+        .unwrap();
+    let kb_rev = bridge.notebook().version().unwrap();
+    let reverted_kb = bridge.notebook().undo(Some(&kb_rev)).unwrap();
+    assert_eq!(reverted_kb.plane, "kb");
+
+    let nb = bridge.notebook();
+
+    // 2. Direct & transitive `blocked_by` cycle detection and repeating-blocker rejection.
+    let a = nb
+        .add(AddParams {
+            title: "Task A".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let a_rev = nb.version().unwrap();
+    let b = nb
+        .add(AddParams {
+            title: "Task B".into(),
+            blocked_by: vec![a.id.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let c = nb
+        .add(AddParams {
+            title: "Task C".into(),
+            blocked_by: vec![b.id.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Direct cycle: A blocked_by B -> rejected!
+    assert!(nb
+        .update(
+            &a.id,
+            UpdatePatch {
+                add_blocked_by: vec![b.id.clone()],
+                ..Default::default()
+            },
+        )
+        .is_err());
+    // Transitive cycle: A blocked_by C (where C -> B -> A) -> rejected!
+    assert!(nb
+        .update(
+            &a.id,
+            UpdatePatch {
+                add_blocked_by: vec![c.id.clone()],
+                ..Default::default()
+            },
+        )
+        .is_err());
+    // Repeating blocker rejected on `add` and `update`.
+    let rep = nb
+        .add(AddParams {
+            title: "Weekly chore".into(),
+            due: Some("2027-01-01".into()),
+            repeat: Some("every week".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(nb
+        .add(AddParams {
+            title: "Depends on repeat".into(),
+            blocked_by: vec![rep.id.clone()],
+            ..Default::default()
+        })
+        .is_err());
+    assert!(nb
+        .update(
+            &c.id,
+            UpdatePatch {
+                add_blocked_by: vec![rep.id.clone()],
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+    // 3. Undoing `a`'s creation rev scrubs `a.id` from surviving `b.blocked_by` -> clean `problems()`.
+    nb.undo(Some(&a_rev)).unwrap();
+    assert!(nb.get(&a.id).is_err());
+    assert!(nb.get(&b.id).unwrap().blocked_by.is_empty());
+    assert!(nb.problems().unwrap().is_empty());
+}
+
+#[test]
+fn restore_by_deleted_title_corrupt_yaml_attachments_and_batch_commit_items() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    // 1. Lowercase alphanumeric title (`"scify"`) and multi-word title restored by name after deletion.
+    let scify = nb
+        .add(AddParams {
+            title: "scify".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    nb.delete(&scify.id, false).unwrap();
+    let restored_scify = nb.restore("scify", None).unwrap();
+    assert_eq!(restored_scify.id, scify.id);
+    assert_eq!(restored_scify.title, "scify");
+
+    // Two deleted items sharing exact title return Ambiguous with both IDs.
+    let d1 = nb
+        .add(AddParams {
+            title: "Renew certificates".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let d2 = nb
+        .add(AddParams {
+            title: "Renew certificates".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    nb.delete(&d1.id, false).unwrap();
+    nb.delete(&d2.id, false).unwrap();
+    match nb.restore("Renew certificates", None).unwrap_err() {
+        BnError::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+        }
+        other => panic!("expected Ambiguous for duplicate deleted title, got {other:?}"),
+    }
+
+    // 2. Hand-corrupted YAML file recovered cleanly via `restore(&id, None)`.
+    let healthy = nb
+        .add(AddParams {
+            title: "Important budget".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    fs::write(
+        tmp.path().join("items").join(format!("{}.yaml", healthy.id)),
+        "title: [broken yaml\n",
+    )
+    .unwrap();
+    let recovered = nb.restore(&healthy.id, None).unwrap();
+    assert_eq!(recovered.title, "Important budget");
+    assert!(nb.problems().unwrap().is_empty());
+
+    // 3. Restoring an existing item to an older rev removes unreferenced tracked attachments.
+    let before_attach_rev = nb.version().unwrap();
+    let src_file = tmp.path().join("spec.txt");
+    fs::write(&src_file, b"spec v1").unwrap();
+    let attached = nb
+        .attach_file(&healthy.id, &src_file, Some("spec.txt"))
+        .unwrap();
+    let stored_att = tmp
+        .path()
+        .join("files")
+        .join(&healthy.id)
+        .join(&attached.attachments[0].target);
+    assert!(stored_att.is_file());
+
+    let reverted = nb
+        .restore(&healthy.id, Some(&before_attach_rev))
+        .unwrap();
+    assert!(reverted.attachments.is_empty());
+    assert!(
+        !stored_att.exists(),
+        "unreferenced tracked attachment must be removed on older-rev restore"
+    );
+    assert!(nb.problems().unwrap().is_empty());
+
+    // 4. Codex 13: batch `restore_commit_items` preserves parent link even when child ID sorts before parent ID!
+    fs::write(
+        tmp.path().join("items/pp00.yaml"),
+        "id: pp00\ntype: project\ntitle: Parent Project\nstatus: todo\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("items/cc00.yaml"),
+        "id: cc00\ntype: task\ntitle: Child Task\nstatus: todo\nparent: pp00\n",
+    )
+    .unwrap();
+    nb.store().lock().unwrap().settle().unwrap();
+
+    nb.delete("pp00", true).unwrap();
+    let del_rev = nb.version().unwrap();
+    assert!(nb.get("pp00").is_err());
+    assert!(nb.get("cc00").is_err());
+
+    let count = nb.restore_commit_items(&del_rev).unwrap();
+    assert_eq!(count, 2);
+    assert!(nb.get("pp00").is_ok());
+    assert_eq!(nb.get("cc00").unwrap().parent.as_deref(), Some("pp00"));
+    assert!(nb.problems().unwrap().is_empty());
+}
+
+#[test]
+fn concurrency_relative_shifts_focus_toggle_short_expect_and_replace_text_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    let ticket = nb
+        .add(AddParams {
+            title: "Ticket".into(),
+            due: Some("2027-01-01".into()),
+            description: Some("initial".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Short 7-char SHA accepted by `expect_version`; stale short SHA rejected.
+    let head_full = nb.version().unwrap();
+    let head_short = head_full[..7].to_string();
+    nb.update(
+        &ticket.id,
+        UpdatePatch {
+            title: Some("Ticket v2".into()),
+            expect_version: Some(head_short.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        nb.update(
+            &ticket.id,
+            UpdatePatch {
+                title: Some("Stale write".into()),
+                expect_version: Some(head_short),
+                ..Default::default()
+            },
+        ),
+        Err(BnError::Conflict(_))
+    ));
+
+    // 2. Concurrent `due_shift` and `focus_toggle` via two threads on separate `Notebook` handles.
+    let nb_a = Notebook::open(tmp.path(), Some("worker-a".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+    let nb_b = Notebook::open(tmp.path(), Some("worker-b".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+    let id_a = ticket.id.clone();
+    let id_b = ticket.id.clone();
+
+    let h1 = std::thread::spawn(move || {
+        nb_a.update(
+            &id_a,
+            UpdatePatch {
+                due_shift: Some("+1d".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        nb_a.focus(&id_a, None).unwrap();
+    });
+    let h2 = std::thread::spawn(move || {
+        nb_b.update(
+            &id_b,
+            UpdatePatch {
+                due_shift: Some("+1d".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        nb_b.focus(&id_b, None).unwrap();
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    let after_race = nb.get(&ticket.id).unwrap();
+    assert_eq!(after_race.due.as_deref(), Some("2027-01-03"));
+    assert!(
+        !after_race.focus,
+        "two concurrent focus toggles must end unfocused"
+    );
+
+    // 3. Codex 5: `replace_text(..., false)` rejects clobbering concurrent body edits.
+    let orig_body = nb.as_text(&ticket.id, false).unwrap();
+    nb.update(
+        &ticket.id,
+        UpdatePatch {
+            description: PatchField::Set("agent update".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let conflict = nb
+        .replace_text(&ticket.id, &orig_body, "human update", false)
+        .unwrap_err();
+    assert!(matches!(conflict, BnError::Conflict(_)));
+    assert_eq!(nb.get(&ticket.id).unwrap().body, "agent update");
+}
+
+#[test]
+fn unknown_yaml_keys_preserved_record_lifecycle_kb_recovery_and_problems_resilience() {
+    let tmp = TempDir::new().unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(fixed_clock(2026, 12, 31, 10, 0));
+
+    // 1. Codex 15: unrecognized top-level YAML keys (including nested metadata) survive updates.
+    fs::write(
+        tmp.path().join("items/draft01.yaml"),
+        "id: \"  draft01  \"\ntitle: Draft\nstatus: active\ndue: \"  2027-01-15 15:00:00  \"\nowner: Alice\nestimate: 2h\nmeta:\n  reviewer: Bob\n  points: 5\n",
+    )
+    .unwrap();
+    let loaded = nb.get("draft01").unwrap();
+    assert_eq!(loaded.id, "draft01");
+    assert_eq!(loaded.due.as_deref(), Some("2027-01-15T15:00"));
+    assert_eq!(loaded.extra.get("owner").unwrap(), "Alice");
+    assert_eq!(loaded.extra.get("estimate").unwrap(), "2h");
+
+    let focused = nb.focus("draft01", Some(true)).unwrap();
+    assert!(focused.focus);
+    let reloaded = nb.get("draft01").unwrap();
+    assert_eq!(reloaded.extra.get("owner").unwrap(), "Alice");
+    assert_eq!(reloaded.extra.get("estimate").unwrap(), "2h");
+    assert_eq!(reloaded.extra["meta"]["reviewer"], "Bob");
+    assert_eq!(reloaded.extra["meta"]["points"], 5);
+
+    // 2. Agy 1.7: `replace_text(..., true)` enforces closed/focus transitions & anchor-date repeat.
+    let orig_yaml = nb.as_text("draft01", true).unwrap();
+    let closed_yaml = orig_yaml.replace("status: active", "status: done");
+    let closed_item = nb
+        .replace_text("draft01", &orig_yaml, &closed_yaml, true)
+        .unwrap();
+    assert!(!closed_item.focus, "closing via --record must clear focus");
+    assert!(closed_item.closed.is_some(), "closing via --record must stamp closed");
+
+    let closed_yaml_now = nb.as_text("draft01", true).unwrap();
+    let reopened_yaml = closed_yaml_now.replace("status: done", "status: todo");
+    let reopened = nb
+        .replace_text("draft01", &closed_yaml_now, &reopened_yaml, true)
+        .unwrap();
+    assert_eq!(reopened.closed, None, "reopening via --record must clear closed");
+
+    let cur_yaml = nb.as_text("draft01", true).unwrap();
+    let bad_repeat_yaml = cur_yaml
+        .replace("due: 2027-01-15T15:00\n", "")
+        + "repeat: every week\n";
+    assert!(
+        nb.replace_text("draft01", &cur_yaml, &bad_repeat_yaml, true)
+            .is_err(),
+        "undated repeating item via --record must be rejected"
+    );
+
+    // 3. Agy 2.5 #2: `Store::was_committed` must recognize committed `plane == "kb"` tx during recovery.
+    {
+        use sha2::{Digest, Sha256};
+        let mut store = nb.store().lock().unwrap();
+        let head_before = store.history().head().unwrap();
+        let kb_payload = b"# Committed KB\n";
+        store
+            .run_change("tester", Some("KB write"), "edit", "kb", |tx| {
+                tx.write_bytes("kb/keep.md", Some(kb_payload), false)
+            })
+            .unwrap();
+        // Simulate leftover journal with the EXACT sha256 digest right after commit before unlink.
+        let digest_hex: String = Sha256::digest(kb_payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let journal = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&head_before).unwrap(),
+            serde_json::to_string(&(
+                "kb/keep.md",
+                Some(digest_hex),
+                Option::<String>::None,
+            ))
+            .unwrap()
+        );
+        fs::write(tmp.path().join(".git/bn-journal"), journal).unwrap();
+        store.settle().unwrap();
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("kb/keep.md")).unwrap(),
+            "# Committed KB\n"
+        );
+    }
+
+    // 4. Agy 1.9: `item_has_parent_cycle` flags ONLY cycled ancestors, not innocent children,
+    // and invalid `config.yaml` is reported as a Problem without aborting `problems()`.
+    fs::write(
+        tmp.path().join("items/cyc1.yaml"),
+        "id: cyc1\ntitle: Cycle A\nparent: cyc2\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("items/cyc2.yaml"),
+        "id: cyc2\ntitle: Cycle B\nparent: cyc1\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("items/inn0.yaml"),
+        "id: inn0\ntitle: Innocent Child\nparent: cyc1\n",
+    )
+    .unwrap();
+    let probs = nb.problems().unwrap();
+    assert!(probs.iter().any(|p| p.id.as_deref() == Some("cyc1")));
+    assert!(probs.iter().any(|p| p.id.as_deref() == Some("cyc2")));
+    assert!(
+        !probs.iter().any(|p| p.id.as_deref() == Some("inn0")),
+        "innocent child of cycled ancestor must not be flagged: {probs:?}"
+    );
+
+    fs::write(tmp.path().join("config.yaml"), "types: [\n").unwrap();
+    let cfg_probs = nb.problems().unwrap();
+    assert!(
+        cfg_probs
+            .iter()
+            .any(|p| p.path.as_deref() == Some("config.yaml")),
+        "invalid config.yaml should be reported as a structured Problem: {cfg_probs:?}"
+    );
+}

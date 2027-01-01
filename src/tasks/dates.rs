@@ -39,7 +39,7 @@ pub const MONTHS: [&str; 12] = [
 ];
 
 const KEEPS_DATE: &[&str] = &[
-    "for", "of", "from", "the", "about", "last", "since", "a", "every", "after", "black", "good",
+    "for", "of", "from", "the", "about", "last", "since", "every", "after", "black", "good",
     "cyber", "usa",
 ];
 
@@ -72,7 +72,7 @@ static THIS_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static DAY_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(wednesday|thursday|saturday|tomorrow|yesterday|tuesday|monday|friday|sunday|thurs|tues|weds|thur|mon|tue|wed|thu|fri|sat|sun|today|tod|tmr|\d) (?:morning|afternoon|evening|night)\b",
+        r"\b(wednesday|thursday|saturday|tomorrow|yesterday|tuesday|monday|friday|sunday|thurs|tues|weds|thur|mon|tue|wed|thu|fri|sat|sun|today|tod|tmr|\d{1,2}) (?:morning|afternoon|evening|night)\b",
     )
     .unwrap()
 });
@@ -114,6 +114,10 @@ static WEEKDAY_PHRASE_RE: LazyLock<Regex> =
 
 static REL_OFFSET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:in )?([+-]?)(\d{1,4}) ?(d|w|m|y|days?|weeks?|months?|years?)$").unwrap()
+});
+
+static SHIFT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^([+-]?)\s*(\d{1,4})\s*(d|w|m|y|days?|weeks?|months?|years?)$").unwrap()
 });
 
 static ISO_LOOSE_RE: LazyLock<Regex> =
@@ -588,6 +592,92 @@ pub fn parse(text: &str, now: NaiveDateTime) -> Result<String> {
         )));
     }
     Ok(start)
+}
+
+/// Parse a standalone end date/time anchored to `start`.
+///
+/// Time-only strings (e.g. `"4pm"`, `"16:30"`, `"1am"`) resolve on `start`'s calendar day,
+/// wrapping to the next day when `start` has a clock time and the end clock is earlier than `start`'s clock.
+pub fn parse_end(text: &str, start: &str, now: NaiveDateTime) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(BnError::invalid(
+            "“” is not a date I understand (try “fri”, “jan 15 3pm”, “+3d”)",
+        ));
+    }
+    let start_checked = check(start)?;
+    if let Ok(checked) = check(trimmed) {
+        return Ok(checked);
+    }
+    let start_dt = moment(&start_checked, false)?;
+    if only_time(trimmed) {
+        let start_day = day(&start_checked)?;
+        let same_day = parse(&format!("{} {trimmed}", start_day.format("%Y-%m-%d")), start_dt)?;
+        if start_checked.contains('T') && moment(&same_day, false)? < start_dt {
+            let next_day = start_day
+                .checked_add_signed(TimeDelta::days(1))
+                .filter(|d| check_year(d.year()))
+                .ok_or_else(|| BnError::invalid(format!("“{text}” is out of date range")))?;
+            return check(&format!("{}{}", next_day.format("%Y-%m-%d"), &same_day[10..]));
+        }
+        return Ok(same_day);
+    }
+    let lower = trimmed.to_lowercase();
+    let anchor = if NEAR_DAYS_RE.is_match(&lower) {
+        now
+    } else {
+        start_dt
+    };
+    parse(trimmed, anchor)
+}
+
+/// Shift an existing stored date (or `today` if unset) by an offset like `"+1d"`, `"-2w"`, `"3m"`, `"1y"`.
+pub fn shift(current: Option<&str>, offset_str: &str, today: NaiveDate) -> Result<String> {
+    let caps = SHIFT_RE.captures(offset_str.trim()).ok_or_else(|| {
+        BnError::invalid(format!(
+            "date shift “{offset_str}” should look like +1d, -2w, 3m, or 1y"
+        ))
+    })?;
+
+    let sign = if &caps[1] == "-" { -1 } else { 1 };
+    let amount: i32 = caps[2]
+        .parse()
+        .map_err(|_| BnError::invalid(format!("invalid shift amount in “{offset_str}”")))?;
+    let unit = caps[3].to_ascii_lowercase();
+
+    let base_day = match current {
+        Some(s) if !s.trim().is_empty() => day(s)?,
+        _ => today,
+    };
+
+    let signed_amount = sign * amount;
+    let target_day = match unit.as_str() {
+        "d" | "day" | "days" => base_day
+            .checked_add_signed(TimeDelta::days(i64::from(signed_amount)))
+            .ok_or_else(|| BnError::invalid("shifted date is out of range"))?,
+        "w" | "week" | "weeks" => base_day
+            .checked_add_signed(TimeDelta::days(i64::from(signed_amount) * 7))
+            .ok_or_else(|| BnError::invalid("shifted date is out of range"))?,
+        "m" | "month" | "months" => add_months(base_day, signed_amount),
+        "y" | "year" | "years" => add_months(base_day, signed_amount * 12),
+        _ => {
+            return Err(BnError::invalid(format!(
+                "unknown shift unit in “{offset_str}”"
+            )));
+        }
+    };
+
+    if !check_year(target_day.year()) {
+        return Err(BnError::invalid("shifted date is out of range"));
+    }
+
+    let day_str = target_day.format("%Y-%m-%d").to_string();
+    if let Some(cur) = current.filter(|s| !s.trim().is_empty()) {
+        let (moved, _) = on_day(&day_str, cur, None)?;
+        Ok(moved)
+    } else {
+        check(&day_str)
+    }
 }
 
 /// Parse a date or date/time range into `(start, Option<end>)`.

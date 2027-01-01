@@ -100,14 +100,16 @@ pub fn split(text: &str) -> (&str, &str) {
             } else {
                 text.len()
             };
+            if !all_top_level_lines_look_like_yaml(inner) {
+                return ("", text);
+            }
             match parse_yaml_inner(inner) {
                 Ok(map) if !map.is_empty() => {
                     return (&text[..split_at], &text[split_at..]);
                 }
                 Err(_) if !line1_raw.trim_start().starts_with('#') => {
-                    // Explicit YAML key on line 1 with broken YAML syntax inside fences:
-                    // split it so `parse_yaml_top` reports the syntax error instead of
-                    // silently hiding it or prepending a second frontmatter block.
+                    // All top-level lines have YAML key/list shape, with broken YAML syntax
+                    // inside fences: split so `parse_yaml_top` reports the syntax error.
                     return (&text[..split_at], &text[split_at..]);
                 }
                 _ => return ("", text),
@@ -136,6 +138,14 @@ fn is_yaml_first_line(line_no_cr: &str) -> bool {
     if trimmed.starts_with('#') {
         return true;
     }
+    is_yaml_key_line(line_no_cr)
+}
+
+fn is_yaml_key_line(line_no_cr: &str) -> bool {
+    let trimmed = line_no_cr.trim_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
     if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
         let mut escaped = false;
         for (idx, ch) in trimmed.char_indices().skip(1) {
@@ -163,6 +173,61 @@ fn is_yaml_first_line(line_no_cr: &str) -> bool {
         return false;
     }
     after_colon.is_empty() || after_colon.starts_with(' ') || after_colon.starts_with('\t')
+}
+
+/// Verify that every non-empty column-0 line inside a `---` block has YAML key/comment/list
+/// structure (not plain Markdown prose between horizontal rules).
+fn all_top_level_lines_look_like_yaml(inner: &str) -> bool {
+    let mut saw_key = false;
+    let mut in_flow: i32 = 0;
+
+    for raw_line in inner.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if in_flow > 0 {
+                in_flow = update_flow_depth(in_flow, line);
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if in_flow > 0 {
+            in_flow = update_flow_depth(in_flow, line);
+            continue;
+        }
+        if is_yaml_key_line(line) {
+            saw_key = true;
+            if let Some((_, after)) = line.split_once(':') {
+                let val = after.trim();
+                if val.starts_with('[') || val.starts_with('{') {
+                    in_flow = update_flow_depth(0, val);
+                }
+            }
+            continue;
+        }
+        if saw_key && (trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")) {
+            continue;
+        }
+        return false;
+    }
+
+    saw_key
+}
+
+fn update_flow_depth(mut depth: i32, s: &str) -> i32 {
+    for ch in s.chars() {
+        match ch {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    depth
 }
 
 /// Parse a YAML frontmatter block (with or without `---`/`...` fences) into a `serde_yaml::Mapping`.
@@ -413,13 +478,22 @@ fn code_ranges(body: &str) -> Vec<Range<usize>> {
 }
 
 /// Normalize a wikilink target (`[[Scify/Eval-Design.md]]` -> `"scify/eval-design"`).
+///
+/// Strips optional `kb:` / `kb/` and `./` prefixes, folds case/diacritics, removes trailing `.md`,
+/// and normalizes spaces within path segments to hyphens.
 pub fn normalize_link_target(raw: &str) -> String {
     let cleaned = clean_line(raw).replace('\\', "/");
-    let trimmed = cleaned
-        .trim_matches(|c: char| c == '/' || c.is_whitespace())
-        .strip_prefix("./")
-        .unwrap_or(cleaned.trim_matches(|c: char| c == '/' || c.is_whitespace()));
-    let folded = fold(trimmed);
+    let mut s = cleaned.trim();
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("kb:")) {
+        s = s[3..].trim();
+    }
+    s = s
+        .trim_start_matches("./")
+        .trim_matches(|c: char| c == '/' || c.is_whitespace());
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("kb/")) {
+        s = s[3..].trim_matches(|c: char| c == '/' || c.is_whitespace());
+    }
+    let folded = fold(s);
     let without_ext = folded.strip_suffix(".md").unwrap_or(&folded);
     without_ext
         .split('/')
@@ -1267,6 +1341,12 @@ mod tests {
         let (top4, body4) = split(hr_colon_prose);
         assert_eq!(top4, "");
         assert_eq!(body4, hr_colon_prose);
+
+        // Callout line followed by plain prose between horizontal rules: NOT frontmatter!
+        let hr_callout_prose = "---\nNote: summary\nSecond prose line.\n---\n\nBody.\n";
+        let (top5, body5) = split(hr_callout_prose);
+        assert_eq!(top5, "");
+        assert_eq!(body5, hr_callout_prose);
     }
 
     #[test]
@@ -1388,6 +1468,13 @@ mod tests {
             "Untouched [[other-doc]].\n",
         );
         assert_eq!(rewritten, expected);
+
+        // `kb:` and `kb/` prefixed wikilinks are also rewritten cleanly.
+        let prefixed = "See [[kb:old-doc]] and [[kb/old-doc.md|alias]].\n";
+        assert_eq!(
+            relink(prefixed, &replacements),
+            "See [[scify/new-doc]] and [[scify/new-doc|alias]].\n"
+        );
     }
 
     #[test]
