@@ -21,7 +21,9 @@ use crate::tui::state::{
     PinnedPane, SplitState, TasksState, TasksView, Toast, ToastLevel, Workspace, zoom_breadcrumbs,
 };
 use crate::tui::theme::Theme;
-use crate::tui::views::{is_item_overdue, pane_block, pane_title, render_scrollbar, truncate_width};
+use crate::tui::views::{
+    is_item_overdue, pane_block, pane_title, render_scrollbar, truncate_width, wrapped_line_count,
+};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -810,14 +812,32 @@ pub fn render_breadcrumb_bar(
         }
     }
 
-    // Far-right `Esc clear` button
+    // Far-right `Esc clear` button — ONLY shown when `Esc` will actually clear something.
+    let esc_will_clear = match workspace {
+        Workspace::Tasks => {
+            tasks.zoom_root.is_some()
+                || !tasks.search_query.trim().is_empty()
+                || tasks.focus_only
+                || tasks.show_closed
+                || (tasks.view == TasksView::History
+                    && tasks.history_plane != HistoryPlaneFilter::All)
+        }
+        Workspace::Kb => {
+            !kb.search_query.trim().is_empty()
+                || (kb.selected_scope.is_some() && kb.scope_filter != KbScopeFilter::All)
+                || !kb.include_full_text
+                || split.zen_maximized
+                || split.awaiting_ctrl_w
+        }
+    };
+
     let left_used = cursor_x.saturating_sub(area.x) as usize;
     let total_w = area.width as usize;
     let esc_label = "Esc clear ";
     let esc_w = esc_label.width();
 
     let mut all_spans = left_spans;
-    if left_used + esc_w + 1 <= total_w {
+    if esc_will_clear && left_used + esc_w + 1 <= total_w {
         let pad = total_w.saturating_sub(left_used + esc_w);
         if pad > 0 {
             all_spans.push(Span::styled(" ".repeat(pad), bg_style));
@@ -833,6 +853,8 @@ pub fn render_breadcrumb_bar(
             HitTarget::ClearFilters,
         );
         all_spans.push(Span::styled(esc_label, theme.dim().bg(theme.panel)));
+    } else if left_used < total_w {
+        all_spans.push(Span::styled(" ".repeat(total_w - left_used), bg_style));
     }
 
     frame.render_widget(Paragraph::new(Line::from(all_spans)).style(bg_style), area);
@@ -987,7 +1009,7 @@ pub fn render_status_bar(
                         .to_string()
                 }
                 _ => {
-                    "UNSAVED · Ctrl-S / s save · ↑/↓ field · Enter edit · Esc discard".to_string()
+                    "UNSAVED · Ctrl-S save · ↑/↓ field · Enter edit · Esc discard".to_string()
                 }
             },
             Style::default()
@@ -1053,7 +1075,7 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         Focus::CalendarAgenda => "↑/↓ item · Enter edit · x done · * focus · n add · ←/Esc grid".into(),
         Focus::KbScopes => "↑/↓ scope · ←/→ fold/entries · Enter entries · n note · A source · / fts".into(),
         Focus::KbEntries => {
-            "i edit · Enter read · e meta · | split · P pin · F zen · A source · / fts".into()
+            "i edit · n note · o open · T task · e meta · | split · A source · / fts".into()
         }
         Focus::KbPreview => {
             "i edit · ↑/↓ scroll · e meta · E vim · v text · P pin · F zen · c links".into()
@@ -1067,26 +1089,24 @@ fn contextual_hints(workspace: Workspace, tasks: &TasksState, focus: Focus) -> S
         Focus::PinnedPane => {
             "↑/↓ scroll · y cite into editor · v txt · Ctrl-w w editor · Ctrl-w q close".into()
         }
-        Focus::Main => match workspace {
-            Workspace::Tasks => match tasks.view {
-                TasksView::Tree => format!(
-                    "n new · Enter edit · c cells · z zoom · {closed_hint} · {focus_hint}"
-                ),
-                TasksView::Now => format!(
-                    "↑/↓ item · Enter edit · x done · * focus · {closed_hint} · {focus_hint}"
-                ),
-                TasksView::Calendar => {
-                    "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into()
-                }
-                TasksView::Board => format!(
-                    "←/→ col · ↑/↓ card · </> move · Enter edit · {closed_hint} · {focus_hint}"
-                ),
-                TasksView::History => {
-                    "↑/↓ commit · Enter diff · u undo · r restore · f plane · / find".into()
-                }
-            },
-            Workspace::Kb => {
-                "←/→ panes · Enter read · e meta · E vim · o open · T task · A source".into()
+        Focus::Main if workspace == Workspace::Kb => {
+            "i edit · n note · o open · T task · e meta · | split · A source · / fts".into()
+        }
+        Focus::Main => match tasks.view {
+            TasksView::Tree => format!(
+                "n new · Enter edit · c cells · z zoom · {closed_hint} · {focus_hint}"
+            ),
+            TasksView::Now => format!(
+                "↑/↓ item · Enter edit · x done · * focus · {closed_hint} · {focus_hint}"
+            ),
+            TasksView::Calendar => {
+                "←/→/↑/↓ day · [/] month · t today · Enter agenda · n add on day".into()
+            }
+            TasksView::Board => format!(
+                "←/→ col · ↑/↓ card · </> move · Enter edit · {closed_hint} · {focus_hint}"
+            ),
+            TasksView::History => {
+                "↑/↓ commit · Enter diff · u undo · r restore · f plane · / find".into()
             }
         },
     }
@@ -1132,12 +1152,12 @@ pub fn render_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {
     );
 }
 
-/// Render centered scrollable `bn doctor` report overlay.
+/// Render centered scrollable `bn doctor` report overlay, clamping `*scroll` to wrapped bounds.
 pub fn render_doctor_overlay(
     frame: &mut Frame,
     area: Rect,
     lines: &[String],
-    scroll: u16,
+    scroll: &mut u16,
     theme: &Theme,
 ) {
     if area.width < 10 || area.height < 6 {
@@ -1198,14 +1218,15 @@ pub fn render_doctor_overlay(
             .collect()
     };
 
-    let total = styled.len();
+    let total = wrapped_line_count(&styled, inner.width);
     let viewport = inner.height as usize;
-    let clamped_scroll = (scroll as usize).min(total.saturating_sub(viewport));
+    let clamped_scroll = (*scroll as usize).min(total.saturating_sub(viewport));
+    *scroll = clamped_scroll as u16;
 
     frame.render_widget(
         Paragraph::new(styled)
             .wrap(Wrap { trim: false })
-            .scroll((clamped_scroll as u16, 0)),
+            .scroll((*scroll, 0)),
         inner,
     );
     render_scrollbar(frame, popup, total, viewport, clamped_scroll, theme);
@@ -1302,7 +1323,8 @@ mod tests {
                         &theme,
                     );
                     render_too_small(frame, area, &theme);
-                    render_doctor_overlay(frame, area, &["✓ OK".into()], 0, &theme);
+                    let mut doc_scroll = 0u16;
+                    render_doctor_overlay(frame, area, &["✓ OK".into()], &mut doc_scroll, &theme);
                 })
                 .unwrap();
         }

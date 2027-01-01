@@ -31,7 +31,7 @@ use crate::tui::state::{
 use crate::tui::theme::Theme;
 
 use super::inspector::{kb_meta_card_height, render_inspector_dropdown, render_kb_meta_card};
-use super::{pane_block, truncate_width};
+use super::{pane_block, truncate_width, wrapped_line_count};
 
 /// Build the flattened list of rows for the Left KB Scopes pane:
 /// 4 virtual lenses (`All`, `Active Work`, `Sources`, `Unread`), a `Divider`,
@@ -220,10 +220,12 @@ pub fn render_kb_scopes(
 
     let total_rows = kb.scope_rows.len();
     let viewport_h = inner.height as usize;
-    if kb.scope_idx < kb.scope_scroll {
-        kb.scope_scroll = kb.scope_idx;
-    } else if kb.scope_idx >= kb.scope_scroll + viewport_h {
-        kb.scope_scroll = kb.scope_idx + 1 - viewport_h;
+    if !kb.scope_scroll_manual {
+        if kb.scope_idx < kb.scope_scroll {
+            kb.scope_scroll = kb.scope_idx;
+        } else if kb.scope_idx >= kb.scope_scroll + viewport_h {
+            kb.scope_scroll = kb.scope_idx + 1 - viewport_h;
+        }
     }
     let max_scroll = total_rows.saturating_sub(viewport_h);
     if kb.scope_scroll > max_scroll {
@@ -1232,8 +1234,8 @@ fn format_doc_card(
 pub fn render_kb_preview(
     frame: &mut Frame,
     area: Rect,
-    kb: &KbState,
-    inspector: &InspectorState,
+    kb: &mut KbState,
+    inspector: &mut InspectorState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -1290,7 +1292,7 @@ pub fn render_kb_preview(
         return;
     }
 
-    let Some(ref entry) = kb.current_entry else {
+    let Some(entry) = kb.current_entry.clone() else {
         let empty = Paragraph::new(
             "No entry selected — press n to create a note or A to add a source.",
         )
@@ -1306,7 +1308,7 @@ pub fn render_kb_preview(
         .is_some_and(|t| !t.trim().is_empty());
 
     // 1. Top region: Inline Metadata Card.
-    let meta_h = kb_meta_card_height(entry, focus, inspector).min(inner.height);
+    let meta_h = kb_meta_card_height(&entry, focus, inspector).min(inner.height);
     if meta_h > 0 {
         let meta_area = Rect {
             x: inner.x,
@@ -1317,7 +1319,7 @@ pub fn render_kb_preview(
         render_kb_meta_card(
             frame,
             meta_area,
-            entry,
+            &entry,
             has_extracted,
             inspector,
             focus,
@@ -1352,7 +1354,7 @@ pub fn render_kb_preview(
             width: inner.width,
             height: body_h,
         };
-        render_preview_body(frame, body_area, entry, kb, theme);
+        render_preview_body(frame, body_area, &entry, kb, theme);
     }
 
     if conn_h > 0 {
@@ -1384,7 +1386,7 @@ fn render_preview_body(
     frame: &mut Frame,
     area: Rect,
     entry: &KbEntry,
-    kb: &KbState,
+    kb: &mut KbState,
     theme: &Theme,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -1434,19 +1436,20 @@ fn render_preview_body(
             .filter(|t| !t.trim().is_empty())
             .unwrap_or("(No extracted full text cached for this source.)");
         let rendered = render_markdown(content, theme, text_area.width as usize);
-        let visual_lines = wrapped_visual_lines(&rendered, text_area.width);
+        let visual_lines = wrapped_line_count(&rendered.lines, text_area.width);
         let max_scroll = visual_lines.saturating_sub(text_area.height as usize);
-        let clamped_scroll = (kb.preview_scroll as usize).min(max_scroll) as u16;
+        kb.preview_scroll = (kb.preview_scroll as usize).min(max_scroll) as u16;
         let para = Paragraph::new(rendered)
             .wrap(Wrap { trim: false })
-            .scroll((clamped_scroll, 0));
+            .scroll((kb.preview_scroll, 0));
         frame.render_widget(para, text_area);
-        render_body_scrollbar(frame, text_area, visual_lines, clamped_scroll, theme);
+        render_body_scrollbar(frame, text_area, visual_lines, kb.preview_scroll, theme);
         return;
     }
 
     let raw_body = entry.body().trim();
     if raw_body.is_empty() {
+        kb.preview_scroll = 0;
         let prompt = if entry.is_source() {
             "No personal notes yet — press i to edit in-app, E for $EDITOR, o to open PDF/URL, or v to read extracted text"
         } else {
@@ -1460,22 +1463,14 @@ fn render_preview_body(
     }
 
     let rendered = render_markdown(entry.body(), theme, area.width as usize);
-    let visual_lines = wrapped_visual_lines(&rendered, area.width);
+    let visual_lines = wrapped_line_count(&rendered.lines, area.width);
     let max_scroll = visual_lines.saturating_sub(area.height as usize);
-    let clamped_scroll = (kb.preview_scroll as usize).min(max_scroll) as u16;
+    kb.preview_scroll = (kb.preview_scroll as usize).min(max_scroll) as u16;
     let para = Paragraph::new(rendered)
         .wrap(Wrap { trim: false })
-        .scroll((clamped_scroll, 0));
+        .scroll((kb.preview_scroll, 0));
     frame.render_widget(para, area);
-    render_body_scrollbar(frame, area, visual_lines, clamped_scroll, theme);
-}
-
-fn wrapped_visual_lines(text: &ratatui::text::Text<'_>, width: u16) -> usize {
-    let w = (width as usize).max(1);
-    text.lines
-        .iter()
-        .map(|l| l.width().max(1).div_ceil(w))
-        .sum()
+    render_body_scrollbar(frame, area, visual_lines, kb.preview_scroll, theme);
 }
 
 fn render_body_scrollbar(
@@ -2062,8 +2057,9 @@ fn render_pinned_entry(
             .filter(|t| !t.trim().is_empty())
             .unwrap_or("(No extracted full text cached for this source.)");
         let rendered = render_markdown(content, theme, text_area.width as usize);
-        let line_count = rendered.lines.len();
-        *scroll = (*scroll).min(line_count.saturating_sub(1) as u16);
+        let line_count = wrapped_line_count(&rendered.lines, text_area.width);
+        let max_scroll = line_count.saturating_sub(text_area.height as usize);
+        *scroll = (*scroll as usize).min(max_scroll) as u16;
         let para = Paragraph::new(rendered)
             .wrap(Wrap { trim: false })
             .scroll((*scroll, 0));
@@ -2133,8 +2129,9 @@ fn render_pinned_entry(
     }
 
     let rendered = render_markdown(entry.body(), theme, body_area.width as usize);
-    let line_count = rendered.lines.len();
-    *scroll = (*scroll).min(line_count.saturating_sub(1) as u16);
+    let line_count = wrapped_line_count(&rendered.lines, body_area.width);
+    let max_scroll = line_count.saturating_sub(body_area.height as usize);
+    *scroll = (*scroll as usize).min(max_scroll) as u16;
     let para = Paragraph::new(rendered)
         .wrap(Wrap { trim: false })
         .scroll((*scroll, 0));
@@ -2512,7 +2509,7 @@ mod tests {
         }];
 
         let theme = Theme::dark();
-        let inspector = InspectorState::default();
+        let mut inspector = InspectorState::default();
 
         // Normal render
         let backend = TestBackend::new(120, 28);
@@ -2541,8 +2538,8 @@ mod tests {
                 render_kb_preview(
                     f,
                     Rect::new(66, 0, 54, 28),
-                    &kb,
-                    &inspector,
+                    &mut kb,
+                    &mut inspector,
                     Focus::KbPreview,
                     &theme,
                     &mut regions,
@@ -2569,8 +2566,8 @@ mod tests {
                 render_kb_preview(
                     f,
                     Rect::new(66, 0, 54, 28),
-                    &kb,
-                    &inspector,
+                    &mut kb,
+                    &mut inspector,
                     Focus::KbPreview,
                     &theme,
                     &mut regions,
@@ -2596,8 +2593,8 @@ mod tests {
                 render_kb_preview(
                     f,
                     Rect::new(0, 0, 1, 1),
-                    &kb,
-                    &inspector,
+                    &mut kb,
+                    &mut inspector,
                     Focus::KbPreview,
                     &theme,
                     &mut regions,

@@ -242,13 +242,18 @@ fn synth_back() -> Vec<f32> {
 
 /// Non-blocking tactile sound engine.
 ///
-/// Uses CoreAudio `AudioQueue` on macOS when initialized via [`SoundEngine::live`],
-/// and stays completely silent (state-only) when created via [`SoundEngine::silent`] (tests).
+/// Uses CoreAudio `AudioQueue` on macOS when initialized via [`SoundEngine::live`] (spawned
+/// lazily on the first actual sound playback while enabled, so `BN_SOUND=0` never wakes
+/// audio hardware), and stays completely silent (state-only) when created via
+/// [`SoundEngine::silent`] (tests).
 pub struct SoundEngine {
     enabled: bool,
+    live: bool,
     last_tick: Option<Instant>,
     #[cfg(target_os = "macos")]
     backend: Option<macos::AudioBackend>,
+    #[cfg(target_os = "macos")]
+    backend_attempted: bool,
 }
 
 impl Default for SoundEngine {
@@ -262,13 +267,17 @@ impl SoundEngine {
     pub fn silent() -> Self {
         Self {
             enabled: false,
+            live: false,
             last_tick: None,
             #[cfg(target_os = "macos")]
             backend: None,
+            #[cfg(target_os = "macos")]
+            backend_attempted: false,
         }
     }
 
     /// Live interactive engine (used by `run_tui`). Respects `BN_SOUND=0|off|false`.
+    /// Defers CoreAudio initialization until the first `play()` call while enabled.
     pub fn live() -> Self {
         let enabled = !matches!(
             std::env::var("BN_SOUND")
@@ -280,9 +289,12 @@ impl SoundEngine {
         );
         Self {
             enabled,
+            live: true,
             last_tick: None,
             #[cfg(target_os = "macos")]
-            backend: macos::AudioBackend::spawn(),
+            backend: None,
+            #[cfg(target_os = "macos")]
+            backend_attempted: false,
         }
     }
 
@@ -316,8 +328,14 @@ impl SoundEngine {
         }
 
         #[cfg(target_os = "macos")]
-        if let Some(ref backend) = self.backend {
-            backend.play(kind);
+        if self.live {
+            if !self.backend_attempted {
+                self.backend_attempted = true;
+                self.backend = macos::AudioBackend::spawn();
+            }
+            if let Some(ref backend) = self.backend {
+                backend.play(kind);
+            }
         }
     }
 }
@@ -669,5 +687,22 @@ mod tests {
         engine.play(SoundKind::Confirm);
         assert!(!engine.toggle());
         assert!(!engine.is_enabled());
+    }
+
+    #[test]
+    fn live_engine_defers_backend_spawn_until_enabled_play() {
+        let mut engine = SoundEngine::live();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(engine.backend.is_none());
+            assert!(!engine.backend_attempted);
+        }
+        engine.set_enabled(false);
+        engine.play(SoundKind::Confirm);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(engine.backend.is_none());
+            assert!(!engine.backend_attempted);
+        }
     }
 }

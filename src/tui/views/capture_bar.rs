@@ -21,7 +21,7 @@ pub fn bottom_bar_height(input_mode: &InputMode) -> u16 {
         | InputMode::Search
         | InputMode::Command
         | InputMode::Confirm(_)
-        | InputMode::Help
+        | InputMode::Help { .. }
         | InputMode::Doctor { .. } => 1,
     }
 }
@@ -193,7 +193,8 @@ pub fn render_bottom_bar(
         }
         InputMode::Confirm(action) => {
             if let ConfirmAction::DiscardEditorChanges { title }
-            | ConfirmAction::DiscardTaskDescChanges { title } = action
+            | ConfirmAction::DiscardTaskDescChanges { title }
+            | ConfirmAction::DiscardInspectorChanges { title } = action
             {
                 let controls = " — [s] Save · [y] Discard · [Esc] Keep editing ";
                 let prefix = " Unsaved edits in “";
@@ -262,7 +263,7 @@ pub fn render_bottom_bar(
             ];
             frame.render_widget(Paragraph::new(Line::from(spans)).style(bg_style), area);
         }
-        InputMode::Normal | InputMode::Help | InputMode::Doctor { .. } => {}
+        InputMode::Normal | InputMode::Help { .. } | InputMode::Doctor { .. } => {}
     }
 }
 
@@ -546,35 +547,53 @@ fn push_chip(
     *used += need;
 }
 
-/// Render up to 6 completion candidates anchored directly ABOVE `anchor`.
+/// Render up to 6 completion candidates anchored directly ABOVE `anchor` (or flipping BELOW
+/// when `anchor` is near the top of the frame, such as in an Inspector header field).
 pub fn render_completions_popup(
     frame: &mut Frame,
     anchor: Rect,
     capture: &CaptureState,
     theme: &Theme,
 ) {
-    if !capture.show_completions
-        || capture.completions.is_empty()
-        || anchor.width < 10
-        || anchor.y < 3
-    {
+    if !capture.show_completions || capture.completions.is_empty() || anchor.width < 10 {
         return;
     }
 
-    let max_rows = capture
-        .completions
-        .len()
-        .min(6)
-        .min(anchor.y.saturating_sub(2) as usize);
+    let bounds = frame.area();
+    let desired_rows = capture.completions.len().min(6);
+    let above_h = anchor.y.saturating_sub(bounds.y) as usize;
+    let below_y = anchor.y.saturating_add(anchor.height);
+    let below_h = bounds
+        .y
+        .saturating_add(bounds.height)
+        .saturating_sub(below_y) as usize;
+
+    let (popup_y, max_rows) = if above_h >= 3 && (above_h >= desired_rows + 2 || above_h >= below_h)
+    {
+        let rows = desired_rows.min(above_h.saturating_sub(2));
+        let h = (rows + 2) as u16;
+        (anchor.y.saturating_sub(h), rows)
+    } else if below_h >= 3 {
+        let rows = desired_rows.min(below_h.saturating_sub(2));
+        (below_y, rows)
+    } else {
+        return;
+    };
     if max_rows == 0 {
         return;
     }
 
     let popup_h = (max_rows + 2) as u16;
-    let popup_w = anchor.width.min(76);
+    let popup_w = anchor
+        .width
+        .min(76)
+        .min(bounds.width.saturating_sub(anchor.x.saturating_sub(bounds.x)));
+    if popup_w < 10 {
+        return;
+    }
     let popup_rect = Rect {
         x: anchor.x,
-        y: anchor.y.saturating_sub(popup_h),
+        y: popup_y,
         width: popup_w,
         height: popup_h,
     };

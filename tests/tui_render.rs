@@ -1,23 +1,30 @@
 //! Headless `ratatui::backend::TestBackend` integration tests driving `bn::tui::App`.
 
 use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use chrono::TimeDelta;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, TimeZone};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use tempfile::TempDir;
 
+use bn::bridge::Bridge;
 use bn::demo::create_demo;
 use bn::kb::frontmatter;
-use bn::kb::vault::KbFilter;
+use bn::kb::model::DocStatus;
+use bn::kb::vault::{KbFilter, Vault};
 use bn::tasks::dates;
-use bn::tasks::notebook::Notebook;
-use bn::tui::App;
+use bn::tasks::notebook::{AddParams, Notebook};
 use bn::tui::state::{
-    CaptureKind, ConfirmAction, Focus, InputMode, PinnedPane, TasksView, Workspace,
+    BgEvent, CaptureKind, ConfirmAction, Focus, InputMode, KbLens, PinnedPane, TasksView,
+    ToastLevel, Workspace,
 };
+use bn::tui::{App, ExternalEditorRequest, ExternalEditorResult};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -156,7 +163,7 @@ fn renders_all_tasks_views_help_and_kb_at_responsive_breakpoints_and_tiny_guard(
 
         // Help overlay (`?`) and close (`Esc`)
         app.handle_key(key(KeyCode::Char('?')));
-        assert_eq!(app.input_mode(), &InputMode::Help);
+        assert!(matches!(app.input_mode(), InputMode::Help { .. }));
         let help_screen = render_to_string(&mut app, w, h);
         assert!(
             help_screen.contains("Esc"),
@@ -895,4 +902,1021 @@ fn light_tiling_pinned_split_panes_citations_and_zen_mode_across_sizes() {
     app.handle_key(key(KeyCode::Char('q')));
     assert!(app.split_state().pinned.is_none());
     render_tiling_sizes(&mut app);
+}
+
+fn mouse_wheel_down(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_left_click(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+// =============================================================================
+// Hardening Regression Suite (Wave 2)
+// =============================================================================
+
+#[test]
+fn empty_board_column_and_empty_calendar_day_never_phantom_mutate_previous_task() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+    let task = bridge
+        .notebook()
+        .add(AddParams {
+            title: "Only live task".into(),
+            start: Some("today".into()),
+            ..AddParams::default()
+        })
+        .unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    let yaml_path = tmp.path().join("items").join(format!("{}.yaml", task.id));
+    let yaml_before = fs::read_to_string(&yaml_path).unwrap();
+    let head_before = app.bridge().notebook().version().unwrap();
+
+    // 1. Switch to Board (`4`): col 0 (`todo`) selects our task; stepping Right into empty `doing`
+    //    must set `selected_id = None` and render all item actions as strict no-ops.
+    app.handle_key(key(KeyCode::Char('4')));
+    assert_eq!(app.tasks_view(), TasksView::Board);
+    assert_eq!(app.selected_task_id(), Some(task.id.as_str()));
+
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(
+        app.selected_task_id(),
+        None,
+        "moving onto an empty Board column must clear selected_id"
+    );
+
+    for ch in ['x', 'D', '*', 's', 'N', 'g', 'c'] {
+        app.handle_key(key(KeyCode::Char(ch)));
+        assert_eq!(
+            app.input_mode(),
+            &InputMode::Normal,
+            "pressing `{ch}` on empty board column must not open modal/capture"
+        );
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::Main);
+    assert_eq!(app.bridge().notebook().version().unwrap(), head_before);
+    assert_eq!(fs::read_to_string(&yaml_path).unwrap(), yaml_before);
+
+    // 2. Switch to Calendar (`3`): today has our task; step Right to tomorrow (empty day).
+    app.handle_key(key(KeyCode::Char('3')));
+    assert_eq!(app.tasks_view(), TasksView::Calendar);
+    assert_eq!(app.selected_task_id(), Some(task.id.as_str()));
+
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(
+        app.selected_task_id(),
+        None,
+        "moving onto an empty Calendar day must clear selected_id"
+    );
+
+    // Try on both CalendarGrid and CalendarAgenda focus.
+    for _ in 0..2 {
+        for ch in ['x', 'D', '*', 's', 'N', 'g', 'c'] {
+            app.handle_key(key(KeyCode::Char(ch)));
+            assert_eq!(
+                app.input_mode(),
+                &InputMode::Normal,
+                "pressing `{ch}` on empty calendar day must not mutate or prompt"
+            );
+        }
+        app.handle_key(key(KeyCode::Enter));
+    }
+
+    assert_eq!(app.bridge().notebook().version().unwrap(), head_before);
+    assert_eq!(fs::read_to_string(&yaml_path).unwrap(), yaml_before);
+}
+
+#[test]
+fn mouse_wheel_during_inspector_edit_never_redirects_target_and_field_click_commits() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // 1. Plane 1 (Tasks Tree): select a concrete task, enter InspectorFieldEdit on Title,
+    //    wheel-scroll over LHS Tree, then commit -> must update ONLY the locked target task!
+    app.handle_key(key(KeyCode::Char('1')));
+    for _ in 0..20 {
+        app.handle_key(key(KeyCode::Up));
+    }
+    app.handle_key(key(KeyCode::Down)); // Scify
+    app.handle_key(key(KeyCode::Down)); // task A
+    let target_id = app.selected_task_id().unwrap().to_string();
+
+    // Record every other task's title before edit.
+    let other_titles_before: Vec<(String, String)> = app
+        .snapshot()
+        .items()
+        .iter()
+        .filter(|i| i.id != target_id)
+        .map(|i| (i.id.clone(), i.title.clone()))
+        .collect();
+
+    let _ = render_to_string(&mut app, 120, 40);
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldSelect (field 0 = Title)
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldEdit
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "Locked Target Task Title");
+
+    // Scroll mouse wheel repeatedly over the LHS Tree pane while editing.
+    for _ in 0..6 {
+        app.handle_mouse(mouse_wheel_down(12, 10));
+    }
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    assert_eq!(app.selected_task_id(), Some(target_id.as_str()));
+
+    // Save with Enter.
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    assert_eq!(
+        app.snapshot().get(&target_id).unwrap().title,
+        "Locked Target Task Title"
+    );
+    for (id, old_title) in &other_titles_before {
+        assert_eq!(
+            &app.snapshot().get(id).unwrap().title,
+            old_title,
+            "neighbor task {id} must not have been overwritten by wheel scroll"
+        );
+    }
+
+    // Clicking another Inspector field while typing in InspectorFieldEdit commits instead of wiping!
+    app.handle_key(key(KeyCode::Enter)); // edit Title again
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "Committed Via Field Click");
+    let _ = render_to_string(&mut app, 120, 40);
+    // Click lower down inside the RHS Inspector pane (e.g. a different field row).
+    let active_rect = app.inspector_state().active_field_rect.unwrap();
+    app.handle_mouse(mouse_left_click(active_rect.x + 2, active_rect.y + 3));
+    assert_eq!(
+        app.snapshot().get(&target_id).unwrap().title,
+        "Committed Via Field Click",
+        "clicking another Inspector field while typing must commit instead of clearing typed text"
+    );
+
+    // Exit Inspector before switching to KB.
+    app.handle_key(key(KeyCode::Esc));
+    if app.focus() != Focus::Main {
+        app.handle_key(key(KeyCode::Esc));
+    }
+
+    // 2. Plane 2 (KB Entries): select eval-harness.md, enter KB metadata edit on Title,
+    //    wheel-scroll over KB Entries pane, then save -> must update ONLY eval-harness.md!
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    let kb_target = "scify/legibility/eval-harness.md";
+    select_kb_path_via_keys(&mut app, kb_target);
+    let _ = render_to_string(&mut app, 140, 40);
+
+    app.handle_key(key(KeyCode::Char('e')));
+    assert_eq!(app.focus(), Focus::InspectorFieldSelect);
+    app.handle_key(key(KeyCode::Enter)); // edit Title
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "Locked KB Doc Title");
+
+    // Wheel-scroll over the middle KB Entries pane (around col 40, row 10 at 140×40).
+    for _ in 0..6 {
+        app.handle_mouse(mouse_wheel_down(40, 10));
+    }
+    assert_eq!(app.selected_kb_path(), Some(kb_target));
+    app.handle_key(key(KeyCode::Enter)); // commit & save
+    app.handle_key(key(KeyCode::Esc));
+
+    let entry = app.bridge_mut().vault_mut().get_entry(kb_target).unwrap();
+    assert_eq!(entry.title(), "Locked KB Doc Title");
+}
+
+#[test]
+fn dirty_task_desc_and_kb_editors_never_lose_drafts_detect_conflicts_and_protect_external_edits() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // --- Part A: TaskDescEditor ---
+    app.handle_key(key(KeyCode::Char('1')));
+    for _ in 0..20 {
+        app.handle_key(key(KeyCode::Up));
+    }
+    app.handle_key(key(KeyCode::Down)); // Scify
+    app.handle_key(key(KeyCode::Down)); // concrete task
+    let task_id = app.selected_task_id().unwrap().to_string();
+
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldSelect
+    // Move down to Description field
+    while app.focus() == Focus::InspectorFieldSelect {
+        let screen = render_to_string(&mut app, 120, 40);
+        if screen.contains("[Enter edit · E vim]") {
+            break;
+        }
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter)); // TaskDescEditor
+    assert_eq!(app.focus(), Focus::TaskDescEditor);
+    type_str(&mut app, "DIRTY_TASK_DRAFT_99");
+    assert!(app.task_editor().unwrap().dirty);
+
+    // Clicking LHS Tree while TaskDescEditor is dirty must NOT silently discard!
+    let _ = render_to_string(&mut app, 120, 40);
+    app.handle_mouse(mouse_left_click(10, 6));
+    assert!(
+        app.task_editor()
+            .is_some_and(|e| e.dirty && e.text().contains("DIRTY_TASK_DRAFT_99")),
+        "clicking LHS tree must not wipe dirty task description buffer"
+    );
+    // Cancel confirm if opened, then ensure rendered screen STILL shows the dirty task editor!
+    if matches!(app.input_mode(), InputMode::Confirm(_)) {
+        app.handle_key(key(KeyCode::Esc));
+    }
+    let still_rendered = render_to_string(&mut app, 120, 40);
+    assert!(
+        still_rendered.contains("DIRTY_TASK_DRAFT_99"),
+        "dirty TaskDescEditor must remain visible on RHS pane"
+    );
+
+    // Pressing `:q` while dirty must prompt instead of quitting!
+    app.handle_key(key(KeyCode::Esc)); // opens DiscardTaskDescChanges confirm
+    assert!(matches!(
+        app.input_mode(),
+        InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges { .. })
+    ));
+    app.handle_key(key(KeyCode::Esc)); // cancel confirm, stay in TaskDescEditor
+
+    // Simulate concurrent external edit to this task's body via a second Notebook handle.
+    let ext_nb = Notebook::open(tmp.path(), Some("external".into())).unwrap();
+    let cur_body = ext_nb.get(&task_id).unwrap().body;
+    ext_nb
+        .replace_text(&task_id, &cur_body, "EXTERNAL_TASK_BODY", false)
+        .unwrap();
+
+    // `Ctrl-S` in TUI must detect optimistic conflict, preserve user draft, and NOT clobber disk!
+    app.handle_key(ctrl('s'));
+    assert_eq!(app.toast().unwrap().level, ToastLevel::Error);
+    assert!(
+        app.toast()
+            .unwrap()
+            .text
+            .to_ascii_lowercase()
+            .contains("modified")
+            || app
+                .toast()
+                .unwrap()
+                .text
+                .to_ascii_lowercase()
+                .contains("conflict"),
+        "expected conflict toast, got: {:?}",
+        app.toast()
+    );
+    assert!(app.task_editor().unwrap().dirty);
+    assert!(app.task_editor().unwrap().text().contains("DIRTY_TASK_DRAFT_99"));
+    assert_eq!(ext_nb.get(&task_id).unwrap().body, "EXTERNAL_TASK_BODY");
+
+    // Discard task desc draft cleanly so we can test KB editor next.
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('y')));
+    assert!(app.task_editor().is_none());
+    app.handle_key(key(KeyCode::Esc)); // back to Main
+
+    // --- Part B: KbEditor + Resume + Conflict + External KB Editor Recovery ---
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    let kb_path = "scify/legibility/eval-harness.md";
+    select_kb_path_via_keys(&mut app, kb_path);
+
+    // Pin Sources split so we can hop focus with `Ctrl-w w` while dirty!
+    app.handle_key(key(KeyCode::Char('|')));
+    app.handle_key(key(KeyCode::Char('i')));
+    assert_eq!(app.focus(), Focus::KbEditor);
+    type_str(&mut app, "DIRTY_KB_DRAFT_77");
+    assert!(app.editor().unwrap().dirty);
+
+    // Hop focus away with `Ctrl-w w` -> press `i` again -> must resume dirty buffer, not reload disk!
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('w')));
+    assert_eq!(app.focus(), Focus::PinnedPane);
+    assert!(app.editor().unwrap().text().contains("DIRTY_KB_DRAFT_77"));
+
+    // Pressing `q` from PinnedPane while `self.editor` is dirty must prompt instead of quitting!
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(!app.should_quit());
+    assert!(matches!(
+        app.input_mode(),
+        InputMode::Confirm(ConfirmAction::DiscardEditorChanges { .. })
+    ));
+    app.handle_key(key(KeyCode::Esc)); // cancel
+
+    // Pressing `:q` while dirty must also prompt instead of quitting!
+    app.handle_key(key(KeyCode::Char(':')));
+    type_str(&mut app, "q");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!app.should_quit());
+    assert!(matches!(
+        app.input_mode(),
+        InputMode::Confirm(ConfirmAction::DiscardEditorChanges { .. })
+    ));
+    app.handle_key(key(KeyCode::Esc));
+
+    // Hop back to KbEditor (`Ctrl-w w` or `i` on same path) -> draft still preserved!
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('w')));
+    assert_eq!(app.focus(), Focus::KbEditor);
+    assert!(app.editor().unwrap().text().contains("DIRTY_KB_DRAFT_77"));
+
+    // Externally edit `eval-harness.md` on disk via a separate Vault handle.
+    let mut ext_vault = Vault::open(tmp.path(), "external").unwrap();
+    ext_vault
+        .update_entry_body(kb_path, "EXTERNAL_KB_BODY_ON_DISK")
+        .unwrap();
+
+    // `Ctrl-S` must detect conflict, preserve dirty buffer, and NOT overwrite external disk body!
+    app.handle_key(ctrl('s'));
+    assert_eq!(app.toast().unwrap().level, ToastLevel::Error);
+    assert!(app.editor().unwrap().dirty);
+    assert!(app.editor().unwrap().text().contains("DIRTY_KB_DRAFT_77"));
+    let disk_body = ext_vault.get_entry(kb_path).unwrap().body().to_string();
+    assert!(disk_body.contains("EXTERNAL_KB_BODY_ON_DISK"));
+
+    // Test `:q!` force-quits even with a dirty editor (on a second Esc/check after testing external editor).
+    // First discard the dirty KB editor so we can test `E` (ExternalEditorRequest::KbMarkdown) recovery!
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('y')));
+    assert!(app.editor().is_none());
+
+    // Close pinned split (`Ctrl-w q`) and launch external editor (`E`) on `eval-harness.md`.
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('q')));
+    app.handle_key(key(KeyCode::Char('E')));
+    let req = app
+        .take_pending_editor()
+        .expect("E must produce ExternalEditorRequest::KbMarkdown");
+    assert!(matches!(req, ExternalEditorRequest::KbMarkdown { .. }));
+
+    // Simulate external conflict / broken YAML: write a temp recovery file and alter disk concurrently.
+    let recovery_tmp = tmp.path().join("kept-external-draft.md");
+    fs::write(&recovery_tmp, "---\ntitle: [unterminated yaml\n---\nmy draft").unwrap();
+    app.finish_external_editor(
+        req,
+        ExternalEditorResult::Edited {
+            content: "---\ntitle: [unterminated yaml\n---\nmy draft".into(),
+            temp_path: Some(recovery_tmp.clone()),
+        },
+    );
+    assert_eq!(app.toast().unwrap().level, ToastLevel::Error);
+    assert!(
+        app.toast().unwrap().text.contains("draft kept at"),
+        "error toast must tell user where recovery draft is kept: {:?}",
+        app.toast()
+    );
+    assert!(
+        recovery_tmp.exists(),
+        "recovery temp file must be preserved when external KB save fails"
+    );
+
+    // Finally verify `:q!` force-quits even when a buffer is dirty.
+    app.handle_key(key(KeyCode::Char('i')));
+    type_str(&mut app, "FORCE_QUIT_DIRTY");
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('s'))); // open split
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('w'))); // leave editor focus while keeping editor dirty
+    app.handle_key(key(KeyCode::Char(':')));
+    type_str(&mut app, "q!");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.should_quit(), ":q! must force quit even with dirty editor");
+}
+
+#[test]
+fn async_source_fetch_finished_during_kb_edit_preserves_selection_and_draft() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    let doc_path = "scify/legibility/eval-harness.md";
+    select_kb_path_via_keys(&mut app, doc_path);
+
+    // Enter inline KB metadata edit on Title.
+    app.handle_key(key(KeyCode::Char('e')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "Edited While Fetching");
+
+    // Simulate a newly fetched Source arriving asynchronously via BgEvent::SourceFetchFinished.
+    let local_src = tmp.path().join("async-paper.txt");
+    fs::write(&local_src, "Async fetched paper content").unwrap();
+    let mut ext_vault = Vault::open(tmp.path(), "bg").unwrap();
+    let outcome = ext_vault
+        .add_source_input(
+            &local_src.to_string_lossy(),
+            &bn::kb::fetch::UreqClient,
+            &[],
+            &[],
+            Some("Async Fetched Paper"),
+            true,
+            true,
+        )
+        .unwrap();
+    let fetched_path = outcome.source.path.clone();
+    app.handle_bg_event(BgEvent::SourceFetchFinished {
+        input: local_src.to_string_lossy().into_owned(),
+        result: Ok(outcome),
+    });
+
+    // Selection MUST remain on `eval-harness.md` and the in-progress edit must remain intact!
+    assert_eq!(app.selected_kb_path(), Some(doc_path));
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+
+    // Committing saves cleanly onto `eval-harness.md`, NOT the fetched source.
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(
+        app.bridge_mut().vault_mut().get_entry(doc_path).unwrap().title(),
+        "Edited While Fetching"
+    );
+    assert_eq!(
+        app.bridge_mut()
+            .vault_mut()
+            .get_entry(&fetched_path)
+            .unwrap()
+            .title(),
+        "Async Fetched Paper"
+    );
+}
+
+#[test]
+fn bracketed_paste_in_editor_normal_mode_and_capture() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // 1. InputMode::Normal: paste containing hotkeys (`x D y q`) is completely ignored!
+    let head_before = app.bridge().notebook().version().unwrap();
+    let sel_before = app.selected_task_id().map(str::to_string);
+    app.handle_paste("x D y q");
+    assert!(!app.should_quit());
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+    assert_eq!(app.selected_task_id().map(str::to_string), sel_before);
+    assert_eq!(app.bridge().notebook().version().unwrap(), head_before);
+
+    // 2. Capture bar: multiline paste flattens newlines into spaces without auto-submitting!
+    app.handle_key(key(KeyCode::Char('n')));
+    assert!(matches!(app.input_mode(), InputMode::Capture(_)));
+    app.handle_paste("First line\nSecond line\r\nThird line");
+    assert!(
+        matches!(app.input_mode(), InputMode::Capture(_)),
+        "pasting newlines into Capture bar must NOT submit the form"
+    );
+    assert_eq!(
+        app.capture_state().input,
+        "First line Second line Third line"
+    );
+    app.handle_key(key(KeyCode::Esc));
+
+    // 3. MarkdownEditor: paste inserts literal lines with NO bullet doubling and 1 undo step!
+    app.handle_key(key(KeyCode::Tab));
+    select_kb_path_via_keys(&mut app, "scify/legibility/eval-harness.md");
+    app.handle_key(key(KeyCode::Char('i')));
+    assert_eq!(app.focus(), Focus::KbEditor);
+
+    let before_paste = app.editor().unwrap().text();
+    app.handle_key(key(KeyCode::End));
+    app.handle_paste("\nline 1\n- line 2\nD y");
+    let after_paste = app.editor().unwrap().text();
+    assert!(
+        after_paste.contains("line 1\n- line 2\nD y"),
+        "pasted text must be inserted literally without bullet continuation, got:\n{after_paste}"
+    );
+    assert!(!after_paste.contains("- - line 2"));
+
+    // A single `Ctrl-z` must undo the entire multi-line paste in 1 step!
+    app.handle_key(ctrl('z'));
+    assert_eq!(
+        app.editor().unwrap().text(),
+        before_paste,
+        "single Ctrl-z must undo entire bracketed paste atomically"
+    );
+}
+
+#[test]
+fn inspector_tab_completion_popup_renders_and_kb_topics_preserve_comma_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // 1. Tasks Inspector Tags field: Tab opens visible completion popup in rendered screen!
+    app.handle_key(key(KeyCode::Char('1')));
+    for _ in 0..20 {
+        app.handle_key(key(KeyCode::Up));
+    }
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldSelect
+
+    // Navigate down to `Tags` field (index 9 in TaskField::ALL).
+    for _ in 0..9 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldEdit on Tags
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    app.handle_key(key(KeyCode::Tab));
+
+    assert!(
+        app.inspector_state().editor.show_completions
+            && !app.inspector_state().editor.completions.is_empty(),
+        "Tab in Inspector Tags field must populate completions"
+    );
+    let first_candidate = app.inspector_state().editor.completions[0].label.clone();
+    let rendered = render_to_string(&mut app, 120, 40);
+    assert!(
+        rendered.contains(&first_candidate),
+        "Inspector completion popup must render candidate `{first_candidate}` visibly:\n{rendered}"
+    );
+    while app.focus() != Focus::Main {
+        app.handle_key(key(KeyCode::Esc));
+    }
+
+    // 2. KB Doc Topics field: comma-separated prefix must NOT be clobbered on Tab completion!
+    app.handle_key(key(KeyCode::Tab));
+    select_kb_path_via_keys(&mut app, "scify/legibility/eval-harness.md");
+    app.handle_key(key(KeyCode::Char('e'))); // InspectorFieldSelect on KB Doc
+    // Doc fields: 0=Title, 1=Status, 2=Kind, 3=Topics
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter)); // edit Topics
+    assert_eq!(app.focus(), Focus::InspectorFieldEdit);
+    app.handle_key(ctrl('u'));
+    type_str(&mut app, "research, scify/leg");
+    app.handle_key(key(KeyCode::Tab));
+    // If multiple candidates showed up, accept with Enter.
+    if app.inspector_state().editor.show_completions {
+        app.handle_key(key(KeyCode::Enter));
+    }
+    assert!(
+        app.inspector_state().editor.input.starts_with("research, "),
+        "comma-separated KB Topics completion must preserve earlier topic prefix, got: {:?}",
+        app.inspector_state().editor.input
+    );
+}
+
+#[test]
+fn kb_split_and_zen_never_trap_focus_in_hidden_entries_and_esc_exits_zen() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    select_kb_path_via_keys(&mut app, "scify/legibility/eval-harness.md");
+    assert_eq!(app.focus(), Focus::KbEntries);
+
+    // 1. Toggle Split (`|`) from KbEntries -> must move focus out of hidden KbEntries!
+    app.handle_key(key(KeyCode::Char('|')));
+    assert!(app.split_state().pinned.is_some());
+    assert!(
+        matches!(app.focus(), Focus::KbPreview | Focus::PinnedPane),
+        "toggling Split on must move focus to a visible pane, got {:?}",
+        app.focus()
+    );
+
+    // Ensure focus is on KbPreview, then press Left -> must go to PinnedPane, NOT hidden KbEntries!
+    if app.focus() == Focus::PinnedPane {
+        app.handle_key(ctrl('w'));
+        app.handle_key(key(KeyCode::Char('w')));
+    }
+    assert_eq!(app.focus(), Focus::KbPreview);
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(
+        app.focus(),
+        Focus::PinnedPane,
+        "Left from KbPreview while Split is active must go to PinnedPane"
+    );
+
+    // 2. Toggle Zen (`F`) -> maximizes preview/editor; Left stays in maximized pane; Esc exits Zen!
+    app.handle_key(key(KeyCode::Char('F')));
+    assert!(app.split_state().zen_maximized);
+    assert_eq!(app.focus(), Focus::KbPreview);
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(
+        app.focus(),
+        Focus::KbPreview,
+        "Left inside Zen mode must stay in maximized pane"
+    );
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        !app.split_state().zen_maximized,
+        "Esc in Zen mode must exit Zen cleanly"
+    );
+
+    // 3. Close split, return to KbEntries, press `F` -> must move focus out of hidden KbEntries!
+    app.handle_key(ctrl('w'));
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(app.split_state().pinned.is_none());
+    while app.focus() != Focus::KbEntries {
+        app.handle_key(key(KeyCode::Left));
+    }
+    app.handle_key(key(KeyCode::Char('F')));
+    assert!(app.split_state().zen_maximized);
+    assert_eq!(app.focus(), Focus::KbPreview);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.split_state().zen_maximized);
+}
+
+#[test]
+fn scrollable_help_at_80x24_reaches_bottom_and_opens_at_kb_section_from_kb() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = create_demo(tmp.path(), Some("tester".into())).unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // 1. Open `?` from Tasks at 80×24 -> starts at scroll 0, scrolling reaches bottom sections!
+    let _ = render_to_string(&mut app, 80, 24);
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.input_mode(), &InputMode::Help { scroll: 0 });
+    let top_help = render_to_string(&mut app, 80, 24);
+    assert!(top_help.contains("Tasks Mode"));
+
+    app.handle_key(key(KeyCode::End));
+    let bottom_help = render_to_string(&mut app, 80, 24);
+    assert!(
+        bottom_help.contains("Marks & Signs") || bottom_help.contains("Commands (:)"),
+        "scrolling Help to bottom at 80×24 must reach Marks & Signs / Commands:\n{bottom_help}"
+    );
+    assert!(matches!(app.input_mode(), InputMode::Help { scroll } if *scroll > 0));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.input_mode(), &InputMode::Normal);
+
+    // 2. Open `?` from KB workspace at 80×24 -> opens pre-scrolled to KB Mode section!
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    let _ = render_to_string(&mut app, 80, 24);
+    app.handle_key(key(KeyCode::Char('?')));
+    let kb_help = render_to_string(&mut app, 80, 24);
+    assert!(
+        kb_help.contains("KB Mode"),
+        "opening `?` from KB workspace must start at KB Mode shortcuts:\n{kb_help}"
+    );
+    assert!(matches!(app.input_mode(), InputMode::Help { scroll } if *scroll > 0));
+}
+
+#[test]
+fn kb_active_lens_filters_search_and_ctrl_e_targets_newly_created_note() {
+    let tmp = TempDir::new().unwrap();
+    let mut bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+
+    // Create 1 active doc and 1 plain note both containing the same unique search token.
+    bridge
+        .vault_mut()
+        .create_note(
+            "active-doc.md",
+            Some("research"),
+            Some(DocStatus::Active),
+            None,
+            None,
+            &[],
+            &[],
+            Some("Unique token: ZEBRA_LENS_TOKEN_42"),
+        )
+        .unwrap();
+    bridge
+        .vault_mut()
+        .create_note(
+            "plain-note.md",
+            Some("research"),
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            Some("Unique token: ZEBRA_LENS_TOKEN_42"),
+        )
+        .unwrap();
+    let mut app = App::new(bridge).unwrap();
+
+    // Switch to KB workspace and select Active Work lens (`2`).
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    app.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(app.kb_state().lens, KbLens::Active);
+    assert_eq!(app.kb_state().entries.len(), 1);
+    assert_eq!(app.kb_state().entries[0].path(), "research/active-doc.md");
+
+    // Search for shared token -> must ONLY return `research/active-doc.md` (not plain note)!
+    app.handle_key(key(KeyCode::Char('/')));
+    type_str(&mut app, "ZEBRA_LENS_TOKEN_42");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.kb_state().search_hits.len(), 1);
+    assert_eq!(app.kb_state().search_hits[0].path, "research/active-doc.md");
+    app.handle_key(key(KeyCode::Esc)); // clear search
+
+    // Still under Active Work lens: press `n`, type new plain note title, press `Ctrl-E`!
+    // Must target the newly created note path, NOT the previously selected active doc!
+    app.handle_key(key(KeyCode::Char('n')));
+    type_str(&mut app, "Scratch Note Outside Lens");
+    app.handle_key(ctrl('e'));
+
+    let req = app
+        .take_pending_editor()
+        .expect("Ctrl-E on new KB note must emit ExternalEditorRequest::KbMarkdown");
+    match req {
+        ExternalEditorRequest::KbMarkdown { kb_rel_path, .. } => {
+            assert!(
+                kb_rel_path.ends_with("scratch-note-outside-lens.md"),
+                "Ctrl-E must target newly created note, not previously visible active doc; got {kb_rel_path}"
+            );
+        }
+        other => panic!("expected KbMarkdown request, got {other:?}"),
+    }
+}
+
+#[test]
+fn midnight_rollover_refreshes_today_preserves_calendar_date_and_t_jumps_to_new_day() {
+    let tmp = TempDir::new().unwrap();
+    let day1 = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let day2 = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+    let dt1: DateTime<Local> = Local
+        .from_local_datetime(&day1.and_hms_opt(23, 59, 0).unwrap())
+        .single()
+        .unwrap();
+    let dt2: DateTime<Local> = Local
+        .from_local_datetime(&day2.and_hms_opt(0, 5, 0).unwrap())
+        .single()
+        .unwrap();
+    let clock_now = Arc::new(Mutex::new(dt1));
+    let clock_handle = Arc::clone(&clock_now);
+
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(Arc::new(move || *clock_handle.lock().unwrap()));
+    let vault = Vault::open(nb.home(), nb.actor().to_string()).unwrap();
+    let bridge = Bridge::from_parts(nb, vault);
+    let mut app = App::new(bridge).unwrap();
+
+    assert_eq!(app.snapshot().today(), day1);
+
+    // Switch to Calendar (`3`) and pick a user-selected date 2 days ahead (`2026-06-17`).
+    app.handle_key(key(KeyCode::Char('3')));
+    assert_eq!(app.tasks_view(), TasksView::Calendar);
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Right));
+    let picked = day1 + TimeDelta::days(2);
+    assert_eq!(app.tasks_state().cal_date, picked);
+
+    // Advance the clock past midnight and run the external sync poll.
+    *clock_now.lock().unwrap() = dt2;
+    app.poll_external_changes();
+
+    assert_eq!(
+        app.snapshot().today(),
+        day2,
+        "poll_external_changes must refresh Snapshot across midnight rollover"
+    );
+    assert_eq!(
+        app.tasks_state().cal_date,
+        picked,
+        "midnight rollover must preserve the user-selected calendar date until they press `t`"
+    );
+
+    // Pressing `t` jumps to the NEW today (`2026-06-16`), and `n` schedules on the new day!
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(app.tasks_state().cal_date, day2);
+
+    app.handle_key(key(KeyCode::Char('n')));
+    type_str(&mut app, "Post-midnight standup");
+    app.handle_key(key(KeyCode::Enter));
+
+    let created_id = app.selected_task_id().unwrap().to_string();
+    let created = app.snapshot().get(&created_id).unwrap();
+    assert_eq!(created.title, "Post-midnight standup");
+    assert_eq!(
+        created.due.as_deref().or(created.start.as_deref()),
+        Some("2026-06-16")
+    );
+}
+
+#[test]
+fn history_restore_of_deleted_parent_and_child_keeps_hierarchy_in_one_commit() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+    let parent = bridge
+        .notebook()
+        .add(AddParams {
+            title: "Apollo Program".into(),
+            item_type: Some("project".into()),
+            ..AddParams::default()
+        })
+        .unwrap();
+    let child = bridge
+        .notebook()
+        .add(AddParams {
+            title: "Launch Readiness".into(),
+            parent: Some(parent.id.clone()),
+            ..AddParams::default()
+        })
+        .unwrap();
+    // Delete parent + child atomically in one commit.
+    bridge.notebook().delete(&parent.id, true).unwrap();
+
+    let mut app = App::new(bridge).unwrap();
+    assert!(app.snapshot().get(&parent.id).is_none());
+    assert!(app.snapshot().get(&child.id).is_none());
+
+    let commits_before = app
+        .bridge()
+        .notebook()
+        .history()
+        .log(None, None, None, Some(50))
+        .unwrap()
+        .len();
+
+    // Switch to History (`5`), top commit is the delete commit; press `r` then `y`!
+    app.handle_key(key(KeyCode::Char('5')));
+    assert_eq!(app.tasks_view(), TasksView::History);
+    app.handle_key(key(KeyCode::Char('r')));
+    assert!(matches!(
+        app.input_mode(),
+        InputMode::Confirm(ConfirmAction::RestoreCommit { .. })
+    ));
+    app.handle_key(key(KeyCode::Char('y')));
+
+    let restored_parent = app
+        .snapshot()
+        .get(&parent.id)
+        .expect("parent must be restored");
+    let restored_child = app
+        .snapshot()
+        .get(&child.id)
+        .expect("child must be restored");
+    assert_eq!(restored_parent.title, "Apollo Program");
+    assert_eq!(restored_child.title, "Launch Readiness");
+    assert_eq!(
+        restored_child.parent.as_deref(),
+        Some(parent.id.as_str()),
+        "restored child must preserve parent relationship"
+    );
+
+    let commits_after = app
+        .bridge()
+        .notebook()
+        .history()
+        .log(None, None, None, Some(50))
+        .unwrap()
+        .len();
+    assert_eq!(
+        commits_after,
+        commits_before + 1,
+        "restoring parent+child commit must create exactly 1 atomic commit"
+    );
+}
+
+#[test]
+fn recurring_completion_via_board_and_inspector_advances_while_dropped_closes_series() {
+    let tmp = TempDir::new().unwrap();
+    let day1 = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let dt1: DateTime<Local> = Local
+        .from_local_datetime(&day1.and_hms_opt(9, 0, 0).unwrap())
+        .single()
+        .unwrap();
+    let nb = Notebook::create(tmp.path(), Some("tester".into()))
+        .unwrap()
+        .with_clock(Arc::new(move || dt1));
+    let item = nb
+        .add(AddParams {
+            title: "Daily water plants".into(),
+            start: Some("2026-06-15".into()),
+            repeat: Some("daily".into()),
+            ..AddParams::default()
+        })
+        .unwrap();
+    let vault = Vault::open(nb.home(), nb.actor().to_string()).unwrap();
+    let bridge = Bridge::from_parts(nb, vault);
+    let mut app = App::new(bridge).unwrap();
+
+    // 1. Board (`4`): push card across todo -> doing -> waiting -> done (`>`)
+    app.handle_key(key(KeyCode::Char('4')));
+    assert_eq!(app.selected_task_id(), Some(item.id.as_str()));
+    // Move through todo -> doing -> waiting -> done
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Char('>')));
+    }
+    let after_board = app.snapshot().get(&item.id).unwrap();
+    assert!(
+        app.snapshot().is_live(after_board),
+        "moving repeating task into Done column on Board must advance instead of closing"
+    );
+    assert_eq!(after_board.start.as_deref(), Some("2026-06-16"));
+    assert!(
+        app.toast()
+            .unwrap()
+            .text
+            .to_ascii_lowercase()
+            .contains("advanced")
+    );
+
+    // 2. Inspector (`Enter`): pick `done` in Status dropdown -> advances again to 2026-06-17!
+    app.handle_key(key(KeyCode::Char('1')));
+    assert_eq!(app.selected_task_id(), Some(item.id.as_str()));
+    app.handle_key(key(KeyCode::Enter)); // InspectorFieldSelect
+    app.handle_key(key(KeyCode::Down)); // Type
+    app.handle_key(key(KeyCode::Down)); // Status
+    app.handle_key(key(KeyCode::Enter)); // Status dropdown
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    for _ in 0..10 {
+        let dd = app.inspector_state().dropdown.as_ref().unwrap();
+        if dd.options[dd.selected].value == "done" {
+            break;
+        }
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let after_insp = app.snapshot().get(&item.id).unwrap();
+    assert!(app.snapshot().is_live(after_insp));
+    assert_eq!(after_insp.start.as_deref(), Some("2026-06-17"));
+
+    // 3. Inspector Status -> `archived` (State::Dropped) permanently closes the repeating series!
+    app.handle_key(key(KeyCode::Enter)); // Status dropdown
+    assert_eq!(app.focus(), Focus::InspectorDropdown);
+    for _ in 0..10 {
+        let dd = app.inspector_state().dropdown.as_ref().unwrap();
+        if dd.options[dd.selected].value == "archived" {
+            break;
+        }
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let after_drop = app.snapshot().get(&item.id).unwrap();
+    assert!(
+        !app.snapshot().is_live(after_drop),
+        "selecting archived (State::Dropped) on a repeating task must permanently close the series"
+    );
+}
+
+#[test]
+fn kb_navigation_with_200_linked_tasks_stays_fast_per_keypress() {
+    let tmp = TempDir::new().unwrap();
+    let mut bridge = Bridge::create(tmp.path(), Some("tester".into())).unwrap();
+
+    for i in 0..20 {
+        bridge
+            .vault_mut()
+            .create_note(
+                &format!("note-{i:02}.md"),
+                Some("bench"),
+                Some(DocStatus::Active),
+                None,
+                None,
+                &[],
+                &[],
+                Some(&format!("Benchmark note {i} body content.")),
+            )
+            .unwrap();
+    }
+    for t in 0..200 {
+        let target = format!("bench/note-{:02}.md", t % 20);
+        bridge
+            .notebook()
+            .add(AddParams {
+                title: format!("Linked task {t}"),
+                kb_ref: Some(target),
+                ..AddParams::default()
+            })
+            .unwrap();
+    }
+
+    let mut app = App::new(bridge).unwrap();
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.workspace(), Workspace::Kb);
+    assert_eq!(app.focus(), Focus::KbEntries);
+    let _ = render_to_string(&mut app, 140, 40);
+
+    let start = Instant::now();
+    for _ in 0..15 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    for _ in 0..15 {
+        app.handle_key(key(KeyCode::Up));
+    }
+    let elapsed = start.elapsed();
+    let per_key_ms = elapsed.as_secs_f64() * 1000.0 / 30.0;
+    assert!(
+        per_key_ms < 15.0,
+        "KB arrow navigation with 200 linked tasks took {per_key_ms:.2}ms/key ({elapsed:?} total)"
+    );
 }

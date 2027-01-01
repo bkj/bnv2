@@ -405,7 +405,9 @@ pub enum InputMode {
     Search,
     Command,
     Confirm(ConfirmAction),
-    Help,
+    Help {
+        scroll: u16,
+    },
     Doctor {
         lines: Vec<String>,
         scroll: u16,
@@ -1056,8 +1058,16 @@ impl InspectorDraft {
 pub struct InspectorState {
     pub visible: bool,
     pub scroll: u16,
+    /// When true, the next render pass auto-scrolls `scroll` to keep `field_idx` visible.
+    pub follow_field: bool,
     /// Selected field index in `TaskField::ALL` or `KbMetaField::{DOC,SOURCE}_FIELDS`.
     pub field_idx: usize,
+    /// Locked Plane 1 item ID while actively editing in Inspector or TreeCellEdit.
+    pub editing_target_id: Option<String>,
+    /// Locked Plane 2 KB entry path while actively editing KB metadata in Inspector.
+    pub editing_kb_path: Option<String>,
+    /// Screen rect of the actively edited field row (for anchoring Tab-completion popups).
+    pub active_field_rect: Option<Rect>,
     /// Inline text draft while in `Focus::InspectorFieldEdit`.
     pub editor: CaptureState,
     /// Active dropdown picker while in `Focus::InspectorDropdown`.
@@ -1532,6 +1542,8 @@ pub struct KbState {
     pub scope_rows: Vec<ScopeRow>,
     pub scope_idx: usize,
     pub scope_scroll: usize,
+    /// True after mouse-wheel scrolling over Scopes so render does not snap back to `scope_idx`.
+    pub scope_scroll_manual: bool,
     /// Scopes summary from Vault.
     pub scopes: Vec<ScopeSummary>,
     /// Entries matching current lens/scope.

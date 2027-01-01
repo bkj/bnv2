@@ -10,6 +10,8 @@ pub mod kb;
 pub mod now;
 pub mod tree;
 
+use std::collections::VecDeque;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -71,6 +73,105 @@ pub(crate) fn pane_title(label: impl Into<String>, focused: bool, theme: &Theme)
         theme.muted()
     };
     Line::from(Span::styled(format!(" {} ", label.into()), style))
+}
+
+/// Compute exact rendered row count for `lines` wrapped with Ratatui `Wrap { trim: false }`
+/// at `max_width` columns (mirrors Ratatui's `WordWrapper` so scroll clamping never overshoots).
+pub(crate) fn wrapped_line_count(lines: &[Line<'_>], max_width: u16) -> usize {
+    if max_width == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut pending_ws: VecDeque<u16> = VecDeque::new();
+
+    for line in lines {
+        let mut line_non_empty = false;
+        let mut line_width: u16 = 0;
+        let mut word_non_empty = false;
+        let mut word_width: u16 = 0;
+        let mut ws_width: u16 = 0;
+        let mut non_ws_prev = false;
+        let mut emitted: usize = 0;
+        pending_ws.clear();
+
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                let is_ws = ch.is_whitespace() && ch != '\u{00a0}';
+                let sym_w = ch.width().unwrap_or(0) as u16;
+                if sym_w > max_width {
+                    continue;
+                }
+
+                let word_found = non_ws_prev && is_ws;
+                let untrimmed_overflow =
+                    !line_non_empty && word_width + ws_width + sym_w > max_width;
+
+                if word_found || untrimmed_overflow {
+                    if !pending_ws.is_empty() {
+                        line_non_empty = true;
+                        line_width = line_width.saturating_add(ws_width);
+                        pending_ws.clear();
+                        ws_width = 0;
+                    }
+                    if word_non_empty {
+                        line_non_empty = true;
+                        line_width = line_width.saturating_add(word_width);
+                        word_non_empty = false;
+                        word_width = 0;
+                    }
+                }
+
+                let line_full = line_width >= max_width;
+                let pending_word_overflow =
+                    sym_w > 0 && line_width + ws_width + word_width >= max_width;
+
+                if line_full || pending_word_overflow {
+                    let mut rem = max_width.saturating_sub(line_width);
+                    emitted += 1;
+                    line_non_empty = false;
+                    line_width = 0;
+
+                    while let Some(&w) = pending_ws.front() {
+                        if w > rem {
+                            break;
+                        }
+                        ws_width = ws_width.saturating_sub(w);
+                        rem = rem.saturating_sub(w);
+                        pending_ws.pop_front();
+                    }
+
+                    if is_ws && pending_ws.is_empty() {
+                        continue;
+                    }
+                }
+
+                if is_ws {
+                    ws_width = ws_width.saturating_add(sym_w);
+                    pending_ws.push_back(sym_w);
+                } else {
+                    word_width = word_width.saturating_add(sym_w);
+                    word_non_empty = true;
+                }
+                non_ws_prev = !is_ws;
+            }
+        }
+
+        if !line_non_empty && !word_non_empty && !pending_ws.is_empty() {
+            emitted += 1;
+        }
+        if !pending_ws.is_empty() || word_non_empty {
+            line_non_empty = true;
+        }
+        if line_non_empty {
+            emitted += 1;
+        }
+        if emitted == 0 {
+            emitted = 1;
+        }
+        total += emitted;
+    }
+
+    total
 }
 
 /// Render a thin vertical scrollbar on the right border when content overflows viewport.

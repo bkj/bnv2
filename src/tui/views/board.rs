@@ -1,7 +1,5 @@
 //! View 4 — 4-Column Kanban Board (`To do`, `In progress`, `Waiting`, `Done`, + `Dropped` when `a` toggled).
 
-use std::collections::HashSet;
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -9,80 +7,42 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use crate::tasks::config::Role;
 use crate::tasks::model::{Item, Priority, State};
 use crate::tasks::snapshot::{Bucket, Snapshot};
 use crate::tui::state::{Focus, HitTarget, InspectorState, LayoutRegions, LayoutTier, TasksState};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
-    is_within_zoom, item_matches_search, item_when_label, mark_style, pane_block, pane_title,
-    render_scrollbar, truncate_width,
+    item_matches_search, item_when_label, mark_style, pane_block, pane_title, render_scrollbar,
+    truncate_width,
 };
 
-/// Build filtered board columns from `Snapshot::board_for`.
+/// Build filtered board columns from `Snapshot::board_for_all`.
 ///
-/// - Filters out `dropped` unless `tasks.show_closed` is enabled.
-/// - For `done` (and `dropped`), limits to recent 14 days unless `tasks.show_closed` is true.
+/// - Delegates directly to `Snapshot::board_for_all` so closed columns match CLI sorting.
+/// - Filters out `dropped` columns unless `tasks.show_closed` is enabled.
 /// - Applies `tasks.focus_only` and `tasks.search_query`.
 pub fn board_columns<'a>(snap: &'a Snapshot, tasks: &TasksState) -> Vec<(String, Vec<&'a Item>)> {
     let default_spec = snap.config().type_or_fallback(&snap.config().default_type);
-    let mut cols = snap.board_for(tasks.zoom_root.as_deref(), None);
+    let mut cols = snap.board_for_all(tasks.zoom_root.as_deref(), None, tasks.show_closed);
 
-    // When `show_closed` is enabled, include older closed items (>14d) that `board_for` omitted.
-    if tasks.show_closed {
-        let mut seen: HashSet<&str> = HashSet::new();
-        for (_, items) in &cols {
-            for item in items {
-                seen.insert(item.id.as_str());
-            }
-        }
-        let zoom_root = tasks.zoom_root.as_deref();
-        for item in snap.items() {
-            if seen.contains(item.id.as_str()) || snap.is_buried(&item.id) {
-                continue;
-            }
-            if !is_within_zoom(snap, item, zoom_root) {
-                continue;
-            }
-            let st = snap.state(item);
-            if !st.is_closed() {
-                continue;
-            }
-            let kind = snap.effective_type(item);
-            let eff_status = snap.status(item);
-            if kind.role == Role::Group && !item.focus && eff_status == kind.default_status() {
-                continue;
-            }
-            if let Some((_, list)) = cols.iter_mut().find(|(name, _)| *name == eff_status) {
-                list.push(item);
-                seen.insert(item.id.as_str());
-            } else if let Some(mapped) = default_spec.status_for(st) {
-                if let Some((_, list)) = cols.iter_mut().find(|(name, _)| name == mapped) {
-                    list.push(item);
-                    seen.insert(item.id.as_str());
-                }
-            }
-        }
-    } else {
+    if !tasks.show_closed {
         // Hide `dropped` columns unless `show_closed` is toggled on.
         cols.retain(|(name, _)| default_spec.state(name) != State::Dropped);
     }
 
     let has_search = !tasks.search_query.trim().is_empty();
-    for (col_name, items) in &mut cols {
-        let is_done_col = default_spec.state(col_name) == State::Done;
-        items.retain(|item| {
-            if !tasks.show_closed && is_done_col && !snap.is_recent(item, 14) {
-                return false;
-            }
-            if tasks.focus_only && snap.bucket(item) != Some(Bucket::Focus) && !item.focus {
-                return false;
-            }
-            if has_search && !item_matches_search(item, &tasks.search_query) {
-                return false;
-            }
-            true
-        });
+    if tasks.focus_only || has_search {
+        for (_, items) in &mut cols {
+            items.retain(|item| {
+                if tasks.focus_only && snap.bucket(item) != Some(Bucket::Focus) && !item.focus {
+                    return false;
+                }
+                if has_search && !item_matches_search(item, &tasks.search_query) {
+                    return false;
+                }
+                true
+            });
+        }
     }
 
     cols

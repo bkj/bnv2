@@ -44,11 +44,15 @@ pub enum EditorAction {
 pub struct MarkdownEditor {
     pub target_path: String,
     pub target_title: String,
+    /// Snapshot of the body when opened or last saved (for optimistic conflict checks).
+    pub base_body: String,
     pub lines: Vec<String>,
     pub row: usize,
     pub col: usize,
     pub scroll: usize,
     pub hscroll: usize,
+    /// When true, `render` scrolls the viewport to keep the cursor visible.
+    pub follow_cursor: bool,
     pub dirty: bool,
     pub autocomplete_active: bool,
     pub autocomplete_query: String,
@@ -57,6 +61,8 @@ pub struct MarkdownEditor {
     pub suggestion_idx: usize,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
     redo_stack: Vec<(Vec<String>, usize, usize)>,
+    /// Tracks `(row, end_col)` of the previous word-char insert for word-level undo coalescing.
+    last_insert_word: Option<(usize, usize)>,
 }
 
 impl MarkdownEditor {
@@ -79,11 +85,13 @@ impl MarkdownEditor {
         Self {
             target_path: target_path.into(),
             target_title: target_title.into(),
+            base_body: content.to_string(),
             lines,
             row: 0,
             col: 0,
             scroll: 0,
             hscroll: 0,
+            follow_cursor: true,
             dirty: false,
             autocomplete_active: false,
             autocomplete_query: String::new(),
@@ -92,6 +100,7 @@ impl MarkdownEditor {
             suggestion_idx: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_insert_word: None,
         }
     }
 
@@ -157,10 +166,22 @@ impl MarkdownEditor {
             return;
         }
         self.clamp_cursor();
-        self.push_undo();
+        let word_ch = is_word_char(ch);
+        let coalesce = word_ch
+            && !self.undo_stack.is_empty()
+            && self.last_insert_word == Some((self.row, self.col));
+        if !coalesce {
+            self.push_undo();
+        }
         let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].insert(byte_idx, ch);
         self.col += 1;
+        self.last_insert_word = if word_ch {
+            Some((self.row, self.col))
+        } else {
+            None
+        };
+        self.follow_cursor = true;
         self.dirty = true;
     }
 
@@ -170,6 +191,7 @@ impl MarkdownEditor {
         }
         self.clamp_cursor();
         self.push_undo();
+        self.last_insert_word = None;
 
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
@@ -194,6 +216,7 @@ impl MarkdownEditor {
             self.col = char_len(last_part);
         }
 
+        self.follow_cursor = true;
         self.dirty = true;
     }
 
@@ -210,6 +233,7 @@ impl MarkdownEditor {
     pub fn newline(&mut self) {
         self.clamp_cursor();
         self.push_undo();
+        self.last_insert_word = None;
 
         let line = self.lines[self.row].clone();
         let byte_col = char_to_byte_idx(&line, self.col);
@@ -243,17 +267,20 @@ impl MarkdownEditor {
             self.col = new_col;
         }
 
+        self.follow_cursor = true;
         self.dirty = true;
     }
 
     pub fn backspace(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
         if self.col > 0 {
             self.push_undo();
             let start_byte = char_to_byte_idx(&self.lines[self.row], self.col - 1);
             let end_byte = char_to_byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].drain(start_byte..end_byte);
             self.col -= 1;
+            self.follow_cursor = true;
             self.dirty = true;
         } else if self.row > 0 {
             self.push_undo();
@@ -262,29 +289,34 @@ impl MarkdownEditor {
             let prev_chars = char_len(&self.lines[self.row]);
             self.lines[self.row].push_str(&current);
             self.col = prev_chars;
+            self.follow_cursor = true;
             self.dirty = true;
         }
     }
 
     pub fn delete_forward(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
         let line_chars = char_len(&self.lines[self.row]);
         if self.col < line_chars {
             self.push_undo();
             let start_byte = char_to_byte_idx(&self.lines[self.row], self.col);
             let end_byte = char_to_byte_idx(&self.lines[self.row], self.col + 1);
             self.lines[self.row].drain(start_byte..end_byte);
+            self.follow_cursor = true;
             self.dirty = true;
         } else if self.row + 1 < self.lines.len() {
             self.push_undo();
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
+            self.follow_cursor = true;
             self.dirty = true;
         }
     }
 
     pub fn delete_word_back(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
         if self.col == 0 {
             if self.row > 0 {
                 self.backspace();
@@ -301,27 +333,32 @@ impl MarkdownEditor {
         let end_byte = char_to_byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].drain(start_byte..end_byte);
         self.col = new_col;
+        self.follow_cursor = true;
         self.dirty = true;
     }
 
     pub fn kill_to_end(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
         let line_chars = char_len(&self.lines[self.row]);
         if self.col < line_chars {
             self.push_undo();
             let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].truncate(byte_idx);
+            self.follow_cursor = true;
             self.dirty = true;
         } else if self.row + 1 < self.lines.len() {
             self.push_undo();
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
+            self.follow_cursor = true;
             self.dirty = true;
         }
     }
 
     pub fn kill_to_start(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
         if self.col == 0 {
             return;
         }
@@ -329,6 +366,7 @@ impl MarkdownEditor {
         let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].drain(..byte_idx);
         self.col = 0;
+        self.follow_cursor = true;
         self.dirty = true;
     }
 
@@ -336,6 +374,7 @@ impl MarkdownEditor {
         let Some((lines, row, col)) = self.undo_stack.pop() else {
             return false;
         };
+        self.last_insert_word = None;
         if self.redo_stack.len() >= MAX_UNDO {
             self.redo_stack.remove(0);
         }
@@ -347,6 +386,7 @@ impl MarkdownEditor {
         self.row = row;
         self.col = col;
         self.clamp_cursor();
+        self.follow_cursor = true;
         self.dirty = true;
         true
     }
@@ -355,6 +395,7 @@ impl MarkdownEditor {
         let Some((lines, row, col)) = self.redo_stack.pop() else {
             return false;
         };
+        self.last_insert_word = None;
         if self.undo_stack.len() >= MAX_UNDO {
             self.undo_stack.remove(0);
         }
@@ -366,6 +407,7 @@ impl MarkdownEditor {
         self.row = row;
         self.col = col;
         self.clamp_cursor();
+        self.follow_cursor = true;
         self.dirty = true;
         true
     }
@@ -376,6 +418,8 @@ impl MarkdownEditor {
 
     pub fn move_left(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         if self.col > 0 {
             self.col -= 1;
         } else if self.row > 0 {
@@ -386,6 +430,8 @@ impl MarkdownEditor {
 
     pub fn move_right(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         let line_chars = char_len(&self.lines[self.row]);
         if self.col < line_chars {
             self.col += 1;
@@ -397,6 +443,8 @@ impl MarkdownEditor {
 
     pub fn move_up(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         if self.row > 0 {
             self.row -= 1;
             self.col = self.col.min(char_len(&self.lines[self.row]));
@@ -405,6 +453,8 @@ impl MarkdownEditor {
 
     pub fn move_down(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = self.col.min(char_len(&self.lines[self.row]));
@@ -413,6 +463,8 @@ impl MarkdownEditor {
 
     pub fn move_word_left(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         if self.col == 0 {
             if self.row > 0 {
                 self.row -= 1;
@@ -426,6 +478,8 @@ impl MarkdownEditor {
 
     pub fn move_word_right(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         let chars: Vec<char> = self.lines[self.row].chars().collect();
         if self.col >= chars.len() {
             if self.row + 1 < self.lines.len() {
@@ -439,16 +493,22 @@ impl MarkdownEditor {
 
     pub fn move_home(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         self.col = 0;
     }
 
     pub fn move_end(&mut self) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         self.col = char_len(&self.lines[self.row]);
     }
 
     pub fn page_up(&mut self, rows: usize) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         let step = rows.max(1);
         self.row = self.row.saturating_sub(step);
         self.scroll = self.scroll.saturating_sub(step);
@@ -457,6 +517,8 @@ impl MarkdownEditor {
 
     pub fn page_down(&mut self, rows: usize) {
         self.clamp_cursor();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
         let step = rows.max(1);
         let max_row = self.lines.len().saturating_sub(1);
         self.row = (self.row + step).min(max_row);
@@ -582,6 +644,8 @@ impl MarkdownEditor {
         let cand = self.suggestions[idx].clone();
 
         self.push_undo();
+        self.last_insert_word = None;
+        self.follow_cursor = true;
 
         let start_col = self.autocomplete_start_col.min(self.col);
         let start_byte = char_to_byte_idx(&self.lines[self.row], start_col);
@@ -814,7 +878,15 @@ impl MarkdownEditor {
             .saturating_sub(gutter_w + scrollbar_w)
             .max(1);
 
-        self.ensure_cursor_visible(body_h, text_w);
+        if self.follow_cursor {
+            self.ensure_cursor_visible(body_h, text_w);
+            self.follow_cursor = false;
+        } else {
+            let max_scroll = self.lines.len().saturating_sub(body_h.max(1));
+            if self.scroll > max_scroll {
+                self.scroll = max_scroll;
+            }
+        }
 
         // Precompute fenced code block states from line 0 through the visible window.
         let visible_end = (self.scroll + body_h).min(self.lines.len());
@@ -2066,5 +2138,44 @@ Line 24
         term_micro
             .draw(|f| ed.render(f, Rect::new(0, 0, 0, 0), false, &dark))
             .unwrap();
+    }
+
+    #[test]
+    fn word_level_undo_coalescing_and_single_undo_paste_and_wheel_scroll() {
+        let mut ed = MarkdownEditor::open("notes/coalesce.md", "Coalesce", "");
+        for ch in "hello".chars() {
+            ed.insert_char(ch);
+        }
+        ed.insert_char(' ');
+        for ch in "world".chars() {
+            ed.insert_char(ch);
+        }
+        assert_eq!(ed.lines[0], "hello world");
+
+        // 1 undo reverts the entire word "world"
+        assert!(ed.undo());
+        assert_eq!(ed.lines[0], "hello ");
+        // Next undo reverts the space
+        assert!(ed.undo());
+        assert_eq!(ed.lines[0], "hello");
+        // Next undo reverts the entire word "hello"
+        assert!(ed.undo());
+        assert_eq!(ed.lines[0], "");
+
+        // Literal multi-line paste with bullets pushes ONE undo step and never doubles bullets
+        ed.insert_str("line 1\n- line 2\n- line 3");
+        assert_eq!(ed.lines, vec!["line 1", "- line 2", "- line 3"]);
+        assert!(ed.undo());
+        assert_eq!(ed.lines, vec![""]);
+
+        // Wheel scrolling sets follow_cursor = false and render() must NOT snap scroll back
+        let big = (0..40).map(|i| format!("Row {i}")).collect::<Vec<_>>().join("\n");
+        let mut long_ed = MarkdownEditor::open("notes/long.md", "Long", &big);
+        long_ed.scroll = 15;
+        long_ed.follow_cursor = false;
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let dark = Theme::dark();
+        term.draw(|f| long_ed.render(f, f.area(), true, &dark)).unwrap();
+        assert_eq!(long_ed.scroll, 15, "render must preserve manual wheel scroll");
     }
 }

@@ -22,11 +22,12 @@ use similar::TextDiff;
 use crate::bridge::{Bridge, KbTarget};
 use crate::error::{BnError, Result};
 use crate::kb::fetch::UreqClient;
+use crate::kb::index::KbIndex;
 use crate::kb::model::{
     DocStatus, KbEntry, PLAIN_NOTE_MARK, ReadingStatus, Source, SourceKind, normalize_topic,
     topic_matches_scope,
 };
-use crate::kb::vault::{DocMetaPatch, KbFilter, OpenTarget, SourceMetaPatch, Vault};
+use crate::kb::vault::{DocMetaPatch, KbFilter, OpenTarget, SourceMetaPatch, Vault, VaultLookup};
 use crate::tasks::capture;
 use crate::tasks::dates;
 use crate::tasks::history::Commit;
@@ -36,7 +37,7 @@ use crate::tasks::model::{
 };
 use crate::tasks::notebook::{AddParams, PatchField, UpdatePatch};
 use crate::tasks::repeat;
-use crate::tasks::snapshot::{ItemView, Snapshot};
+use crate::tasks::snapshot::{Bucket, ItemView, Snapshot};
 use crate::tui::editor::{EditorAction, LinkCandidate, MarkdownEditor};
 use crate::tui::help;
 use crate::tui::sound::{SoundEngine, SoundKind};
@@ -60,11 +61,26 @@ pub enum ExternalEditorRequest {
         item_title: String,
         initial_content: String,
     },
-    /// Edit a Plane 2 KB Markdown document or source notes directly on disk.
+    /// Edit a Plane 2 KB Markdown document or source notes safely via a temporary copy.
     KbMarkdown {
         kb_rel_path: String,
         abs_path: PathBuf,
+        original_raw: String,
     },
+}
+
+/// Result produced by the outer terminal runner (`mod.rs`) after `$EDITOR` exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalEditorResult {
+    /// Editor exited with non-zero status (user aborted).
+    Cancelled,
+    /// Editor exited 0 and produced updated text (with optional preserved temp path for recovery).
+    Edited {
+        content: String,
+        temp_path: Option<PathBuf>,
+    },
+    /// Failed to create temp file or spawn the editor process.
+    Failed(String),
 }
 
 /// Complete Two-Plane TUI state machine.
@@ -73,6 +89,11 @@ pub struct App {
     snap: Snapshot,
     template_names: Vec<String>,
     last_cache_version: u64,
+    last_kb_generation: u64,
+    kb_all_entries: Vec<KbEntry>,
+    kb_entry_by_path: HashMap<String, usize>,
+    kb_lookup_cache: Option<VaultLookup>,
+    kb_search_index: Option<KbIndex>,
 
     workspace: Workspace,
     tasks: TasksState,
@@ -110,6 +131,7 @@ pub struct App {
     pending_sound: Option<SoundKind>,
 
     should_quit: bool,
+    pending_quit_after_discard: bool,
     pending_editor: Option<ExternalEditorRequest>,
     pending_open: Option<OpenTarget>,
 
@@ -128,6 +150,7 @@ impl App {
         let snap = bridge.notebook().snapshot()?;
         let template_names = bridge.notebook().template_names().unwrap_or_default();
         let last_cache_version = bridge.notebook().cache_version().unwrap_or(0);
+        let kb_search_index = KbIndex::open(&bridge.vault().db_path()).ok();
         let (bg_tx, bg_rx) = mpsc::channel();
 
         let mut inspector = InspectorState {
@@ -144,6 +167,11 @@ impl App {
             snap,
             template_names,
             last_cache_version,
+            last_kb_generation: 0,
+            kb_all_entries: Vec::new(),
+            kb_entry_by_path: HashMap::new(),
+            kb_lookup_cache: None,
+            kb_search_index,
             workspace: Workspace::Tasks,
             tasks,
             kb: KbState::new(),
@@ -173,6 +201,7 @@ impl App {
             sound: SoundEngine::silent(),
             pending_sound: None,
             should_quit: false,
+            pending_quit_after_discard: false,
             pending_editor: None,
             pending_open: None,
             bg_tx,
@@ -320,124 +349,225 @@ impl App {
     pub fn finish_external_editor(
         &mut self,
         req: ExternalEditorRequest,
-        content_after: Option<String>,
+        outcome: ExternalEditorResult,
     ) {
         match req {
             ExternalEditorRequest::TaskDescription {
                 item_id,
                 item_title,
                 initial_content,
-            } => {
-                let Some(edited) = content_after else {
+            } => match outcome {
+                ExternalEditorResult::Cancelled => {
                     self.set_toast("Editor cancelled", ToastLevel::Info);
-                    return;
-                };
-                if edited == initial_content {
-                    self.set_toast("Description unchanged", ToastLevel::Info);
-                    return;
                 }
-                match self.bridge.notebook().replace_text(
-                    &item_id,
-                    &initial_content,
-                    &edited,
-                    false,
-                ) {
-                    Ok(_) => {
-                        let _ = self.refresh_tasks();
-                        let _ = self.refresh_kb();
-                        self.set_toast(
-                            format!("Updated description on “{item_title}”"),
-                            ToastLevel::Ok,
-                        );
+                ExternalEditorResult::Failed(msg) => {
+                    self.set_toast(msg, ToastLevel::Error);
+                }
+                ExternalEditorResult::Edited { content, temp_path } => {
+                    if content == initial_content {
+                        if let Some(p) = temp_path {
+                            let _ = fs::remove_file(p);
+                        }
+                        self.set_toast("Description unchanged", ToastLevel::Info);
+                        return;
                     }
-                    Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
+                    match self.bridge.notebook().replace_text(
+                        &item_id,
+                        &initial_content,
+                        &content,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            if let Some(p) = temp_path {
+                                let _ = fs::remove_file(p);
+                            }
+                            if let Err(e) = self.refresh_all() {
+                                self.set_toast(
+                                    format!("Saved description, but refresh failed: {e}"),
+                                    ToastLevel::Error,
+                                );
+                                return;
+                            }
+                            self.set_toast(
+                                format!("Updated description on “{item_title}”"),
+                                ToastLevel::Ok,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = match temp_path {
+                                Some(p) => {
+                                    format!("Save failed: {e} — draft kept at {}", p.display())
+                                }
+                                None => format!("Save failed: {e}"),
+                            };
+                            self.set_toast(msg, ToastLevel::Error);
+                        }
+                    }
                 }
-            }
+            },
             ExternalEditorRequest::KbMarkdown {
                 kb_rel_path,
-                abs_path,
-            } => {
-                if let Some(ref text) = content_after {
-                    let disk_now = fs::read_to_string(&abs_path).ok();
-                    if disk_now.as_deref() != Some(text.as_str()) {
-                        if let Some(parent) = abs_path.parent() {
-                            let _ = fs::create_dir_all(parent);
+                original_raw,
+                ..
+            } => match outcome {
+                ExternalEditorResult::Cancelled => {
+                    self.set_toast("Editor cancelled", ToastLevel::Info);
+                }
+                ExternalEditorResult::Failed(msg) => {
+                    self.set_toast(msg, ToastLevel::Error);
+                }
+                ExternalEditorResult::Edited { content, temp_path } => {
+                    if content == original_raw {
+                        if let Some(p) = temp_path {
+                            let _ = fs::remove_file(p);
                         }
-                        if let Err(e) = fs::write(&abs_path, text.as_bytes()) {
-                            self.set_toast(
-                                format!("Could not write {kb_rel_path}: {e}"),
-                                ToastLevel::Error,
-                            );
-                            return;
+                        self.set_toast("Unchanged", ToastLevel::Info);
+                        return;
+                    }
+                    match self.bridge.vault_mut().replace_entry_file_checked(
+                        &kb_rel_path,
+                        Some(&original_raw),
+                        &content,
+                    ) {
+                        Ok(_) => {
+                            if let Some(p) = temp_path {
+                                let _ = fs::remove_file(p);
+                            }
+                            if let Err(e) = self.bridge.vault_mut().sync_index() {
+                                self.set_toast(
+                                    format!("Saved {kb_rel_path}, but index sync failed: {e}"),
+                                    ToastLevel::Error,
+                                );
+                                return;
+                            }
+                            if let Err(e) = self.refresh_all() {
+                                self.set_toast(
+                                    format!("Saved {kb_rel_path}, but refresh failed: {e}"),
+                                    ToastLevel::Error,
+                                );
+                                return;
+                            }
+                            self.set_toast(format!("Saved {kb_rel_path}"), ToastLevel::Ok);
+                        }
+                        Err(e) => {
+                            // Preserve temp file on parse / conflict / commit error so the user
+                            // never loses edits!
+                            let msg = match temp_path {
+                                Some(p) => {
+                                    format!("Save failed: {e} — draft kept at {}", p.display())
+                                }
+                                None => format!("Save failed: {e}"),
+                            };
+                            self.set_toast(msg, ToastLevel::Error);
                         }
                     }
                 }
-                self.settle_repo_changes();
-                let _ = self.bridge.vault_mut().sync_index();
-                let _ = self.refresh_all();
-                if content_after.is_some() {
-                    self.set_toast(format!("Saved {kb_rel_path}"), ToastLevel::Ok);
-                } else {
-                    self.set_toast("Editor closed", ToastLevel::Info);
+            },
+        }
+    }
+
+    /// Process a single completed background worker event safely without clobbering active edits.
+    pub fn handle_bg_event(&mut self, ev: BgEvent) {
+        match ev {
+            BgEvent::SourceFetchFinished { input, result } => {
+                self.bg_job = None;
+                match result {
+                    Ok(outcome) => {
+                        let user_idle = !self.focus.is_any_task_edit()
+                            && !self.focus.is_inspector()
+                            && self.editor.is_none()
+                            && self.task_editor.is_none()
+                            && self.input_mode == InputMode::Normal;
+                        if user_idle {
+                            self.kb.selected_path = Some(outcome.source.path.clone());
+                        }
+                        let _ = self.refresh_all();
+                        if let Some(warn) = outcome.warning {
+                            self.set_toast(
+                                format!("Added “{}” ({warn})", outcome.source.title),
+                                ToastLevel::Warn,
+                            );
+                        } else if outcome.deduplicated {
+                            self.set_toast(
+                                format!("Merged into existing “{}”", outcome.source.title),
+                                ToastLevel::Info,
+                            );
+                        } else {
+                            self.set_toast(
+                                format!("Added “{}”", outcome.source.title),
+                                ToastLevel::Ok,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.set_toast(
+                            format!("Source fetch failed ({input}): {e}"),
+                            ToastLevel::Error,
+                        );
+                    }
                 }
+            }
+            BgEvent::IndexRebuilt {
+                count,
+                re_extracted,
+            } => {
+                self.bg_job = None;
+                self.kb_search_index = KbIndex::open(&self.bridge.vault().db_path()).ok();
+                let _ = self.refresh_all();
+                let msg = if re_extracted {
+                    format!("Re-extracted & indexed {count} KB entries")
+                } else {
+                    format!("Indexed {count} KB entries")
+                };
+                self.set_toast(msg, ToastLevel::Ok);
+            }
+        }
+    }
+
+    /// Poll external disk/SQLite changes and midnight date rollovers when no edit is active.
+    pub fn poll_external_changes(&mut self) {
+        let safe_to_poll = self.input_mode == InputMode::Normal
+            && !self.focus.is_any_task_edit()
+            && !self.focus.is_inspector()
+            && self.editor.is_none()
+            && self.task_editor.is_none()
+            && self.bg_job.is_none();
+        if !safe_to_poll {
+            return;
+        }
+
+        self.last_sync_poll = Instant::now();
+        let mut reloaded_tasks = false;
+        let date_rolled_over = self.bridge.notebook().now().date_naive() != self.snap.today();
+        let cache_changed = self
+            .bridge
+            .notebook()
+            .cache_version()
+            .is_ok_and(|ver| ver != self.last_cache_version);
+        if date_rolled_over || cache_changed {
+            let _ = self.refresh_tasks();
+            reloaded_tasks = true;
+        }
+
+        if let Ok(kb_gen) = self.bridge.vault_mut().index_generation() {
+            if kb_gen != self.last_kb_generation {
+                self.last_kb_generation = kb_gen;
+                let _ = self.refresh_kb();
+            } else if reloaded_tasks {
+                self.refilter_kb_from_cache();
             }
         }
     }
 
     /// Periodic 80ms tick: animates background spinner, drains completed `BgEvent`s,
-    /// expires stale toasts, and polls external disk edits every ~500ms.
+    /// expires stale toasts, and polls external disk edits & date rollovers every ~500ms.
     pub fn tick(&mut self) {
         if self.bg_job.is_some() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
         }
 
         while let Ok(ev) = self.bg_rx.try_recv() {
-            match ev {
-                BgEvent::SourceFetchFinished { input, result } => {
-                    self.bg_job = None;
-                    match result {
-                        Ok(outcome) => {
-                            self.kb.selected_path = Some(outcome.source.path.clone());
-                            let _ = self.refresh_all();
-                            if let Some(warn) = outcome.warning {
-                                self.set_toast(
-                                    format!("Added “{}” ({warn})", outcome.source.title),
-                                    ToastLevel::Warn,
-                                );
-                            } else if outcome.deduplicated {
-                                self.set_toast(
-                                    format!("Merged into existing “{}”", outcome.source.title),
-                                    ToastLevel::Info,
-                                );
-                            } else {
-                                self.set_toast(
-                                    format!("Added “{}”", outcome.source.title),
-                                    ToastLevel::Ok,
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            self.set_toast(
-                                format!("Source fetch failed ({input}): {e}"),
-                                ToastLevel::Error,
-                            );
-                        }
-                    }
-                }
-                BgEvent::IndexRebuilt {
-                    count,
-                    re_extracted,
-                } => {
-                    self.bg_job = None;
-                    let _ = self.refresh_all();
-                    let msg = if re_extracted {
-                        format!("Re-extracted & indexed {count} KB entries")
-                    } else {
-                        format!("Indexed {count} KB entries")
-                    };
-                    self.set_toast(msg, ToastLevel::Ok);
-                }
-            }
+            self.handle_bg_event(ev);
         }
 
         if let Some(ref t) = self.toast {
@@ -446,26 +576,8 @@ impl App {
             }
         }
 
-        if self.input_mode == InputMode::Normal
-            && !self.focus.is_inspector_edit()
-            && self.focus != Focus::KbEditor
-            && self.bg_job.is_none()
-            && self.last_sync_poll.elapsed() >= Duration::from_millis(500)
-        {
-            self.last_sync_poll = Instant::now();
-            let mut reloaded = false;
-            if let Ok(ver) = self.bridge.notebook().cache_version() {
-                if ver != self.last_cache_version {
-                    self.last_cache_version = ver;
-                    let _ = self.refresh_tasks();
-                    reloaded = true;
-                }
-            }
-            if let Ok(changed) = self.bridge.vault_mut().sync_index() {
-                if changed > 0 || reloaded {
-                    let _ = self.refresh_kb();
-                }
-            }
+        if self.last_sync_poll.elapsed() >= Duration::from_millis(500) {
+            self.poll_external_changes();
         }
     }
 
@@ -531,10 +643,10 @@ impl App {
                 }
             }
             TasksView::Calendar => {
-                self.sync_calendar_selected_id();
+                self.sync_calendar_selected_id_preserving();
             }
             TasksView::Board => {
-                self.sync_board_selected_id();
+                self.sync_board_selected_id_preserving();
             }
             TasksView::History => {}
         }
@@ -545,12 +657,25 @@ impl App {
             views::calendar::day_entries_for(&self.snap, &self.tasks, self.tasks.cal_date);
         if entries.is_empty() {
             self.tasks.cal_agenda_idx = 0;
-        } else if self.tasks.cal_agenda_idx >= entries.len() {
-            self.tasks.cal_agenda_idx = entries.len() - 1;
+            self.tasks.selected_id = None;
+        } else {
+            if self.tasks.cal_agenda_idx >= entries.len() {
+                self.tasks.cal_agenda_idx = entries.len() - 1;
+            }
+            self.tasks.selected_id = entries.get(self.tasks.cal_agenda_idx).map(|e| e.id.clone());
         }
-        if let Some(entry) = entries.get(self.tasks.cal_agenda_idx) {
-            self.tasks.selected_id = Some(entry.id.clone());
+    }
+
+    fn sync_calendar_selected_id_preserving(&mut self) {
+        let entries =
+            views::calendar::day_entries_for(&self.snap, &self.tasks, self.tasks.cal_date);
+        if let Some(ref target_id) = self.tasks.selected_id {
+            if let Some(pos) = entries.iter().position(|e| &e.id == target_id) {
+                self.tasks.cal_agenda_idx = pos;
+                return;
+            }
         }
+        self.sync_calendar_selected_id();
     }
 
     fn sync_board_selected_id(&mut self) {
@@ -558,6 +683,7 @@ impl App {
         if cols.is_empty() {
             self.tasks.board_col = 0;
             self.tasks.board_row = 0;
+            self.tasks.selected_id = None;
             return;
         }
         if self.tasks.board_col >= cols.len() {
@@ -566,26 +692,81 @@ impl App {
         let col_len = cols[self.tasks.board_col].1.len();
         if col_len == 0 {
             self.tasks.board_row = 0;
-        } else if self.tasks.board_row >= col_len {
-            self.tasks.board_row = col_len - 1;
-        }
-        if let Some(item) = cols[self.tasks.board_col].1.get(self.tasks.board_row) {
-            self.tasks.selected_id = Some(item.id.clone());
+            self.tasks.selected_id = None;
+        } else {
+            if self.tasks.board_row >= col_len {
+                self.tasks.board_row = col_len - 1;
+            }
+            self.tasks.selected_id = cols[self.tasks.board_col]
+                .1
+                .get(self.tasks.board_row)
+                .map(|item| item.id.clone());
         }
     }
 
+    fn sync_board_selected_id_preserving(&mut self) {
+        let cols = views::board::board_columns(&self.snap, &self.tasks);
+        if cols.is_empty() {
+            self.tasks.board_col = 0;
+            self.tasks.board_row = 0;
+            self.tasks.selected_id = None;
+            return;
+        }
+        if let Some(ref target_id) = self.tasks.selected_id {
+            for (ci, (_, items)) in cols.iter().enumerate() {
+                if let Some(ri) = items.iter().position(|i| &i.id == target_id) {
+                    self.tasks.board_col = ci;
+                    self.tasks.board_row = ri;
+                    if self.tasks.board_col < self.tasks.board_col_offset {
+                        self.tasks.board_col_offset = self.tasks.board_col;
+                    } else if self.tasks.board_col >= self.tasks.board_col_offset + 2 {
+                        self.tasks.board_col_offset = self.tasks.board_col.saturating_sub(1);
+                    }
+                    return;
+                }
+            }
+        }
+        self.sync_board_selected_id();
+    }
+
     fn refresh_kb(&mut self) -> Result<()> {
-        let scopes = self.bridge.vault_mut().scopes()?;
+        let kb_gen = self.bridge.vault_mut().index_generation()?;
+        self.last_kb_generation = kb_gen;
+        let lookup = self.bridge.vault_mut().build_lookup()?;
+        let scopes = lookup.scopes().to_vec();
         let all_entries = self.bridge.vault_mut().list_entries(&KbFilter::default())?;
 
-        // Build live Plane 1 linked task counts per KB entry path directly from `self.snap`.
-        let task_counts = compute_kb_task_counts(&self.snap, &all_entries);
+        self.kb_entry_by_path.clear();
+        for (idx, e) in all_entries.iter().enumerate() {
+            self.kb_entry_by_path.insert(e.path().to_string(), idx);
+        }
+        self.kb_all_entries = all_entries;
+        self.kb_lookup_cache = Some(lookup);
+        self.kb.scopes = scopes;
+        if self.kb_search_index.is_none() {
+            self.kb_search_index = KbIndex::open(&self.bridge.vault().db_path()).ok();
+        }
 
-        let all_count = all_entries.len();
+        self.refilter_kb_from_cache();
+        if self.editor.is_some() {
+            self.rebuild_link_candidates(None);
+        }
+        if self.split.pinned.is_some() {
+            self.refresh_pinned_caches();
+        }
+        Ok(())
+    }
+
+    /// Recompute KB lens/scope filtering, task counts, and search hits strictly in memory + SQLite
+    /// without re-walking `kb/` or re-parsing YAML files on disk.
+    fn refilter_kb_from_cache(&mut self) {
+        let task_counts = compute_kb_task_counts(&self.snap, &self.kb_all_entries);
+
+        let all_count = self.kb_all_entries.len();
         let mut active_count = 0usize;
         let mut sources_count = 0usize;
         let mut unread_count = 0usize;
-        for entry in &all_entries {
+        for entry in &self.kb_all_entries {
             if is_active_work_entry(entry, &task_counts) {
                 active_count += 1;
             }
@@ -597,7 +778,6 @@ impl App {
             }
         }
 
-        self.kb.scopes = scopes;
         self.kb.task_counts = task_counts;
         self.kb.scope_rows = views::kb::build_scope_rows(
             &self.kb.scopes,
@@ -624,8 +804,8 @@ impl App {
         // Filter entries for the active scope or virtual lens.
         let filtered_entries: Vec<KbEntry> = if let Some(ref sc) = self.kb.selected_scope {
             let norm_sc = normalize_topic(sc);
-            all_entries
-                .into_iter()
+            self.kb_all_entries
+                .iter()
                 .filter(|e| {
                     let in_scope = e.topics().iter().any(|t| topic_matches_scope(t, &norm_sc))
                         || matches!(e, KbEntry::Doc(d) if !d.scope.is_empty() && topic_matches_scope(&d.scope, &norm_sc));
@@ -639,24 +819,39 @@ impl App {
                         KbScopeFilter::Notes => !e.is_source(),
                     }
                 })
+                .cloned()
                 .collect()
         } else {
             match self.kb.lens {
-                KbLens::All => all_entries,
-                KbLens::Active => all_entries
-                    .into_iter()
+                KbLens::All => self.kb_all_entries.clone(),
+                KbLens::Active => self
+                    .kb_all_entries
+                    .iter()
                     .filter(|e| is_active_work_entry(e, &self.kb.task_counts))
+                    .cloned()
                     .collect(),
-                KbLens::Sources => all_entries.into_iter().filter(KbEntry::is_source).collect(),
-                KbLens::Unread => all_entries
-                    .into_iter()
+                KbLens::Sources => self
+                    .kb_all_entries
+                    .iter()
+                    .filter(|e| e.is_source())
+                    .cloned()
+                    .collect(),
+                KbLens::Unread => self
+                    .kb_all_entries
+                    .iter()
                     .filter(|e| matches!(e, KbEntry::Source(s) if is_unread_or_inbox_source(s)))
+                    .cloned()
                     .collect(),
             }
         };
         self.kb.entries = filtered_entries;
 
-        // Run live FTS5 search if `kb.search_query` is non-empty.
+        self.refresh_kb_search_only();
+    }
+
+    /// Execute FTS5 search strictly against the already-synced SQLite index, applying active
+    /// lens/scope eligibility BEFORE truncating results — zero disk walks per keystroke!
+    fn refresh_kb_search_only(&mut self) {
         if !self.kb.search_query.trim().is_empty() {
             let entry_type_opt = if self.kb.selected_scope.is_some() {
                 match self.kb.scope_filter {
@@ -671,17 +866,56 @@ impl App {
                     KbLens::All => None,
                 }
             };
-            self.kb.search_hits = self
-                .bridge
-                .vault_mut()
-                .search(
+
+            let raw_hits = if let Some(ref idx) = self.kb_search_index {
+                match idx.search(
                     &self.kb.search_query,
                     self.kb.selected_scope.as_deref(),
                     entry_type_opt,
                     self.kb.include_full_text,
-                    100,
-                )
-                .unwrap_or_default();
+                    usize::MAX,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        self.kb_search_index =
+                            KbIndex::open(&self.bridge.vault().db_path()).ok();
+                        self.kb_search_index
+                            .as_ref()
+                            .and_then(|i| {
+                                i.search(
+                                    &self.kb.search_query,
+                                    self.kb.selected_scope.as_deref(),
+                                    entry_type_opt,
+                                    self.kb.include_full_text,
+                                    usize::MAX,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_default()
+                    }
+                }
+            } else {
+                self.bridge
+                    .vault_mut()
+                    .search(
+                        &self.kb.search_query,
+                        self.kb.selected_scope.as_deref(),
+                        entry_type_opt,
+                        self.kb.include_full_text,
+                        usize::MAX,
+                    )
+                    .unwrap_or_default()
+            };
+
+            // Filter hits to entries eligible under the active lens / scope sub-filter BEFORE truncating!
+            let eligible_paths: HashSet<&str> =
+                self.kb.entries.iter().map(KbEntry::path).collect();
+            let mut filtered: Vec<_> = raw_hits
+                .into_iter()
+                .filter(|h| eligible_paths.contains(h.path.as_str()))
+                .collect();
+            filtered.truncate(100);
+            self.kb.search_hits = filtered;
         } else {
             self.kb.search_hits.clear();
         }
@@ -712,13 +946,6 @@ impl App {
         }
 
         self.load_selected_kb_detail();
-        if self.editor.is_some() {
-            self.rebuild_link_candidates(None);
-        }
-        if self.split.pinned.is_some() {
-            self.refresh_pinned_caches();
-        }
-        Ok(())
     }
 
     fn load_selected_kb_detail(&mut self) {
@@ -730,7 +957,13 @@ impl App {
             return;
         };
 
-        let entry = self.bridge.vault_mut().get_entry(&path).ok();
+        let entry = self
+            .kb_entry_by_path
+            .get(&path)
+            .and_then(|&idx| self.kb_all_entries.get(idx))
+            .cloned()
+            .or_else(|| self.bridge.vault_mut().get_entry(&path).ok());
+
         self.kb.current_extracted_text = match &entry {
             Some(KbEntry::Source(s)) => self.bridge.vault().extracted_text(&s.slug),
             _ => None,
@@ -742,37 +975,51 @@ impl App {
                 KbEntry::Doc(d) if d.slug == "index" && !d.scope.is_empty() => d.scope.clone(),
                 _ => e.path().to_string(),
             };
-            if let Ok(linked_tasks) = self.bridge.tasks_for_scope(&task_query, false) {
-                for tv in linked_tasks {
-                    connections.push(ConnectionTarget::Task {
-                        id: tv.id,
-                        title: tv.title,
-                        when: tv.when,
-                        focus: tv.focus,
-                        mark: tv.mark,
-                    });
-                }
+            let linked_tasks = tasks_for_kb_entry_fast(
+                &self.snap,
+                self.kb_lookup_cache.as_ref(),
+                &task_query,
+                false,
+            );
+            for tv in linked_tasks {
+                connections.push(ConnectionTarget::Task {
+                    id: tv.id,
+                    title: tv.title,
+                    when: tv.when,
+                    focus: tv.focus,
+                    mark: tv.mark,
+                });
             }
-            if let Ok(backlinks) = self.bridge.vault_mut().backlinks(e.path()) {
-                for b in backlinks {
-                    connections.push(ConnectionTarget::Backlink {
-                        path: b.path().to_string(),
-                        title: b.title().to_string(),
-                    });
+
+            if let Some(ref idx) = self.kb_search_index {
+                if let Ok(backlink_rows) = idx.backlinks(e.path()) {
+                    for (from_path, _) in backlink_rows {
+                        let title = self
+                            .kb_entry_by_path
+                            .get(&from_path)
+                            .and_then(|&i| self.kb_all_entries.get(i))
+                            .map(|en| en.title().to_string())
+                            .unwrap_or_else(|| from_path.clone());
+                        connections.push(ConnectionTarget::Backlink {
+                            path: from_path,
+                            title,
+                        });
+                    }
                 }
-            }
-            if let Ok(outgoing) = self.bridge.vault_mut().outgoing_links(e.path()) {
-                for (raw_target, resolved) in outgoing {
-                    let resolved_path = resolved.as_ref().map(|r| r.path().to_string());
-                    let title = resolved
-                        .as_ref()
-                        .map(|r| r.title().to_string())
-                        .unwrap_or_else(|| raw_target.clone());
-                    connections.push(ConnectionTarget::Outgoing {
-                        raw_target,
-                        resolved_path,
-                        title,
-                    });
+                if let Ok(outgoing_rows) = idx.outgoing_links(e.path()) {
+                    for (raw_target, resolved_path) in outgoing_rows {
+                        let title = resolved_path
+                            .as_deref()
+                            .and_then(|p| self.kb_entry_by_path.get(p))
+                            .and_then(|&i| self.kb_all_entries.get(i))
+                            .map(|en| en.title().to_string())
+                            .unwrap_or_else(|| raw_target.clone());
+                        connections.push(ConnectionTarget::Outgoing {
+                            raw_target,
+                            resolved_path,
+                            title,
+                        });
+                    }
                 }
             }
         }
@@ -831,6 +1078,7 @@ impl App {
         let area = frame.area();
         self.last_area = area;
         self.regions.clear();
+        self.inspector.active_field_rect = None;
 
         if area.width == 0 || area.height == 0 {
             return;
@@ -957,6 +1205,20 @@ impl App {
             );
         }
 
+        if self.input_mode == InputMode::Normal
+            && self.focus == Focus::InspectorFieldEdit
+            && self.inspector.editor.show_completions
+            && !self.inspector.editor.completions.is_empty()
+        {
+            let anchor = self.inspector.active_field_rect.unwrap_or(bottom_area);
+            views::capture_bar::render_completions_popup(
+                frame,
+                anchor,
+                &self.inspector.editor,
+                &self.theme,
+            );
+        }
+
         if self.show_legend && self.input_mode == InputMode::Normal {
             views::chrome::render_legend_popup(
                 frame,
@@ -967,16 +1229,16 @@ impl App {
             );
         }
 
-        match &self.input_mode {
-            InputMode::Help => {
-                help::render_help(frame, area, self.snap.config(), &self.theme);
+        match &mut self.input_mode {
+            InputMode::Help { scroll } => {
+                help::render_help(frame, area, self.snap.config(), scroll, &self.theme);
             }
             InputMode::Doctor { lines, scroll } => {
                 views::chrome::render_doctor_overlay(
                     frame,
                     area,
                     lines,
-                    *scroll,
+                    scroll,
                     &self.theme,
                 );
             }
@@ -991,10 +1253,12 @@ impl App {
 
         match self.tasks.view {
             TasksView::Tree | TasksView::Now => {
-                let show_insp = self.inspector.visible || self.focus.is_any_task_edit();
+                let show_insp = self.inspector.visible
+                    || self.focus.is_any_task_edit()
+                    || self.task_editor.is_some();
                 match tier {
                     LayoutTier::Compact => {
-                        if self.focus.is_inspector() {
+                        if self.focus.is_inspector() || self.task_editor.is_some() {
                             self.render_compact_inspector_with_back(frame, area);
                         } else if self.tasks.view == TasksView::Tree {
                             views::tree::render_tree(
@@ -1053,7 +1317,7 @@ impl App {
                                     &mut self.regions,
                                 );
                             }
-                            let item_id = self.tasks.selected_id.clone();
+                            let item_id = self.inspector_target_task_id().map(str::to_string);
                             self.render_task_right_pane(frame, cols[1], item_id.as_deref());
                         } else if self.tasks.view == TasksView::Tree {
                             views::tree::render_tree(
@@ -1082,19 +1346,21 @@ impl App {
                 }
             }
             TasksView::Calendar => {
-                self.sync_calendar_selected_id();
-                let entries = views::calendar::day_entries_for(
-                    &self.snap,
-                    &self.tasks,
-                    self.tasks.cal_date,
-                );
-                let cal_item_id = entries
-                    .get(self.tasks.cal_agenda_idx)
-                    .map(|e| e.id.clone());
+                if !self.focus.is_any_task_edit() {
+                    self.sync_calendar_selected_id();
+                }
+                let cal_item_id = if self.focus.is_any_task_edit() {
+                    self.inspector_target_task_id().map(str::to_string)
+                } else {
+                    self.tasks.selected_id.clone()
+                };
+                let show_cal_insp = self.inspector.visible
+                    || self.focus.is_inspector()
+                    || self.task_editor.is_some();
 
                 match tier {
                     LayoutTier::Compact => {
-                        if self.focus.is_inspector() {
+                        if self.focus.is_inspector() || self.task_editor.is_some() {
                             self.render_task_right_pane(frame, area, cal_item_id.as_deref());
                         } else if self.focus == Focus::CalendarAgenda {
                             views::calendar::render_calendar_agenda(
@@ -1139,9 +1405,11 @@ impl App {
                             &mut self.regions,
                         );
 
-                        if tier == LayoutTier::Medium
-                            && area.height < 16
-                            && !self.focus.is_inspector()
+                        if !show_cal_insp
+                            || (tier == LayoutTier::Medium
+                                && area.height < 16
+                                && !self.focus.is_inspector()
+                                && self.task_editor.is_none())
                         {
                             views::calendar::render_calendar_agenda(
                                 frame,
@@ -1156,6 +1424,7 @@ impl App {
                         } else {
                             let agenda_pct = if self.focus.is_inspector_edit()
                                 || self.focus == Focus::TaskDescEditor
+                                || self.task_editor.is_some()
                             {
                                 25
                             } else {
@@ -1189,11 +1458,15 @@ impl App {
                 }
             }
             TasksView::Board => {
-                self.sync_board_selected_id();
-                let show_insp = self.board_inspector_open || self.focus.is_inspector();
+                if !self.focus.is_any_task_edit() {
+                    self.sync_board_selected_id();
+                }
+                let show_insp = self.board_inspector_open
+                    || self.focus.is_inspector()
+                    || self.task_editor.is_some();
                 match tier {
                     LayoutTier::Compact => {
-                        if self.focus.is_inspector() {
+                        if self.focus.is_inspector() || self.task_editor.is_some() {
                             self.render_compact_inspector_with_back(frame, area);
                         } else {
                             views::board::render_board(
@@ -1230,7 +1503,7 @@ impl App {
                                 &self.theme,
                                 &mut self.regions,
                             );
-                            let item_id = self.tasks.selected_id.clone();
+                            let item_id = self.inspector_target_task_id().map(str::to_string);
                             self.render_task_right_pane(frame, cols[1], item_id.as_deref());
                         } else {
                             views::board::render_board(
@@ -1260,7 +1533,7 @@ impl App {
                             views::history::render_history_diff(
                                 frame,
                                 area,
-                                &self.tasks,
+                                &mut self.tasks,
                                 self.focus,
                                 &self.theme,
                                 &mut self.regions,
@@ -1296,7 +1569,7 @@ impl App {
                         views::history::render_history_diff(
                             frame,
                             cols[1],
-                            &self.tasks,
+                            &mut self.tasks,
                             self.focus,
                             &self.theme,
                             &mut self.regions,
@@ -1311,9 +1584,10 @@ impl App {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        if self.focus == Focus::TaskDescEditor && self.task_editor.is_some() {
+        if self.task_editor.is_some() {
             self.regions
                 .push(area, HitTarget::Pane(Focus::TaskDescEditor));
+            let focused = self.focus == Focus::TaskDescEditor;
             // Reserve room for ` Description · ` (15) + `  [DESC EDIT] ` (14) + borders (2)
             let title_budget = (area.width as usize).saturating_sub(32).clamp(6, 28);
             let title_str = self
@@ -1324,9 +1598,13 @@ impl App {
             let title_line = Line::from(vec![
                 Span::styled(
                     format!(" Description · {title_str}"),
-                    Style::default()
-                        .fg(self.theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                    if focused {
+                        Style::default()
+                            .fg(self.theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        self.theme.muted()
+                    },
                 ),
                 Span::styled(
                     "  [DESC EDIT] ",
@@ -1335,11 +1613,11 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
             ]);
-            let block = views::pane_block(title_line, true, &self.theme);
+            let block = views::pane_block(title_line, focused, &self.theme);
             let inner = block.inner(area);
             frame.render_widget(block, area);
             if let Some(ref mut ed) = self.task_editor {
-                ed.render(frame, inner, true, &self.theme);
+                ed.render(frame, inner, focused, &self.theme);
             }
             return;
         }
@@ -1357,7 +1635,7 @@ impl App {
     }
 
     fn render_compact_inspector_with_back(&mut self, frame: &mut Frame, area: Rect) {
-        let item_id = self.tasks.selected_id.clone();
+        let item_id = self.inspector_target_task_id().map(str::to_string);
         if area.height >= 4 {
             let hdr = Rect::new(area.x, area.y, area.width, 1);
             let rest = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
@@ -1416,8 +1694,8 @@ impl App {
             views::kb::render_kb_preview(
                 frame,
                 area,
-                &self.kb,
-                &self.inspector,
+                &mut self.kb,
+                &mut self.inspector,
                 self.focus,
                 &self.theme,
                 &mut self.regions,
@@ -1708,6 +1986,86 @@ impl App {
         self.emit_ui_sound(before, Some(key.code));
     }
 
+    /// Handle bracketed paste (`Event::Paste`) safely:
+    /// - Inside Markdown editors (`KbEditor` / `TaskDescEditor`), inserts literal text in 1 undo step.
+    /// - Inside single-line text inputs (`Capture`, `Search`, `Command`, `InspectorFieldEdit`),
+    ///   flattens newlines to single spaces without submitting.
+    /// - Outside text inputs (`Normal` mode), ignores pastes completely so stray pastes never trigger hotkeys.
+    pub fn handle_paste(&mut self, text: &str) {
+        if text.is_empty() || self.split.awaiting_ctrl_w {
+            return;
+        }
+        match self.input_mode {
+            InputMode::Capture(_) => {
+                let clean = sanitize_single_line_paste(text);
+                if clean.is_empty() {
+                    return;
+                }
+                self.capture.insert_str(&clean);
+                self.completion_tab_engaged = false;
+                self.refresh_capture_live_state(true);
+            }
+            InputMode::Search => {
+                let clean = sanitize_single_line_paste(text);
+                if clean.is_empty() {
+                    return;
+                }
+                self.capture.insert_str(&clean);
+                let q = self.capture.input.clone();
+                match self.workspace {
+                    Workspace::Tasks => {
+                        self.tasks.search_query = q;
+                        if self.tasks.view == TasksView::History {
+                            self.tasks.history_idx = 0;
+                            self.refresh_selected_history_diff();
+                        } else {
+                            self.ensure_valid_task_selection();
+                        }
+                    }
+                    Workspace::Kb => {
+                        self.kb.search_query = q;
+                        self.refresh_kb_search_only();
+                    }
+                }
+            }
+            InputMode::Command => {
+                let clean = sanitize_single_line_paste(text);
+                if clean.is_empty() {
+                    return;
+                }
+                self.capture.insert_str(&clean);
+                self.completion_tab_engaged = false;
+                self.refresh_capture_live_state(true);
+            }
+            InputMode::Confirm(_) | InputMode::Help { .. } | InputMode::Doctor { .. } => {}
+            InputMode::Normal => match self.focus {
+                Focus::KbEditor => {
+                    if let Some(ref mut ed) = self.editor {
+                        ed.dismiss_autocomplete();
+                        ed.insert_str(text);
+                    }
+                }
+                Focus::TaskDescEditor => {
+                    if let Some(ref mut ed) = self.task_editor {
+                        ed.dismiss_autocomplete();
+                        ed.insert_str(text);
+                    }
+                }
+                Focus::InspectorFieldEdit => {
+                    let clean = sanitize_single_line_paste(text);
+                    if clean.is_empty() {
+                        return;
+                    }
+                    self.inspector.editor.insert_str(&clean);
+                    self.inspector.field_error = None;
+                    self.completion_tab_engaged = false;
+                    self.update_inspector_live_hint();
+                }
+                _ => {}
+            },
+        }
+    }
+
     fn handle_key_inner(&mut self, key: KeyEvent) {
         // Ctrl-c always quits immediately regardless of active mode.
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1730,10 +2088,38 @@ impl App {
                 self.handle_esc();
                 return;
             }
-            match &self.input_mode {
-                InputMode::Help => {
-                    if matches!(key.code, KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
-                        self.input_mode = InputMode::Normal;
+            match &mut self.input_mode {
+                InputMode::Help { scroll } => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                            self.input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *scroll = scroll.saturating_add(1);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                        KeyCode::PageDown | KeyCode::Char(' ') => {
+                            *scroll = scroll.saturating_add(10);
+                        }
+                        KeyCode::Char('d' | 'D' | 'f' | 'F') if ctrl => {
+                            *scroll = scroll.saturating_add(10);
+                        }
+                        KeyCode::PageUp => {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                        KeyCode::Char('u' | 'U' | 'b' | 'B') if ctrl => {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                        KeyCode::Home => {
+                            *scroll = 0;
+                        }
+                        KeyCode::End => {
+                            *scroll = u16::MAX;
+                        }
+                        _ => {}
                     }
                 }
                 InputMode::Doctor { .. } => {
@@ -1818,7 +2204,10 @@ impl App {
 
     fn handle_esc(&mut self) {
         // 1. Close Help / Doctor overlays.
-        if matches!(self.input_mode, InputMode::Help | InputMode::Doctor { .. }) {
+        if matches!(
+            self.input_mode,
+            InputMode::Help { .. } | InputMode::Doctor { .. }
+        ) {
             self.input_mode = InputMode::Normal;
             return;
         }
@@ -1852,6 +2241,7 @@ impl App {
         // 3. Cancel active Capture / Search / Command / Confirm bar.
         if self.input_mode != InputMode::Normal {
             let was_search = self.input_mode == InputMode::Search;
+            self.pending_quit_after_discard = false;
             self.input_mode = InputMode::Normal;
             self.capture.clear();
             self.completion_tab_engaged = false;
@@ -1869,7 +2259,7 @@ impl App {
                         if let Some(prev_path) = self.search_prev_kb_path.take() {
                             self.kb.selected_path = Some(prev_path);
                         }
-                        let _ = self.refresh_kb();
+                        self.refresh_kb_search_only();
                     }
                 }
             }
@@ -1898,7 +2288,14 @@ impl App {
             return;
         }
 
-        // 6. In secondary pane: return focus to primary pane.
+        // 6b. In KB Zen mode: exit Zen back to normal/split layout cleanly.
+        if self.workspace == Workspace::Kb && self.split.zen_maximized {
+            self.split.zen_maximized = false;
+            self.set_toast("Exited Zen mode", ToastLevel::Info);
+            return;
+        }
+
+        // 7. In secondary pane: return focus to primary pane.
         match self.focus {
             Focus::InspectorView => {
                 if self.workspace == Workspace::Tasks && self.tasks.view == TasksView::Board {
@@ -1927,7 +2324,11 @@ impl App {
                 if self.workspace == Workspace::Kb
                     && LayoutTier::from_width(self.last_area.width) == LayoutTier::Compact =>
             {
-                self.focus = Focus::KbEntries;
+                self.focus = if self.split.pinned.is_some() {
+                    Focus::PinnedPane
+                } else {
+                    Focus::KbEntries
+                };
                 return;
             }
             Focus::KbScopes
@@ -1942,13 +2343,13 @@ impl App {
             _ => {}
         }
 
-        // 7. Clear active Filter / Search pills.
+        // 8. Clear active Filter / Search pills.
         if self.clear_active_filters() {
             self.set_toast("Filters cleared", ToastLevel::Info);
             return;
         }
 
-        // 8. Zoom out one level in the Breadcrumb stack (Tasks mode).
+        // 9. Zoom out one level in the Breadcrumb stack (Tasks mode).
         if self.workspace == Workspace::Tasks && self.tasks.zoom_root.is_some() {
             self.zoom_out_one_level();
         }
@@ -1995,16 +2396,62 @@ impl App {
                 let has_search = !self.kb.search_query.is_empty();
                 let has_subfilter = self.kb.selected_scope.is_some()
                     && self.kb.scope_filter != KbScopeFilter::All;
-                if has_search || has_subfilter {
+                let has_notes_only = !self.kb.include_full_text;
+                if has_search || has_subfilter || has_notes_only {
                     self.kb.search_query.clear();
                     self.kb.scope_filter = KbScopeFilter::All;
-                    let _ = self.refresh_kb();
+                    self.kb.include_full_text = true;
+                    self.refilter_kb_from_cache();
                     true
                 } else {
                     false
                 }
             }
         }
+    }
+
+    /// Gate `q` / `:q` whenever ANY editor buffer or inspector draft has unsaved changes.
+    fn request_quit(&mut self) {
+        if let Some(ed) = self.editor.as_ref().filter(|e| e.dirty) {
+            self.pending_quit_after_discard = true;
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardEditorChanges {
+                title: ed.target_title.clone(),
+            });
+            return;
+        }
+        if let Some(ed) = self.task_editor.as_ref().filter(|e| e.dirty) {
+            self.pending_quit_after_discard = true;
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges {
+                title: ed.target_title.clone(),
+            });
+            return;
+        }
+        if self.inspector.has_unsaved_edits() {
+            let title = match self.workspace {
+                Workspace::Tasks => self
+                    .effective_task_for_inspector()
+                    .map(|i| i.title)
+                    .unwrap_or_else(|| "item".into()),
+                Workspace::Kb => self
+                    .effective_kb_for_inspector()
+                    .map(|e| e.title().to_string())
+                    .unwrap_or_else(|| "entry".into()),
+            };
+            self.pending_quit_after_discard = true;
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardInspectorChanges { title });
+            return;
+        }
+        self.pending_quit_after_discard = false;
+        self.should_quit = true;
+    }
+
+    fn open_help_overlay(&mut self) {
+        let scroll = if self.workspace == Workspace::Kb {
+            help::kb_section_scroll_offset(self.last_area, self.snap.config(), &self.theme)
+        } else {
+            0
+        };
+        self.input_mode = InputMode::Help { scroll };
     }
 
     fn handle_global_nav_key(&mut self, key: KeyEvent) -> bool {
@@ -2014,10 +2461,12 @@ impl App {
         if ctrl {
             match key.code {
                 KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.inspector.follow_field = false;
                     self.scroll_right_pane(8);
                     return true;
                 }
                 KeyCode::Char('u') | KeyCode::Char('U') => {
+                    self.inspector.follow_field = false;
                     self.scroll_right_pane(-8);
                     return true;
                 }
@@ -2052,11 +2501,11 @@ impl App {
                 true
             }
             KeyCode::Char('q') => {
-                self.should_quit = true;
+                self.request_quit();
                 true
             }
             KeyCode::Char('?') => {
-                self.input_mode = InputMode::Help;
+                self.open_help_overlay();
                 true
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
@@ -2134,7 +2583,16 @@ impl App {
                 };
                 self.workspace = Workspace::Kb;
                 self.focus = self.kb_saved_focus;
-                let _ = self.refresh_kb();
+                if self
+                    .bridge
+                    .vault_mut()
+                    .index_generation()
+                    .is_ok_and(|g| g != self.last_kb_generation)
+                {
+                    let _ = self.refresh_kb();
+                } else {
+                    self.refilter_kb_from_cache();
+                }
             }
             Workspace::Kb => {
                 self.kb_saved_focus = if self.focus.is_inspector_edit() {
@@ -2168,10 +2626,11 @@ impl App {
         self.kb.lens = lens;
         self.kb.selected_scope = None;
         self.kb.scope_filter = KbScopeFilter::All;
+        self.kb.scope_scroll_manual = false;
         if self.focus == Focus::Main {
             self.focus = Focus::KbEntries;
         }
-        let _ = self.refresh_kb();
+        self.refilter_kb_from_cache();
     }
 
     fn scroll_right_pane(&mut self, delta: i32) {
@@ -2236,6 +2695,10 @@ impl App {
                 }
             },
             Workspace::Kb => {
+                if self.split.zen_maximized {
+                    self.focus = self.kb_right_focus();
+                    return;
+                }
                 if self.split.pinned.is_some() {
                     self.focus = if dir > 0 {
                         self.kb_right_focus()
@@ -2521,6 +2984,9 @@ impl App {
                     self.focus = Focus::InspectorView;
                 } else {
                     self.inspector.visible = !self.inspector.visible;
+                    if !self.inspector.visible && self.focus.is_inspector() {
+                        self.focus = Focus::Main;
+                    }
                 }
             }
             KeyCode::Char('n') => {
@@ -2570,10 +3036,25 @@ impl App {
                 return;
             }
             KeyCode::Char('t') => {
+                let live_today = self.bridge.notebook().now().date_naive();
+                if live_today != self.snap.today() {
+                    let _ = self.refresh_tasks();
+                }
                 let today = self.snap.today();
                 self.tasks.cal_top_week =
                     crate::tui::state::sunday_of_week(today) - TimeDelta::days(7);
                 self.set_calendar_date(today);
+                return;
+            }
+            KeyCode::Char('i') => {
+                if LayoutTier::from_width(self.last_area.width) == LayoutTier::Compact {
+                    self.focus = Focus::InspectorView;
+                } else {
+                    self.inspector.visible = !self.inspector.visible;
+                    if !self.inspector.visible && self.focus.is_inspector() {
+                        self.focus = self.primary_focus_for_current_view();
+                    }
+                }
                 return;
             }
             KeyCode::Char('n') => {
@@ -2745,11 +3226,14 @@ impl App {
                 }
             }
             KeyCode::Char('i') => {
-                self.board_inspector_open = !self.board_inspector_open;
-                if self.board_inspector_open {
+                if LayoutTier::from_width(self.last_area.width) == LayoutTier::Compact {
+                    self.board_inspector_open = true;
                     self.focus = Focus::InspectorView;
                 } else {
-                    self.focus = Focus::Main;
+                    self.board_inspector_open = !self.board_inspector_open;
+                    if !self.board_inspector_open && self.focus.is_inspector() {
+                        self.focus = Focus::Main;
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -2791,7 +3275,7 @@ impl App {
     }
 
     fn shift_board_card(&mut self, dir: i32) {
-        let (card_id, card_type, target_col, target_col_name) = {
+        let (card_id, card_type, card_is_live_repeating, target_col, target_col_name) = {
             let cols = views::board::board_columns(&self.snap, &self.tasks);
             let Some((_, cur_list)) = cols.get(self.tasks.board_col) else {
                 return;
@@ -2814,6 +3298,7 @@ impl App {
             (
                 card.id.clone(),
                 card.item_type.clone(),
+                card.repeat.is_some() && self.snap.is_live(card),
                 next_col,
                 cols[next_col].0.clone(),
             )
@@ -2834,6 +3319,36 @@ impl App {
                 .unwrap_or(&target_col_name)
                 .to_string()
         };
+
+        // Recurring completion consistency: moving a live repeating item into `State::Done`
+        // advances it to its next occurrence via `Notebook::finish` (matching `x`), while
+        // `State::Dropped` (`archived`/`dropped`) still closes the series permanently.
+        if card_is_live_repeating && card_spec.state(&mapped_status) == State::Done {
+            match self.bridge.notebook().finish(&card_id, None, None, false) {
+                Ok(updated) => {
+                    let _ = self.refresh_tasks();
+                    let still_live = self
+                        .snap
+                        .get(&card_id)
+                        .is_some_and(|i| self.snap.is_live(i));
+                    self.tasks.selected_id = Some(card_id);
+                    self.sync_board_selected_id_preserving();
+                    if still_live {
+                        self.set_toast(
+                            format!("Completed “{}” (advanced)", updated.title),
+                            ToastLevel::Ok,
+                        );
+                    } else {
+                        self.set_toast(
+                            format!("Completed “{}” → {}", updated.title, updated.status),
+                            ToastLevel::Ok,
+                        );
+                    }
+                }
+                Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
+            }
+            return;
+        }
 
         match self.bridge.notebook().update(
             &card_id,
@@ -2956,6 +3471,12 @@ impl App {
 
         match key.code {
             KeyCode::Char('E') => {
+                if let Some(ed) = self.task_editor.as_ref().filter(|e| e.dirty) {
+                    self.input_mode = InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges {
+                        title: ed.target_title.clone(),
+                    });
+                    return;
+                }
                 self.pending_editor = Some(ExternalEditorRequest::TaskDescription {
                     item_id: item.id.clone(),
                     item_title: item.title.clone(),
@@ -3033,7 +3554,7 @@ impl App {
                     .collect();
                 if live_statuses.len() <= 1 {
                     self.set_toast(
-                        "Use Inspector (e) or x to change this item's status",
+                        "Use Inspector (Enter) or x to change this item's status",
                         ToastLevel::Info,
                     );
                     return;
@@ -3268,6 +3789,7 @@ impl App {
 
         match key.code {
             KeyCode::Down => {
+                self.kb.scope_scroll_manual = false;
                 let mut next = self.kb.scope_idx + 1;
                 while next < len && matches!(self.kb.scope_rows[next], ScopeRow::Divider) {
                     next += 1;
@@ -3277,6 +3799,7 @@ impl App {
                 }
             }
             KeyCode::Up => {
+                self.kb.scope_scroll_manual = false;
                 let mut prev = self.kb.scope_idx;
                 while prev > 0 {
                     prev -= 1;
@@ -3287,6 +3810,7 @@ impl App {
                 }
             }
             KeyCode::Left => {
+                self.kb.scope_scroll_manual = false;
                 if let Some(ScopeRow::Scope {
                     scope,
                     has_children,
@@ -3296,7 +3820,7 @@ impl App {
                 {
                     if has_children && !folded {
                         self.kb.folded_scopes.insert(scope);
-                        let _ = self.refresh_kb();
+                        self.refilter_kb_from_cache();
                     } else if let Some((parent, _)) = scope.rsplit_once('/') {
                         if let Some(pos) = self.kb.scope_rows.iter().position(
                             |r| matches!(r, ScopeRow::Scope { scope: s, .. } if s == parent),
@@ -3307,6 +3831,7 @@ impl App {
                 }
             }
             KeyCode::Right | KeyCode::Enter => {
+                self.kb.scope_scroll_manual = false;
                 if key.code != KeyCode::Enter {
                     if let Some(ScopeRow::Scope {
                         scope,
@@ -3316,7 +3841,7 @@ impl App {
                     }) = self.kb.scope_rows.get(self.kb.scope_idx).cloned()
                     {
                         self.kb.folded_scopes.remove(&scope);
-                        let _ = self.refresh_kb();
+                        self.refilter_kb_from_cache();
                         return;
                     }
                 }
@@ -3337,13 +3862,14 @@ impl App {
             return;
         }
         self.kb.scope_idx = idx;
+        self.kb.scope_scroll_manual = false;
 
         match row {
             ScopeRow::Lens { lens, .. } => {
                 self.kb.lens = lens;
                 self.kb.selected_scope = None;
                 self.kb.scope_filter = KbScopeFilter::All;
-                let _ = self.refresh_kb();
+                self.refilter_kb_from_cache();
             }
             ScopeRow::Scope {
                 scope,
@@ -3356,7 +3882,7 @@ impl App {
                     self.kb.selected_scope = Some(scope);
                     self.kb.scope_filter = KbScopeFilter::All;
                 }
-                let _ = self.refresh_kb();
+                self.refilter_kb_from_cache();
             }
             ScopeRow::Divider => {}
         }
@@ -3411,7 +3937,7 @@ impl App {
             KeyCode::Char('f') => {
                 if self.kb.selected_scope.is_some() {
                     self.kb.scope_filter = self.kb.scope_filter.next();
-                    let _ = self.refresh_kb();
+                    self.refilter_kb_from_cache();
                 }
             }
             _ => self.handle_common_kb_entry_action_key(key),
@@ -3427,7 +3953,13 @@ impl App {
                 self.kb.preview_scroll = self.kb.preview_scroll.saturating_sub(1);
             }
             KeyCode::Left => {
-                self.focus = Focus::KbEntries;
+                if self.split.zen_maximized {
+                    // Stay in the maximized pane.
+                } else if self.split.pinned.is_some() {
+                    self.focus = Focus::PinnedPane;
+                } else {
+                    self.focus = Focus::KbEntries;
+                }
             }
             KeyCode::Backspace => {
                 self.kb_nav_back();
@@ -3455,7 +3987,13 @@ impl App {
                 }
             }
             KeyCode::Left => {
-                self.focus = Focus::KbEntries;
+                if self.split.zen_maximized {
+                    // Stay in the maximized pane.
+                } else if self.split.pinned.is_some() {
+                    self.focus = Focus::PinnedPane;
+                } else {
+                    self.focus = Focus::KbEntries;
+                }
             }
             KeyCode::Enter => {
                 self.activate_kb_connection();
@@ -3574,6 +4112,17 @@ impl App {
             self.set_toast("No KB entry selected to edit", ToastLevel::Info);
             return;
         };
+        if let Some(ref existing) = self.editor {
+            if existing.target_path == entry.path() {
+                self.focus = Focus::KbEditor;
+                return;
+            }
+            if existing.dirty {
+                let title = existing.target_title.clone();
+                self.input_mode = InputMode::Confirm(ConfirmAction::DiscardEditorChanges { title });
+                return;
+            }
+        }
         let scope_hint = entry_scope(&entry).or_else(|| self.kb.selected_scope.clone());
         let ed = MarkdownEditor::open(entry.path(), entry.title(), entry.body());
         self.editor = Some(ed);
@@ -3585,23 +4134,38 @@ impl App {
     }
 
     fn save_active_editor(&mut self) -> bool {
-        let Some((path, new_body)) = self
+        let Some((path, base_body, new_body)) = self
             .editor
             .as_ref()
-            .map(|ed| (ed.target_path.clone(), ed.text()))
+            .map(|ed| (ed.target_path.clone(), ed.base_body.clone(), ed.text()))
         else {
             return false;
         };
 
-        match self.bridge.vault_mut().update_entry_body(&path, &new_body) {
-            Ok(_) => {
+        match self
+            .bridge
+            .vault_mut()
+            .update_entry_body_checked(&path, Some(&base_body), &new_body)
+        {
+            Ok(updated) => {
                 if let Some(ref mut ed) = self.editor {
+                    ed.base_body = updated.body().to_string();
                     ed.mark_saved();
                 }
                 let _ = self.refresh_kb();
                 let filename = path.rsplit('/').next().unwrap_or(&path);
                 self.set_toast(format!("Saved {filename}"), ToastLevel::Ok);
                 true
+            }
+            Err(BnError::Conflict(msg)) => {
+                if let Some(ref mut ed) = self.editor {
+                    ed.dirty = true;
+                }
+                self.set_toast(
+                    format!("Conflict: {msg} (draft kept open)"),
+                    ToastLevel::Error,
+                );
+                false
             }
             Err(e) => {
                 self.set_toast(format!("Save failed: {e}"), ToastLevel::Error);
@@ -3683,6 +4247,9 @@ impl App {
                     });
                     self.split.zen_maximized = false;
                     self.refresh_pinned_caches();
+                    if matches!(self.focus, Focus::KbScopes | Focus::KbEntries) {
+                        self.focus = self.kb_right_focus();
+                    }
                     self.set_toast("Pinned Sources split (Ctrl-w w to switch)", ToastLevel::Info);
                 }
             }
@@ -3705,6 +4272,9 @@ impl App {
                     });
                     self.split.zen_maximized = false;
                     self.refresh_pinned_caches();
+                    if matches!(self.focus, Focus::KbScopes | Focus::KbEntries) {
+                        self.focus = self.kb_right_focus();
+                    }
                     self.set_toast("Pinned Tasks split (Ctrl-w w to switch)", ToastLevel::Info);
                 }
             }
@@ -3772,6 +4342,9 @@ impl App {
                     scroll: 0,
                 });
                 self.refresh_pinned_caches();
+                if matches!(self.focus, Focus::KbScopes | Focus::KbEntries) {
+                    self.focus = self.kb_right_focus();
+                }
                 self.set_toast("Split: Sources", ToastLevel::Info);
             }
             Some(PinnedPane::Sources { .. }) => {
@@ -3784,6 +4357,9 @@ impl App {
                     scroll: 0,
                 });
                 self.refresh_pinned_caches();
+                if matches!(self.focus, Focus::KbScopes | Focus::KbEntries) {
+                    self.focus = self.kb_right_focus();
+                }
                 self.set_toast("Split: Tasks", ToastLevel::Info);
             }
             Some(PinnedPane::Tasks { .. }) | Some(PinnedPane::Entry { .. }) => {
@@ -3812,6 +4388,9 @@ impl App {
         });
         self.split.zen_maximized = false;
         self.refresh_pinned_caches();
+        if matches!(self.focus, Focus::KbScopes | Focus::KbEntries) {
+            self.focus = self.kb_right_focus();
+        }
         self.set_toast(format!("Pinned “{title}”"), ToastLevel::Ok);
     }
 
@@ -3996,11 +4575,7 @@ impl App {
     }
 
     fn rebuild_link_candidates(&mut self, explicit_scope: Option<&str>) {
-        let all_entries = self
-            .bridge
-            .vault_mut()
-            .list_entries(&KbFilter::default())
-            .unwrap_or_default();
+        let all_entries = &self.kb_all_entries;
 
         let editor_path = self.editor.as_ref().map(|e| e.target_path.clone());
         let active_scope = explicit_scope
@@ -4051,8 +4626,8 @@ impl App {
                         s.topics.iter().any(|t| topic_matches_scope(t, sc))
                     });
                     candidates.push(LinkCandidate {
-                        insert_target: s.slug,
-                        title: s.title,
+                        insert_target: s.slug.clone(),
+                        title: s.title.clone(),
                         is_source: true,
                         badge,
                         detail,
@@ -4083,7 +4658,7 @@ impl App {
                     });
                     candidates.push(LinkCandidate {
                         insert_target,
-                        title: d.title,
+                        title: d.title.clone(),
                         is_source: false,
                         badge,
                         detail,
@@ -4108,18 +4683,11 @@ impl App {
                     .or(active_scope)
                     .map(|s| normalize_topic(&s))
                     .filter(|s| !s.is_empty());
-                let entries = self
-                    .bridge
-                    .vault_mut()
-                    .list_entries(&KbFilter {
-                        sources_only: true,
-                        ..Default::default()
-                    })
-                    .unwrap_or_default();
-                let mut sources: Vec<Source> = entries
-                    .into_iter()
+                let mut sources: Vec<Source> = self
+                    .kb_all_entries
+                    .iter()
                     .filter_map(|e| match e {
-                        KbEntry::Source(s) => Some(s),
+                        KbEntry::Source(s) => Some(s.clone()),
                         KbEntry::Doc(_) => None,
                     })
                     .collect();
@@ -4150,7 +4718,13 @@ impl App {
                 }
             }
             Some(PinnedPane::Entry { path, .. }) => {
-                self.pinned_entry_cache = self.bridge.vault_mut().get_entry(&path).ok().map(|e| {
+                let entry_opt = self
+                    .kb_entry_by_path
+                    .get(&path)
+                    .and_then(|&idx| self.kb_all_entries.get(idx))
+                    .cloned()
+                    .or_else(|| self.bridge.vault_mut().get_entry(&path).ok());
+                self.pinned_entry_cache = entry_opt.map(|e| {
                     let extracted = match &e {
                         KbEntry::Source(s) => self.bridge.vault().extracted_text(&s.slug),
                         KbEntry::Doc(_) => None,
@@ -4163,11 +4737,15 @@ impl App {
                 let mut label = "Focus & Agenda".to_string();
 
                 if let Some(ref sc) = active_scope {
-                    if let Ok(scoped) = self.bridge.tasks_for_scope(sc, false) {
-                        if !scoped.is_empty() {
-                            tasks = scoped;
-                            label = sc.clone();
-                        }
+                    let scoped = tasks_for_kb_entry_fast(
+                        &self.snap,
+                        self.kb_lookup_cache.as_ref(),
+                        sc,
+                        false,
+                    );
+                    if !scoped.is_empty() {
+                        tasks = scoped;
+                        label = sc.clone();
                     }
                 }
                 if tasks.is_empty() {
@@ -4252,17 +4830,30 @@ impl App {
     }
 
     fn edit_current_in_external_editor(&mut self) {
-        let Some(ref entry) = self.kb.current_entry else {
+        if let Some(ed) = self.editor.as_ref().filter(|e| e.dirty) {
+            self.input_mode = InputMode::Confirm(ConfirmAction::DiscardEditorChanges {
+                title: ed.target_title.clone(),
+            });
+            return;
+        }
+        let Some(rel) = self.kb.current_entry.as_ref().map(|e| e.path().to_string()) else {
             return;
         };
-        let rel = entry.path().to_string();
-        match self.bridge.vault().abs_path(&rel) {
-            Ok(abs) => {
-                self.pending_editor = Some(ExternalEditorRequest::KbMarkdown {
-                    kb_rel_path: rel,
-                    abs_path: abs,
-                });
-            }
+        self.edit_kb_path_in_external_editor(&rel);
+    }
+
+    fn edit_kb_path_in_external_editor(&mut self, rel: &str) {
+        match self.bridge.vault().abs_path(rel) {
+            Ok(abs) => match fs::read_to_string(&abs) {
+                Ok(original_raw) => {
+                    self.pending_editor = Some(ExternalEditorRequest::KbMarkdown {
+                        kb_rel_path: rel.to_string(),
+                        abs_path: abs,
+                        original_raw,
+                    });
+                }
+                Err(e) => self.set_toast(format!("Could not read {rel}: {e}"), ToastLevel::Error),
+            },
             Err(e) => self.set_toast(e.to_string(), ToastLevel::Error),
         }
     }
@@ -4425,6 +5016,17 @@ impl App {
         if !self.snap.is_live(&item) {
             self.tasks.show_closed = true;
         }
+        if self.tasks.focus_only
+            && self.snap.bucket(&item) != Some(Bucket::Focus)
+            && !item.focus
+        {
+            self.tasks.focus_only = false;
+        }
+        if !self.tasks.search_query.trim().is_empty()
+            && !views::item_matches_search(&item, &self.tasks.search_query)
+        {
+            self.tasks.search_query.clear();
+        }
         for anc in self.snap.ancestors(&item.id) {
             self.tasks.folded.remove(&anc.id);
         }
@@ -4435,11 +5037,22 @@ impl App {
                 self.tasks.zoom_root = None;
             }
         }
+        if self.snap.bucket(&item) == Some(Bucket::Undated) {
+            self.tasks.undated_folded = false;
+        }
 
         self.kb_saved_focus = self.focus;
         self.workspace = Workspace::Tasks;
         if self.tasks.view == TasksView::History || self.tasks.view == TasksView::Calendar {
             self.tasks.view = TasksView::Tree;
+        } else if self.tasks.view == TasksView::Board {
+            let cols = views::board::board_columns(&self.snap, &self.tasks);
+            let on_board = cols
+                .iter()
+                .any(|(_, items)| items.iter().any(|i| i.id == item.id));
+            if !on_board {
+                self.tasks.view = TasksView::Tree;
+            }
         }
         self.tasks.selected_id = Some(item.id);
         self.focus = Focus::Main;
@@ -4691,6 +5304,65 @@ impl App {
         }
     }
 
+    fn inspector_target_task_id(&self) -> Option<&str> {
+        if self.focus.is_any_task_edit() {
+            self.inspector
+                .editing_target_id
+                .as_deref()
+                .or_else(|| match &self.inspector.draft {
+                    Some(InspectorDraft::Task(d)) => Some(d.item_id.as_str()),
+                    _ => None,
+                })
+                .or(self.tasks.selected_id.as_deref())
+        } else {
+            self.tasks.selected_id.as_deref()
+        }
+    }
+
+    fn inspector_target_task(&self) -> Option<&Item> {
+        self.inspector_target_task_id()
+            .and_then(|id| self.snap.get(id))
+    }
+
+    fn inspector_target_kb_path(&self) -> Option<&str> {
+        if self.focus.is_inspector_edit() {
+            self.inspector
+                .editing_kb_path
+                .as_deref()
+                .or_else(|| match &self.inspector.draft {
+                    Some(InspectorDraft::Kb(d)) => Some(d.path.as_str()),
+                    _ => None,
+                })
+                .or(self.kb.selected_path.as_deref())
+        } else {
+            self.kb.selected_path.as_deref()
+        }
+    }
+
+    fn inspector_target_kb_entry(&self) -> Option<KbEntry> {
+        let path = self.inspector_target_kb_path()?;
+        if let Some(ref cur) = self.kb.current_entry {
+            if cur.path() == path {
+                return Some(cur.clone());
+            }
+        }
+        self.kb_entry_by_path
+            .get(path)
+            .and_then(|&idx| self.kb_all_entries.get(idx))
+            .cloned()
+    }
+
+    fn clear_inspector_edit_state(&mut self) {
+        self.inspector.draft = None;
+        self.inspector.dropdown = None;
+        self.inspector.return_to_tree_cell = false;
+        self.inspector.editing_target_id = None;
+        self.inspector.editing_kb_path = None;
+        self.inspector.editor.clear();
+        self.inspector.field_error = None;
+        self.inspector.live_hint = None;
+    }
+
     fn enter_tree_cell_edit(&mut self, cell: TreeCell) {
         let Some(item_id) = self.current_task().map(|i| i.id.clone()) else {
             return;
@@ -4698,7 +5370,10 @@ impl App {
         self.inspector.visible = true;
         self.tasks.tree_cell = cell;
         self.inspector.field_idx = cell.to_task_field().index();
+        self.inspector.follow_field = true;
         self.inspector.return_to_tree_cell = true;
+        self.inspector.editing_target_id = Some(item_id.clone());
+        self.inspector.editing_kb_path = None;
         if self.inspector.task_draft_for(&item_id).is_none() {
             self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(item_id)));
         }
@@ -4710,9 +5385,8 @@ impl App {
     }
 
     fn handle_tree_cell_edit_key(&mut self, key: KeyEvent) {
-        if (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')))
-            || (key.modifiers.is_empty() && key.code == KeyCode::Char('s'))
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
         {
             self.save_inspector_draft();
             return;
@@ -4722,11 +5396,13 @@ impl App {
             KeyCode::Left => {
                 self.tasks.tree_cell = self.tasks.tree_cell.step(-1);
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.follow_field = true;
                 self.inspector.field_error = None;
             }
             KeyCode::Right => {
                 self.tasks.tree_cell = self.tasks.tree_cell.step(1);
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.follow_field = true;
                 self.inspector.field_error = None;
             }
             KeyCode::Down => {
@@ -4737,11 +5413,13 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.follow_field = true;
                 self.inspector.return_to_tree_cell = true;
                 self.activate_inspector_field();
             }
             KeyCode::Tab => {
                 self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
+                self.inspector.follow_field = true;
                 self.inspector.return_to_tree_cell = false;
                 self.focus = Focus::InspectorFieldSelect;
             }
@@ -4768,15 +5446,16 @@ impl App {
             return;
         }
         let cur = self
-            .tasks
-            .selected_id
-            .as_deref()
+            .inspector_target_task_id()
             .and_then(|id| rows.iter().position(|r| r.id == id))
             .unwrap_or(0);
         let next = (cur as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
         let next_id = rows[next].id.clone();
         self.tasks.selected_id = Some(next_id.clone());
         self.inspector.scroll = 0;
+        self.inspector.follow_field = true;
+        self.inspector.editing_target_id = Some(next_id.clone());
+        self.inspector.editing_kb_path = None;
         self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(next_id)));
         self.inspector.field_idx = self.tasks.tree_cell.to_task_field().index();
         self.inspector.return_to_tree_cell = true;
@@ -4794,8 +5473,9 @@ impl App {
 
     fn enter_inspector_edit(&mut self, field_idx: usize) {
         self.inspector.return_to_tree_cell = false;
+        self.inspector.follow_field = true;
         if self.workspace == Workspace::Tasks {
-            let Some(item_id) = self.current_task().map(|i| i.id.clone()) else {
+            let Some(item_id) = self.inspector_target_task_id().map(str::to_string) else {
                 return;
             };
             self.inspector.visible = true;
@@ -4804,16 +5484,20 @@ impl App {
             }
             let max_idx = TaskField::ALL.len() - 1;
             self.inspector.field_idx = field_idx.min(max_idx);
+            self.inspector.editing_target_id = Some(item_id.clone());
+            self.inspector.editing_kb_path = None;
             if self.inspector.task_draft_for(&item_id).is_none() {
                 self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(item_id)));
             }
         } else {
-            let Some(entry_path) = self.kb.current_entry.as_ref().map(|e| e.path().to_string())
-            else {
+            let Some(entry) = self.inspector_target_kb_entry() else {
                 return;
             };
-            let max_idx = kb_fields_for(self.kb.current_entry.as_ref().unwrap()).len() - 1;
+            let entry_path = entry.path().to_string();
+            let max_idx = kb_fields_for(&entry).len() - 1;
             self.inspector.field_idx = field_idx.min(max_idx);
+            self.inspector.editing_kb_path = Some(entry_path.clone());
+            self.inspector.editing_target_id = None;
             if self.inspector.kb_draft_for(&entry_path).is_none() {
                 self.inspector.draft = Some(InspectorDraft::Kb(KbInspectorDraft::new(entry_path)));
             }
@@ -4826,7 +5510,7 @@ impl App {
     }
 
     fn effective_task_for_inspector(&self) -> Option<Item> {
-        let base = self.current_task()?;
+        let base = self.inspector_target_task()?;
         match self.inspector.task_draft_for(&base.id) {
             Some(d) => Some(d.apply_to_item(base)),
             None => Some(base.clone()),
@@ -4834,10 +5518,10 @@ impl App {
     }
 
     fn effective_kb_for_inspector(&self) -> Option<KbEntry> {
-        let base = self.kb.current_entry.as_ref()?;
+        let base = self.inspector_target_kb_entry()?;
         match self.inspector.kb_draft_for(base.path()) {
-            Some(d) => Some(d.apply_to_entry(base)),
-            None => Some(base.clone()),
+            Some(d) => Some(d.apply_to_entry(&base)),
+            None => Some(base),
         }
     }
 
@@ -4878,84 +5562,151 @@ impl App {
             self.input_mode = InputMode::Confirm(ConfirmAction::DiscardInspectorChanges { title });
             return;
         }
-        self.inspector.draft = None;
-        self.inspector.dropdown = None;
-        self.inspector.return_to_tree_cell = false;
-        self.inspector.editor.clear();
-        self.inspector.field_error = None;
-        self.inspector.live_hint = None;
+        self.clear_inspector_edit_state();
         self.focus = self.primary_focus_for_current_view();
     }
 
     fn save_inspector_draft(&mut self) -> bool {
         let Some(draft) = self.inspector.draft.clone() else {
-            self.inspector.dropdown = None;
-            self.inspector.return_to_tree_cell = false;
-            self.inspector.editor.clear();
+            self.clear_inspector_edit_state();
             self.focus = self.primary_focus_for_current_view();
             return true;
         };
         if !draft.is_dirty() {
-            self.inspector.draft = None;
-            self.inspector.dropdown = None;
-            self.inspector.return_to_tree_cell = false;
-            self.inspector.editor.clear();
-            self.inspector.field_error = None;
-            self.inspector.live_hint = None;
+            self.clear_inspector_edit_state();
             self.focus = self.primary_focus_for_current_view();
             return true;
         }
 
         match draft {
             InspectorDraft::Task(d) => {
-                let patch = UpdatePatch {
-                    title: d.title.clone(),
-                    item_type: d.item_type.clone(),
-                    status: match d.status.clone() {
-                        Some(s) => PatchField::Set(s),
-                        None => PatchField::Keep,
-                    },
-                    priority: d.priority,
-                    focus: d.focus,
-                    when: d.when.clone(),
-                    repeat: match d.repeat.clone() {
-                        Some(Some(r)) => PatchField::Set(r),
-                        Some(None) => PatchField::Clear,
-                        None => PatchField::Keep,
-                    },
-                    parent: match d.parent.clone() {
-                        Some(Some(p)) => PatchField::Set(p),
-                        Some(None) => PatchField::Clear,
-                        None => PatchField::Keep,
-                    },
-                    tags: d.tags.clone(),
-                    kb_ref: match d.kb_ref.clone() {
-                        Some(Some(r)) => PatchField::Set(r),
-                        Some(None) => PatchField::Clear,
-                        None => PatchField::Keep,
-                    },
-                    blocked_by: d.blocked_by.clone(),
-                    color: match d.color.clone() {
-                        Some(Some(c)) => PatchField::Set(c),
-                        Some(None) => PatchField::Clear,
-                        None => PatchField::Keep,
-                    },
-                    ..Default::default()
+                // Recurring completion consistency: selecting a `State::Done` status on a
+                // live repeating item advances it to its next occurrence via `Notebook::finish`
+                // (matching `x`), while `State::Dropped` (`archived`/`dropped`) closes it permanently.
+                let advance_repeating_done = d.status.as_deref().is_some_and(|target_st| {
+                    self.snap.get(&d.item_id).is_some_and(|base| {
+                        let eff_type = d.item_type.as_deref().unwrap_or(&base.item_type);
+                        let eff_repeat = match &d.repeat {
+                            Some(r) => r.as_deref(),
+                            None => base.repeat.as_deref(),
+                        };
+                        self.snap.is_live(base)
+                            && eff_repeat.is_some()
+                            && self.snap.config().state(eff_type, target_st) == State::Done
+                    })
+                });
+
+                let non_status_dirty = d.title.is_some()
+                    || d.item_type.is_some()
+                    || d.priority.is_some()
+                    || d.focus.is_some()
+                    || d.when.is_some()
+                    || d.repeat.is_some()
+                    || d.parent.is_some()
+                    || d.tags.is_some()
+                    || d.kb_ref.is_some()
+                    || d.blocked_by.is_some()
+                    || d.color.is_some();
+
+                let save_res: Result<(Item, bool)> = if advance_repeating_done {
+                    let pre_ok = if non_status_dirty {
+                        let pre_patch = UpdatePatch {
+                            title: d.title.clone(),
+                            item_type: d.item_type.clone(),
+                            status: PatchField::Keep,
+                            priority: d.priority,
+                            focus: d.focus,
+                            when: d.when.clone(),
+                            repeat: match d.repeat.clone() {
+                                Some(Some(r)) => PatchField::Set(r),
+                                Some(None) => PatchField::Clear,
+                                None => PatchField::Keep,
+                            },
+                            parent: match d.parent.clone() {
+                                Some(Some(p)) => PatchField::Set(p),
+                                Some(None) => PatchField::Clear,
+                                None => PatchField::Keep,
+                            },
+                            tags: d.tags.clone(),
+                            kb_ref: match d.kb_ref.clone() {
+                                Some(Some(r)) => PatchField::Set(r),
+                                Some(None) => PatchField::Clear,
+                                None => PatchField::Keep,
+                            },
+                            blocked_by: d.blocked_by.clone(),
+                            color: match d.color.clone() {
+                                Some(Some(c)) => PatchField::Set(c),
+                                Some(None) => PatchField::Clear,
+                                None => PatchField::Keep,
+                            },
+                            ..Default::default()
+                        };
+                        self.bridge.notebook().update(&d.item_id, pre_patch).map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    pre_ok.and_then(|()| {
+                        self.bridge
+                            .notebook()
+                            .finish(&d.item_id, None, None, false)
+                            .map(|u| (u, true))
+                    })
+                } else {
+                    let patch = UpdatePatch {
+                        title: d.title.clone(),
+                        item_type: d.item_type.clone(),
+                        status: match d.status.clone() {
+                            Some(s) => PatchField::Set(s),
+                            None => PatchField::Keep,
+                        },
+                        priority: d.priority,
+                        focus: d.focus,
+                        when: d.when.clone(),
+                        repeat: match d.repeat.clone() {
+                            Some(Some(r)) => PatchField::Set(r),
+                            Some(None) => PatchField::Clear,
+                            None => PatchField::Keep,
+                        },
+                        parent: match d.parent.clone() {
+                            Some(Some(p)) => PatchField::Set(p),
+                            Some(None) => PatchField::Clear,
+                            None => PatchField::Keep,
+                        },
+                        tags: d.tags.clone(),
+                        kb_ref: match d.kb_ref.clone() {
+                            Some(Some(r)) => PatchField::Set(r),
+                            Some(None) => PatchField::Clear,
+                            None => PatchField::Keep,
+                        },
+                        blocked_by: d.blocked_by.clone(),
+                        color: match d.color.clone() {
+                            Some(Some(c)) => PatchField::Set(c),
+                            Some(None) => PatchField::Clear,
+                            None => PatchField::Keep,
+                        },
+                        ..Default::default()
+                    };
+                    self.bridge.notebook().update(&d.item_id, patch).map(|u| (u, false))
                 };
 
-                match self.bridge.notebook().update(&d.item_id, patch) {
-                    Ok(updated) => {
-                        self.inspector.draft = None;
-                        self.inspector.dropdown = None;
-                        self.inspector.return_to_tree_cell = false;
-                        self.inspector.editor.clear();
-                        self.inspector.field_error = None;
-                        self.inspector.live_hint = None;
+                match save_res {
+                    Ok((updated, was_repeating_finish)) => {
+                        self.clear_inspector_edit_state();
                         self.inspector.saved_flash = Some(Instant::now());
                         let _ = self.refresh_all();
                         self.focus = self.primary_focus_for_current_view();
 
-                        if self.tasks.selected_id.as_deref() != Some(d.item_id.as_str()) {
+                        if was_repeating_finish
+                            && self
+                                .snap
+                                .get(&d.item_id)
+                                .is_some_and(|i| self.snap.is_live(i))
+                        {
+                            self.set_toast(
+                                format!("Completed “{}” (advanced)", updated.title),
+                                ToastLevel::Ok,
+                            );
+                        } else if self.tasks.selected_id.as_deref() != Some(d.item_id.as_str()) {
                             self.set_toast(
                                 format!(
                                     "Saved “{}” (hidden — press a to show closed, u to undo)",
@@ -4975,8 +5726,23 @@ impl App {
                 }
             }
             InspectorDraft::Kb(d) => {
-                let res: Result<String> = match self.kb.current_entry.clone() {
-                    Some(KbEntry::Doc(doc)) if doc.path == d.path => {
+                // Commit against the locked draft path (never against a drifted selection!).
+                let target_entry = self
+                    .kb
+                    .current_entry
+                    .as_ref()
+                    .filter(|e| e.path() == d.path)
+                    .cloned()
+                    .or_else(|| {
+                        self.kb_entry_by_path
+                            .get(&d.path)
+                            .and_then(|&idx| self.kb_all_entries.get(idx))
+                            .cloned()
+                    })
+                    .or_else(|| self.bridge.vault_mut().get_entry(&d.path).ok());
+
+                let res: Result<String> = match target_entry {
+                    Some(KbEntry::Doc(_)) => {
                         let patch = DocMetaPatch {
                             title: d.title.clone(),
                             status: d.doc_status,
@@ -4991,7 +5757,7 @@ impl App {
                             .update_doc_meta(&d.path, patch)
                             .map(|u| u.title)
                     }
-                    Some(KbEntry::Source(src)) if src.path == d.path => {
+                    Some(KbEntry::Source(_)) => {
                         let patch = SourceMetaPatch {
                             title: d.title.clone(),
                             reading_status: d.reading_status,
@@ -5008,15 +5774,11 @@ impl App {
                             .update_source_meta(&d.path, patch)
                             .map(|u| u.title)
                     }
-                    _ => Err(BnError::not_found("KB entry changed before saving")),
+                    None => Err(BnError::not_found(format!("KB entry not found: {}", d.path))),
                 };
                 match res {
                     Ok(title) => {
-                        self.inspector.draft = None;
-                        self.inspector.dropdown = None;
-                        self.inspector.editor.clear();
-                        self.inspector.field_error = None;
-                        self.inspector.live_hint = None;
+                        self.clear_inspector_edit_state();
                         self.inspector.saved_flash = Some(Instant::now());
                         let _ = self.refresh_kb();
                         self.focus = self.primary_focus_for_current_view();
@@ -5035,36 +5797,52 @@ impl App {
     fn handle_inspector_field_select_key(&mut self, key: KeyEvent) {
         let field_count = match self.workspace {
             Workspace::Tasks => TaskField::ALL.len(),
-            Workspace::Kb => match &self.kb.current_entry {
-                Some(entry) => kb_fields_for(entry).len(),
+            Workspace::Kb => match self.inspector_target_kb_entry() {
+                Some(ref entry) => kb_fields_for(entry).len(),
                 None => {
+                    self.clear_inspector_edit_state();
                     self.focus = Focus::KbEntries;
                     return;
                 }
             },
         };
 
-        if (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')))
-            || (key.modifiers.is_empty() && key.code == KeyCode::Char('s'))
-        {
-            self.save_inspector_draft();
-            return;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.save_inspector_draft();
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.inspector.follow_field = false;
+                    self.scroll_right_pane(8);
+                    return;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    self.inspector.follow_field = false;
+                    self.scroll_right_pane(-8);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
             KeyCode::Down | KeyCode::Tab => {
                 self.inspector.field_idx = (self.inspector.field_idx + 1) % field_count;
+                self.inspector.follow_field = true;
                 self.inspector.field_error = None;
                 self.inspector.live_hint = None;
             }
             KeyCode::Up | KeyCode::BackTab => {
                 self.inspector.field_idx =
                     (self.inspector.field_idx + field_count - 1) % field_count;
+                self.inspector.follow_field = true;
                 self.inspector.field_error = None;
                 self.inspector.live_hint = None;
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
+                self.inspector.follow_field = true;
                 self.activate_inspector_field();
             }
             KeyCode::Left => {
@@ -5085,13 +5863,20 @@ impl App {
                 self.toggle_sound();
             }
             KeyCode::Char('o') if self.workspace == Workspace::Tasks => {
-                if let Some(item) = self.current_task().cloned() {
+                if let Some(item) = self.inspector_target_task().cloned() {
                     self.open_task_target(&item);
                 }
             }
             KeyCode::Char('E') => {
                 if self.workspace == Workspace::Tasks {
-                    if let Some(item) = self.current_task().cloned() {
+                    if let Some(ed) = self.task_editor.as_ref().filter(|e| e.dirty) {
+                        self.input_mode =
+                            InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges {
+                                title: ed.target_title.clone(),
+                            });
+                        return;
+                    }
+                    if let Some(item) = self.inspector_target_task().cloned() {
                         self.pending_editor = Some(ExternalEditorRequest::TaskDescription {
                             item_id: item.id,
                             item_title: item.title,
@@ -5113,7 +5898,7 @@ impl App {
                 if field == TaskField::Description {
                     self.open_task_desc_editor();
                 } else if field == TaskField::AddLog {
-                    if let Some(item) = self.current_task().cloned() {
+                    if let Some(item) = self.inspector_target_task().cloned() {
                         self.open_capture(
                             CaptureKind::TaskLog {
                                 item_id: item.id,
@@ -5147,9 +5932,26 @@ impl App {
     }
 
     fn open_task_desc_editor(&mut self) {
-        let Some(item) = self.current_task().cloned() else {
+        let Some(item) = self.inspector_target_task().cloned() else {
             return;
         };
+        if let Some(ref existing) = self.task_editor {
+            if existing.target_path == item.id {
+                self.inspector.visible = true;
+                if self.tasks.view == TasksView::Board {
+                    self.board_inspector_open = true;
+                }
+                self.focus = Focus::TaskDescEditor;
+                return;
+            }
+            if existing.dirty {
+                let title = existing.target_title.clone();
+                self.input_mode =
+                    InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges { title });
+                return;
+            }
+        }
+
         // Scope `[[` wikilink autocomplete to the task's KB ref or nearest ancestor's KB ref.
         let scope_hint = item
             .kb_ref
@@ -5180,33 +5982,40 @@ impl App {
     }
 
     fn save_task_desc_editor(&mut self) -> bool {
-        let Some((item_id, new_body)) = self
+        let Some((item_id, base_body, new_body)) = self
             .task_editor
             .as_ref()
-            .map(|ed| (ed.target_path.clone(), ed.text()))
+            .map(|ed| (ed.target_path.clone(), ed.base_body.clone(), ed.text()))
         else {
             return false;
         };
-        let desc_patch = if new_body.trim().is_empty() {
-            PatchField::Clear
-        } else {
-            PatchField::Set(new_body)
-        };
-        match self.bridge.notebook().update(
-            &item_id,
-            UpdatePatch {
-                description: desc_patch,
-                ..Default::default()
-            },
-        ) {
+        match self
+            .bridge
+            .notebook()
+            .replace_text(&item_id, &base_body, &new_body, false)
+        {
             Ok(updated) => {
                 if let Some(ref mut ed) = self.task_editor {
+                    ed.base_body = updated.body.clone();
                     ed.mark_saved();
                 }
                 self.inspector.saved_flash = Some(Instant::now());
                 let _ = self.refresh_all();
-                self.set_toast(format!("Saved description for “{}”", updated.title), ToastLevel::Ok);
+                self.set_toast(
+                    format!("Saved description for “{}”", updated.title),
+                    ToastLevel::Ok,
+                );
                 true
+            }
+            Err(BnError::Conflict(msg)) => {
+                if let Some(ref mut ed) = self.task_editor {
+                    ed.dirty = true;
+                }
+                self.set_toast(
+                    format!("Conflict: {msg} (draft kept open)"),
+                    ToastLevel::Error,
+                );
+                false
             }
             Err(e) => {
                 self.set_toast(format!("Save failed: {e}"), ToastLevel::Error);
@@ -5258,7 +6067,11 @@ impl App {
         let was_tree_cell = self.inspector.return_to_tree_cell;
         let edited_id = match &self.inspector.draft {
             Some(InspectorDraft::Task(d)) => Some(d.item_id.clone()),
-            _ => None,
+            _ => self.inspector.editing_target_id.clone(),
+        };
+        let edited_kb = match &self.inspector.draft {
+            Some(InspectorDraft::Kb(d)) => Some(d.path.clone()),
+            _ => self.inspector.editing_kb_path.clone(),
         };
         let ok = self.save_inspector_draft();
         if ok {
@@ -5273,10 +6086,15 @@ impl App {
                 self.inspector.return_to_tree_cell = was_tree_cell;
                 self.focus = return_focus;
                 if let Some(id) = edited_id {
+                    self.inspector.editing_target_id = Some(id.clone());
+                    self.inspector.editing_kb_path = None;
                     self.inspector.draft = Some(InspectorDraft::Task(TaskInspectorDraft::new(id)));
                 } else if self.workspace == Workspace::Kb {
-                    if let Some(path) = self.kb.current_entry.as_ref().map(|e| e.path().to_string())
-                    {
+                    if let Some(path) = edited_kb.or_else(|| {
+                        self.kb.current_entry.as_ref().map(|e| e.path().to_string())
+                    }) {
+                        self.inspector.editing_kb_path = Some(path.clone());
+                        self.inspector.editing_target_id = None;
                         self.inspector.draft =
                             Some(InspectorDraft::Kb(KbInspectorDraft::new(path)));
                     }
@@ -5287,7 +6105,7 @@ impl App {
     }
 
     fn toggle_task_focus_field(&mut self) {
-        let Some(base) = self.current_task().cloned() else {
+        let Some(base) = self.inspector_target_task().cloned() else {
             return;
         };
         let cur_focus = self
@@ -5611,7 +6429,8 @@ impl App {
 
         match self.workspace {
             Workspace::Tasks => {
-                let Some(base) = self.current_task().cloned() else {
+                let Some(base) = self.inspector_target_task().cloned() else {
+                    self.clear_inspector_edit_state();
                     self.focus = self.primary_focus_for_current_view();
                     return;
                 };
@@ -5679,7 +6498,8 @@ impl App {
                 self.save_inspector_draft_in_place();
             }
             Workspace::Kb => {
-                let Some(base) = self.kb.current_entry.clone() else {
+                let Some(base) = self.inspector_target_kb_entry() else {
+                    self.clear_inspector_edit_state();
                     self.focus = Focus::KbEntries;
                     return;
                 };
@@ -5889,7 +6709,7 @@ impl App {
                 _ => Vec::new(),
             }
         } else {
-            let Some(ref entry) = self.kb.current_entry else {
+            let Some(ref entry) = self.inspector_target_kb_entry() else {
                 return Vec::new();
             };
             let fields = kb_fields_for(entry);
@@ -5900,7 +6720,9 @@ impl App {
                     self.tag_completions(last.trim_start_matches('#'), false)
                 }
                 KbMetaField::Topics => {
-                    let last = draft.rsplit([',', ' ']).next().unwrap_or("");
+                    let byte_idx = self.inspector.editor.byte_index();
+                    let before = &self.inspector.editor.input[..byte_idx];
+                    let last = before.rsplit([',', ' ']).next().unwrap_or("");
                     self.scope_completions(last)
                 }
                 _ => Vec::new(),
@@ -6030,7 +6852,7 @@ impl App {
     fn commit_inspector_field_edit(&mut self) -> bool {
         let draft_text = self.inspector.editor.input.clone();
         if self.workspace == Workspace::Tasks {
-            let Some(base) = self.current_task().cloned() else {
+            let Some(base) = self.inspector_target_task().cloned() else {
                 return false;
             };
             let field = TaskField::ALL[self.inspector.field_idx.min(TaskField::ALL.len() - 1)];
@@ -6154,7 +6976,7 @@ impl App {
             self.inspector.editor.clear();
             true
         } else {
-            let Some(base) = self.kb.current_entry.clone() else {
+            let Some(base) = self.inspector_target_kb_entry() else {
                 return false;
             };
             let fields = kb_fields_for(&base);
@@ -6442,7 +7264,7 @@ impl App {
                 }
                 Workspace::Kb => {
                     self.kb.search_query = q;
-                    let _ = self.refresh_kb();
+                    self.refresh_kb_search_only();
                 }
             }
         }
@@ -6506,19 +7328,22 @@ impl App {
         if let ConfirmAction::DiscardInspectorChanges { .. } = action {
             match key.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => {
-                    self.save_inspector_draft();
+                    if self.save_inspector_draft() && self.pending_quit_after_discard {
+                        self.request_quit();
+                    } else {
+                        self.pending_quit_after_discard = false;
+                    }
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.inspector.draft = None;
-                    self.inspector.dropdown = None;
-                    self.inspector.return_to_tree_cell = false;
-                    self.inspector.editor.clear();
-                    self.inspector.field_error = None;
-                    self.inspector.live_hint = None;
+                    self.clear_inspector_edit_state();
                     self.focus = self.primary_focus_for_current_view();
                     self.set_toast("Discarded unsaved edits", ToastLevel::Info);
+                    if self.pending_quit_after_discard {
+                        self.request_quit();
+                    }
                 }
                 _ => {
+                    self.pending_quit_after_discard = false;
                     // Keep editing in `Focus::InspectorFieldSelect`.
                 }
             }
@@ -6531,14 +7356,23 @@ impl App {
                     if self.save_task_desc_editor() {
                         self.task_editor = None;
                         self.focus = Focus::InspectorFieldSelect;
+                        if self.pending_quit_after_discard {
+                            self.request_quit();
+                        }
+                    } else {
+                        self.pending_quit_after_discard = false;
                     }
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.task_editor = None;
                     self.focus = Focus::InspectorFieldSelect;
                     self.set_toast("Discarded description edits", ToastLevel::Info);
+                    if self.pending_quit_after_discard {
+                        self.request_quit();
+                    }
                 }
                 _ => {
+                    self.pending_quit_after_discard = false;
                     // Keep editing in `Focus::TaskDescEditor`.
                 }
             }
@@ -6551,14 +7385,23 @@ impl App {
                     if self.save_active_editor() {
                         self.editor = None;
                         self.focus = Focus::KbPreview;
+                        if self.pending_quit_after_discard {
+                            self.request_quit();
+                        }
+                    } else {
+                        self.pending_quit_after_discard = false;
                     }
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.editor = None;
                     self.focus = Focus::KbPreview;
                     self.set_toast("Discarded unsaved edits", ToastLevel::Info);
+                    if self.pending_quit_after_discard {
+                        self.request_quit();
+                    }
                 }
                 _ => {
+                    self.pending_quit_after_discard = false;
                     // Keep editing in `Focus::KbEditor`.
                 }
             }
@@ -6624,22 +7467,27 @@ impl App {
     }
 
     fn handle_doctor_key(&mut self, key: KeyEvent) {
-        let InputMode::Doctor { ref mut scroll, ref lines } = self.input_mode else {
+        let InputMode::Doctor { ref mut scroll, .. } = self.input_mode else {
             return;
         };
-        let max_scroll = lines.len().saturating_sub(1) as u16;
         match key.code {
             KeyCode::Down => {
-                *scroll = (*scroll + 1).min(max_scroll);
+                *scroll = scroll.saturating_add(1);
             }
             KeyCode::Up => {
                 *scroll = scroll.saturating_sub(1);
             }
             KeyCode::PageDown => {
-                *scroll = (*scroll + 10).min(max_scroll);
+                *scroll = scroll.saturating_add(10);
             }
             KeyCode::PageUp => {
                 *scroll = scroll.saturating_sub(10);
+            }
+            KeyCode::Home => {
+                *scroll = 0;
+            }
+            KeyCode::End => {
+                *scroll = u16::MAX;
             }
             KeyCode::Char('q') | KeyCode::Enter => {
                 self.input_mode = InputMode::Normal;
@@ -6969,26 +7817,24 @@ impl App {
             }
         }
 
-        if let Ok(all_entries) = self.bridge.vault_mut().list_entries(&KbFilter::default()) {
-            for e in all_entries {
-                let target = match &e {
-                    KbEntry::Source(s) => s.slug.clone(),
-                    KbEntry::Doc(d) => d.path.strip_suffix(".md").unwrap_or(&d.path).to_string(),
+        for e in &self.kb_all_entries {
+            let target = match e {
+                KbEntry::Source(s) => s.slug.clone(),
+                KbEntry::Doc(d) => d.path.strip_suffix(".md").unwrap_or(&d.path).to_string(),
+            };
+            if q.is_empty() || fold(&target).contains(&q) || fold(e.title()).contains(&q) {
+                let ins = if wrap_brackets {
+                    format!("[[{target}]]")
+                } else {
+                    target.clone()
                 };
-                if q.is_empty() || fold(&target).contains(&q) || fold(e.title()).contains(&q) {
-                    let ins = if wrap_brackets {
-                        format!("[[{target}]]")
-                    } else {
-                        target.clone()
-                    };
-                    out.push(CompletionItem {
-                        insert: ins,
-                        label: format!("[[{target}]]"),
-                        detail: e.title().to_string(),
-                    });
-                    if out.len() >= 12 {
-                        break;
-                    }
+                out.push(CompletionItem {
+                    insert: ins,
+                    label: format!("[[{target}]]"),
+                    detail: e.title().to_string(),
+                });
+                if out.len() >= 12 {
+                    break;
                 }
             }
         }
@@ -7211,9 +8057,13 @@ impl App {
 
     fn finish_task_capture(&mut self, created: Item) {
         let title = created.title.clone();
+        let created_id = created.id.clone();
         self.input_mode = InputMode::Normal;
         self.capture.clear();
-        self.tasks.selected_id = Some(created.id);
+        if self.tasks.view == TasksView::Now && created.due.is_none() && created.start.is_none() {
+            self.tasks.undated_folded = false;
+        }
+        self.tasks.selected_id = Some(created_id);
         let _ = self.refresh_all();
         self.set_toast(format!("Added “{title}”"), ToastLevel::Ok);
     }
@@ -7247,14 +8097,28 @@ impl App {
             None,
         ) {
             Ok(doc) => {
+                let created_path = doc.path.clone();
                 self.input_mode = InputMode::Normal;
                 self.capture.clear();
-                self.kb.selected_path = Some(doc.path.clone());
+                self.kb.selected_path = Some(created_path.clone());
                 self.focus = Focus::KbPreview;
                 let _ = self.refresh_kb();
-                self.set_toast(format!("Created {}", doc.path), ToastLevel::Ok);
+                let visible_now = self.kb.selected_path.as_deref() == Some(created_path.as_str());
+                if visible_now {
+                    self.set_toast(format!("Created {created_path}"), ToastLevel::Ok);
+                } else {
+                    let filter_desc = if self.kb.selected_scope.is_some() {
+                        format!("{} filter", self.kb.scope_filter.label())
+                    } else {
+                        format!("{} lens", self.kb.lens.label())
+                    };
+                    self.set_toast(
+                        format!("Created {created_path} (hidden by {filter_desc} — press 1 for All)"),
+                        ToastLevel::Ok,
+                    );
+                }
                 if open_editor {
-                    self.edit_current_in_external_editor();
+                    self.edit_kb_path_in_external_editor(&created_path);
                 }
             }
             Err(e) => self.capture.error = Some(e.to_string()),
@@ -7377,6 +8241,10 @@ impl App {
 
         match verb.as_str() {
             "q" | "quit" | "exit" => {
+                self.request_quit();
+            }
+            "q!" | "quit!" | "exit!" => {
+                self.pending_quit_after_discard = false;
                 self.should_quit = true;
             }
             "theme" => {
@@ -7522,7 +8390,7 @@ impl App {
                 }
             },
             "help" => {
-                self.input_mode = InputMode::Help;
+                self.open_help_overlay();
             }
             other => {
                 self.set_toast(format!("Unknown command :{other}"), ToastLevel::Warn);
@@ -7532,7 +8400,7 @@ impl App {
 
     fn toggle_kb_mine(&mut self) {
         self.kb.include_full_text = !self.kb.include_full_text;
-        let _ = self.refresh_kb();
+        self.refresh_kb_search_only();
         let msg = if self.kb.include_full_text {
             "KB search: notes + extracted source full text"
         } else {
@@ -7693,7 +8561,12 @@ impl App {
                         .into_iter()
                         .next()
                         .ok_or_else(|| BnError::not_found(format!("there is no revision “{r}”")))?,
-                    None => find_last_undoable_kb_commit(&hist)?,
+                    None => {
+                        let commits = hist.log(None, None, None, None)?;
+                        crate::tasks::history::find_last_undoable_commit(&commits, "kb")
+                            .cloned()
+                            .ok_or_else(|| BnError::invalid("there is nothing left to undo in KB"))?
+                    }
                 };
 
                 if commit.op == "init" {
@@ -7798,21 +8671,23 @@ impl App {
 
         let mut restored_count = 0usize;
         let mut kb_to_restore: Vec<(String, String)> = Vec::new();
+        let has_task_items = commit
+            .paths
+            .keys()
+            .any(|p| p.starts_with("items/") && p.ends_with(".yaml"));
+
+        if has_task_items {
+            match self.bridge.notebook().restore_commit_items(rev) {
+                Ok(n) => restored_count += n,
+                Err(e) => {
+                    self.set_toast(e.to_string(), ToastLevel::Error);
+                    return;
+                }
+            }
+        }
 
         for (path, (before, after)) in &commit.paths {
-            if let Some(id) = path
-                .strip_prefix("items/")
-                .and_then(|s| s.strip_suffix(".yaml"))
-            {
-                let res = if after.is_some() {
-                    self.bridge.notebook().restore(id, Some(rev))
-                } else {
-                    self.bridge.notebook().restore(id, None)
-                };
-                if res.is_ok() {
-                    restored_count += 1;
-                }
-            } else if path.starts_with("kb/") && !path.starts_with("kb/sources/files/") {
+            if path.starts_with("kb/") && !path.starts_with("kb/sources/files/") {
                 if let Some(sha) = after.as_ref().or(before.as_ref()) {
                     kb_to_restore.push((path.clone(), sha.clone()));
                 }
@@ -7877,15 +8752,10 @@ impl App {
     // =========================================================================
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // Handle scroll wheel even inside Doctor overlay.
-        if let InputMode::Doctor {
-            ref mut scroll,
-            ref lines,
-        } = self.input_mode
-        {
-            let max_s = lines.len().saturating_sub(1) as u16;
+        // Handle scroll wheel & close inside Doctor overlay.
+        if let InputMode::Doctor { ref mut scroll, .. } = self.input_mode {
             match mouse.kind {
-                MouseEventKind::ScrollDown => *scroll = (*scroll + 3).min(max_s),
+                MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3),
                 MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.input_mode = InputMode::Normal;
@@ -7895,10 +8765,21 @@ impl App {
             return;
         }
 
-        if self.input_mode == InputMode::Help {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.input_mode = InputMode::Normal;
+        // Handle scroll wheel & close inside Help overlay.
+        if let InputMode::Help { ref mut scroll } = self.input_mode {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3),
+                MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.input_mode = InputMode::Normal;
+                }
+                _ => {}
             }
+            return;
+        }
+
+        // Do NOT mutate list selection underneath an open Capture / Search / Command / Confirm bar!
+        if self.input_mode != InputMode::Normal {
             return;
         }
 
@@ -8089,21 +8970,6 @@ impl App {
         self.inspector.scroll = 0;
     }
 
-    fn move_kb_scope(&mut self, step: isize) {
-        let len = self.kb.scope_rows.len();
-        if len == 0 {
-            return;
-        }
-        let mut next = (self.kb.scope_idx as isize + step).clamp(0, len as isize - 1) as usize;
-        if matches!(self.kb.scope_rows.get(next), Some(ScopeRow::Divider)) {
-            let shifted = (next as isize + step.signum()).clamp(0, len as isize - 1) as usize;
-            next = shifted;
-        }
-        if !matches!(self.kb.scope_rows.get(next), Some(ScopeRow::Divider)) {
-            self.select_kb_scope_row(next, false);
-        }
-    }
-
     fn move_kb_entry(&mut self, step: isize) {
         let paths: Vec<String> = if !self.kb.search_query.is_empty() {
             self.kb.search_hits.iter().map(|h| h.path.clone()).collect()
@@ -8134,7 +9000,33 @@ impl App {
             }
             return;
         }
+
         let pane = self.regions.pane_at(col, row).unwrap_or(self.focus);
+
+        // Lock edit target identity: while actively editing a field/cell in Inspector or TreeCellEdit,
+        // mouse-wheel events over list panes MUST NOT mutate `selected_id` or `kb.selected_path`!
+        let lock_selection = matches!(
+            self.focus,
+            Focus::InspectorFieldEdit
+                | Focus::InspectorFieldSelect
+                | Focus::TreeCellEdit
+                | Focus::InspectorDropdown
+        );
+        if lock_selection
+            && !matches!(
+                pane,
+                Focus::InspectorView
+                    | Focus::InspectorFieldSelect
+                    | Focus::InspectorFieldEdit
+                    | Focus::InspectorDropdown
+                    | Focus::KbPreview
+                    | Focus::TaskDescEditor
+                    | Focus::KbEditor
+            )
+        {
+            return;
+        }
+
         match pane {
             Focus::CalendarGrid => {
                 // Smoothly scroll 1 week row per wheel tick instead of jumping full months.
@@ -8174,6 +9066,7 @@ impl App {
                 if self.workspace == Workspace::Kb {
                     self.kb.preview_scroll = add_u16_signed(self.kb.preview_scroll, delta);
                 } else {
+                    self.inspector.follow_field = false;
                     self.inspector.scroll = add_u16_signed(self.inspector.scroll, delta);
                 }
             }
@@ -8184,12 +9077,14 @@ impl App {
                 if let Some(ref mut ed) = self.task_editor {
                     let max_scroll = ed.lines.len().saturating_sub(1);
                     ed.scroll = add_usize_signed(ed.scroll, delta).min(max_scroll);
+                    ed.follow_cursor = false;
                 }
             }
             Focus::KbEditor => {
                 if let Some(ref mut ed) = self.editor {
                     let max_scroll = ed.lines.len().saturating_sub(1);
                     ed.scroll = add_usize_signed(ed.scroll, delta).min(max_scroll);
+                    ed.follow_cursor = false;
                 }
             }
             Focus::PinnedPane => {
@@ -8204,8 +9099,10 @@ impl App {
                 }
             }
             Focus::KbScopes => {
-                let step = delta.signum() as isize;
-                self.move_kb_scope(step);
+                // Scroll the Scopes viewport without silently switching the active scope!
+                let max_scroll = self.kb.scope_rows.len().saturating_sub(1);
+                self.kb.scope_scroll = add_usize_signed(self.kb.scope_scroll, delta).min(max_scroll);
+                self.kb.scope_scroll_manual = true;
             }
             Focus::KbEntries => {
                 let step = delta.signum() as isize;
@@ -8267,6 +9164,59 @@ impl App {
             self.last_click = Some((now, col, row, target.clone()));
         }
 
+        // Clicking outside an open dropdown dismisses it cleanly without leaking to fields underneath!
+        if self.focus == Focus::InspectorDropdown
+            && !matches!(target, HitTarget::DropdownOption { .. })
+        {
+            self.inspector.dropdown = None;
+            self.focus = self.inspector_return_focus();
+            return;
+        }
+
+        // Guard dirty TaskDescEditor against task/view/tab clicks that would hide or switch away.
+        if let Some(title) = self
+            .task_editor
+            .as_ref()
+            .filter(|e| e.dirty)
+            .map(|e| e.target_title.clone())
+        {
+            if matches!(target, HitTarget::Pane(Focus::TaskDescEditor)) {
+                self.focus = Focus::TaskDescEditor;
+                return;
+            }
+            if !matches!(target, HitTarget::ToggleSound | HitTarget::ToggleLegend) {
+                self.input_mode =
+                    InputMode::Confirm(ConfirmAction::DiscardTaskDescChanges { title });
+                return;
+            }
+        }
+
+        // While actively typing in an Inspector field, clicking another Inspector field or outside
+        // commits the typed input first (keeping focus on validation error) instead of wiping it!
+        if self.focus == Focus::InspectorFieldEdit {
+            if let HitTarget::InspectorField { idx } = target {
+                if idx == self.inspector.field_idx {
+                    return;
+                }
+                if !self.commit_inspector_field_edit() {
+                    return;
+                }
+                if !self.save_inspector_draft_in_place() {
+                    return;
+                }
+            } else {
+                if !self.commit_inspector_field_edit() {
+                    return;
+                }
+                if !self.save_inspector_draft() {
+                    return;
+                }
+                if matches!(target, HitTarget::Pane(Focus::InspectorView)) {
+                    return;
+                }
+            }
+        }
+
         // Clicking outside Inspector while unsaved edits exist prompts instead of silently discarding.
         if self.inspector.has_unsaved_edits()
             && !matches!(
@@ -8280,21 +9230,19 @@ impl App {
             return;
         }
 
-        // Clicking outside an open dropdown closes it cleanly without saving.
-        if self.focus == Focus::InspectorDropdown
-            && !matches!(target, HitTarget::DropdownOption { .. })
+        // Close a clean (non-dirty) task description editor when clicking onto another task/view.
+        if self.task_editor.as_ref().is_some_and(|e| !e.dirty)
+            && matches!(
+                target,
+                HitTarget::TreeRow { .. }
+                    | HitTarget::NowRow { .. }
+                    | HitTarget::CalendarCell { .. }
+                    | HitTarget::CalendarAgendaRow { .. }
+                    | HitTarget::BoardCard { .. }
+                    | HitTarget::TasksViewTab(_)
+            )
         {
-            self.inspector.dropdown = None;
-            self.focus = Focus::InspectorFieldSelect;
-        }
-
-        // Clicking workspace navigation exits inline field draft cleanly.
-        if self.focus == Focus::InspectorFieldEdit
-            && !matches!(target, HitTarget::InspectorField { .. })
-        {
-            self.inspector.editor.clear();
-            self.inspector.field_error = None;
-            self.inspector.live_hint = None;
+            self.task_editor = None;
         }
 
         match target {
@@ -8314,7 +9262,8 @@ impl App {
                     self.zoom_to_root();
                 } else {
                     self.kb.selected_scope = None;
-                    let _ = self.refresh_kb();
+                    self.kb.scope_scroll_manual = false;
+                    self.refilter_kb_from_cache();
                 }
             }
             HitTarget::BreadcrumbItem(val) => {
@@ -8322,13 +9271,12 @@ impl App {
                     self.zoom_into(&val);
                 } else {
                     self.kb.selected_scope = Some(val);
-                    let _ = self.refresh_kb();
+                    self.kb.scope_scroll_manual = false;
+                    self.refilter_kb_from_cache();
                 }
             }
             HitTarget::ClearFilters => {
-                if self.clear_active_filters() {
-                    self.set_toast("Filters cleared", ToastLevel::Info);
-                }
+                self.handle_esc();
             }
             HitTarget::ToggleSound => {
                 self.toggle_sound();
@@ -8339,6 +9287,8 @@ impl App {
             HitTarget::Pane(pane_focus) => {
                 if pane_focus == Focus::KbEditor && self.editor.is_none() {
                     self.focus = Focus::KbPreview;
+                } else if pane_focus == Focus::TaskDescEditor && self.task_editor.is_none() {
+                    self.focus = Focus::Main;
                 } else if pane_focus == Focus::InspectorView && self.workspace == Workspace::Tasks {
                     // Clicking blank Inspector space doesn't enter a weird read-only RHS highlight
                     // (clicking any specific field enters inline edit directly).
@@ -8696,28 +9646,192 @@ fn build_commit_unified_diff(
     out.trim_end().to_string()
 }
 
-fn find_last_undoable_kb_commit(hist: &crate::tasks::history::History) -> Result<Commit> {
-    let commits = hist.log(None, None, None, None)?;
-    let mut undone: HashSet<String> = HashSet::new();
+fn tasks_for_kb_entry_fast(
+    snap: &Snapshot,
+    lookup: Option<&VaultLookup>,
+    scope_or_path: &str,
+    include_closed: bool,
+) -> Vec<ItemView> {
+    let normalize_ref = |raw: &str| -> String {
+        let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
+        let before_alias = trimmed.split('|').next().unwrap_or(trimmed);
+        let before_anchor = before_alias.split('#').next().unwrap_or(before_alias).trim();
+        let s = before_anchor.replace('\\', "/");
+        let s = s
+            .strip_prefix("kb:")
+            .or_else(|| s.strip_prefix("kb/"))
+            .unwrap_or(&s);
+        s.trim_matches('/').to_string()
+    };
+    let normalize_scope = |raw: &str| -> String {
+        let norm = normalize_ref(raw);
+        let low = norm.to_ascii_lowercase();
+        let stripped = if low.ends_with("/index.md") {
+            &norm[..norm.len() - "/index.md".len()]
+        } else if low.ends_with("/index") {
+            &norm[..norm.len() - "/index".len()]
+        } else {
+            &norm
+        };
+        normalize_topic(stripped)
+    };
+    fn strip_md(p: &str) -> &str {
+        p.strip_suffix(".md")
+            .or_else(|| p.strip_suffix(".MD"))
+            .unwrap_or(p)
+    }
+    let is_specific = |p: &str| -> bool {
+        let low = p.to_ascii_lowercase();
+        low.ends_with(".md") && !low.ends_with("/index.md")
+    };
+    let ref_matches = |item_ref: &str,
+                       target_norm: &str,
+                       target_stem: &str,
+                       target_scope: Option<&str>|
+     -> bool {
+        let item_norm = normalize_ref(item_ref);
+        let item_stem = strip_md(&item_norm);
+        if fold(&item_norm) == fold(target_norm) || fold(item_stem) == fold(target_stem) {
+            return true;
+        }
+        if let Some(src_slug) = target_norm
+            .strip_prefix("sources/")
+            .and_then(|s| s.strip_suffix(".md"))
+        {
+            if fold(&item_norm) == fold(src_slug) {
+                return true;
+            }
+        }
+        if let Some(sc) = target_scope {
+            if !sc.is_empty() {
+                let item_sc = normalize_scope(&item_norm);
+                if topic_matches_scope(&item_sc, sc) {
+                    return true;
+                }
+                if let Some((dir, _)) = item_norm.rsplit_once('/') {
+                    if topic_matches_scope(&normalize_topic(dir), sc) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
 
-    for commit in commits {
-        if undone.contains(&commit.rev) || commit.paths.is_empty() {
+    let raw_trimmed = scope_or_path.trim().trim_matches(|c| c == '[' || c == ']');
+    let raw_has_md = raw_trimmed.to_ascii_lowercase().ends_with(".md");
+    let raw_scope = normalize_scope(raw_trimmed);
+
+    let target_norm = if let Some(lk) = lookup {
+        if let Ok(meta) = lk.resolve_exact_meta(raw_trimmed) {
+            if !raw_has_md && meta.path.to_ascii_lowercase().ends_with("/index.md") {
+                raw_scope.clone()
+            } else {
+                meta.path.clone()
+            }
+        } else if !raw_has_md && lk.has_scope(&raw_scope) {
+            raw_scope.clone()
+        } else if let Ok(meta) = lk.resolve_fuzzy_meta(raw_trimmed) {
+            meta.path.clone()
+        } else {
+            normalize_ref(raw_trimmed)
+        }
+    } else {
+        normalize_ref(raw_trimmed)
+    };
+
+    let is_specific_file = is_specific(&target_norm);
+    let target_stem = strip_md(&target_norm);
+    let target_scope = if is_specific_file {
+        None
+    } else {
+        Some(normalize_scope(&target_norm))
+    };
+
+    let mut seen = HashSet::new();
+    let mut matched: Vec<&Item> = Vec::new();
+
+    for item in snap.items() {
+        if !include_closed && !snap.is_live(item) {
             continue;
         }
-        if let Some(ref u) = commit.undoes {
-            undone.insert(u.clone());
-            continue;
+        let direct_match = item.kb_ref.as_deref().is_some_and(|r| {
+            if ref_matches(r, &target_norm, target_stem, target_scope.as_deref()) {
+                return true;
+            }
+            if let Some(lk) = lookup {
+                if let Ok(meta) = lk.resolve_exact_meta(r) {
+                    if fold(&meta.path) == fold(&target_norm) {
+                        return true;
+                    }
+                    if let Some(sc) = target_scope.as_deref() {
+                        if !sc.is_empty()
+                            && meta.topics.iter().any(|t| topic_matches_scope(t, sc))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        });
+
+        let child_overrides_specific = is_specific_file
+            && item
+                .kb_ref
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty());
+
+        let ancestor_match = if direct_match {
+            true
+        } else if child_overrides_specific {
+            false
+        } else {
+            snap.ancestors(&item.id).iter().any(|anc| {
+                anc.kb_ref.as_deref().is_some_and(|r| {
+                    ref_matches(r, &target_norm, target_stem, target_scope.as_deref())
+                })
+            })
+        };
+
+        if ancestor_match && seen.insert(item.id.clone()) {
+            matched.push(item);
         }
-        if commit.plane != "kb" || commit.op == "init" {
-            continue;
-        }
-        if !commit.paths.keys().any(|p| p.starts_with("kb/")) {
-            continue;
-        }
-        return Ok(commit);
     }
 
-    Err(BnError::invalid("there is nothing left to undo in KB"))
+    matched.sort_by(|a, b| {
+        let a_live = snap.is_live(a);
+        let b_live = snap.is_live(b);
+        b_live
+            .cmp(&a_live)
+            .then_with(|| b.focus.cmp(&a.focus))
+            .then_with(|| {
+                let a_act = snap.state(a) == State::Active;
+                let b_act = snap.state(b) == State::Active;
+                b_act.cmp(&a_act)
+            })
+            .then_with(|| {
+                let a_date = snap.current(a).unwrap_or_else(|| "9999-99-99".to_string());
+                let b_date = snap.current(b).unwrap_or_else(|| "9999-99-99".to_string());
+                a_date.cmp(&b_date)
+            })
+            .then_with(|| fold(&a.title).cmp(&fold(&b.title)))
+    });
+
+    matched.into_iter().map(|i| snap.describe(i)).collect()
+}
+
+fn sanitize_single_line_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn validate_blockers(
@@ -8876,21 +9990,21 @@ fn accept_editor_completion(state: &mut CaptureState) {
     let end_byte = state.byte_index();
     let prefix = &state.input[..end_byte];
 
-    let after_ws = || {
+    let after_delim = || {
         prefix
             .char_indices()
             .rev()
-            .find(|&(_, c)| c.is_whitespace())
+            .find(|&(_, c)| c.is_whitespace() || c == ',')
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0)
     };
 
     let start_byte = if item.insert.starts_with("[[") {
-        prefix.rfind("[[").unwrap_or_else(after_ws)
+        prefix.rfind("[[").unwrap_or_else(after_delim)
     } else if prefix.starts_with(':') && !prefix[1..].contains(char::is_whitespace) {
         1
     } else {
-        after_ws()
+        after_delim()
     };
 
     let mut replacement = item.insert;
@@ -8909,7 +10023,7 @@ fn accept_editor_completion(state: &mut CaptureState) {
 }
 
 fn command_completions(prefix: &str) -> Vec<CompletionItem> {
-    const CMDS: [(&str, &str); 10] = [
+    const CMDS: [(&str, &str); 11] = [
         ("theme", "Toggle dark / light theme (or :theme dark|light)"),
         ("sound", "Toggle tactile click sound (or :sound on|off)"),
         ("doctor", "Run Plane 1 + KB + Bridge health diagnostics"),
@@ -8918,7 +10032,8 @@ fn command_completions(prefix: &str) -> Vec<CompletionItem> {
         ("mine", "Toggle KB full-text vs personal notes search"),
         ("zoom ", "Hoist Tasks views into a container (:zoom <place>)"),
         ("open", "Open current task link or KB artifact natively"),
-        ("q", "Quit bn"),
+        ("q", "Quit bn (prompts if unsaved edits exist)"),
+        ("q!", "Force quit bn immediately (discards unsaved edits)"),
         ("quit", "Quit bn"),
     ];
     let q = prefix.to_ascii_lowercase();

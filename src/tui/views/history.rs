@@ -11,7 +11,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::tasks::history::Commit;
 use crate::tui::state::{Focus, HistoryPlaneFilter, HitTarget, LayoutRegions, TasksState};
 use crate::tui::theme::Theme;
-use crate::tui::views::{pane_block, pane_title, render_scrollbar, short_timestamp, truncate_width};
+use crate::tui::views::{
+    pane_block, pane_title, render_scrollbar, short_timestamp, truncate_width, wrapped_line_count,
+};
 
 /// Filter `tasks.commits` by `tasks.history_plane` and `tasks.search_query`.
 pub fn filtered_commits(tasks: &TasksState) -> Vec<&Commit> {
@@ -292,12 +294,13 @@ pub fn render_history_list(
     );
 }
 
-/// Render right-hand live diff pane for View 5 (`History`).
+/// Render right-hand live diff pane for View 5 (`History`), clamping `history_diff_scroll`
+/// against true wrapped line counts.
 #[allow(clippy::too_many_arguments)]
 pub fn render_history_diff(
     frame: &mut Frame,
     area: Rect,
-    tasks: &TasksState,
+    tasks: &mut TasksState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -426,14 +429,15 @@ pub fn render_history_diff(
         }
     }
 
-    let total = lines.len();
+    let total = wrapped_line_count(&lines, inner.width);
     let viewport = inner.height as usize;
     let clamped_scroll = (tasks.history_diff_scroll as usize).min(total.saturating_sub(viewport));
+    tasks.history_diff_scroll = clamped_scroll as u16;
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((clamped_scroll as u16, 0)),
+            .scroll((tasks.history_diff_scroll, 0)),
         inner,
     );
     render_scrollbar(frame, area, total, viewport, clamped_scroll, theme);
@@ -510,7 +514,7 @@ mod tests {
                     render_history_diff(
                         frame,
                         frame.area(),
-                        &tasks,
+                        &mut tasks,
                         Focus::HistoryDiff,
                         &theme,
                         &mut regions,

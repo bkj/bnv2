@@ -220,8 +220,9 @@ pub fn render_task_inspector(
     let viewport = inner.height as usize;
     let max_scroll = total.saturating_sub(viewport);
 
-    // Auto-scroll when navigating RHS fields/sections so Description and + Add log stay in view!
-    if focus.is_inspector_edit() && viewport > 0 {
+    // Auto-scroll ONLY when keyboard navigation moved fields (`follow_field == true`) so
+    // mouse-wheel / Ctrl-d / Ctrl-u scrolling is never snapped back on the next frame!
+    if focus.is_inspector_edit() && inspector.follow_field && viewport > 0 {
         if let Some((sel_line, _)) = field_lines
             .iter()
             .copied()
@@ -234,28 +235,31 @@ pub fn render_task_inspector(
                 inspector.scroll = sel_line.saturating_add(1).saturating_sub(viewport) as u16;
             }
         }
+        inspector.follow_field = false;
     }
     let scroll = (inspector.scroll as usize).min(max_scroll);
     inspector.scroll = scroll as u16;
 
     // Register clickable HitTarget::InspectorField for every visible field row and remember
-    // the screen row of the currently selected field so a dropdown anchors cleanly beneath it.
+    // the screen row of the currently selected field so a dropdown or Tab-completion popup
+    // anchors cleanly beside it.
     let mut selected_field_y: Option<u16> = None;
     for (line_idx, field_idx) in field_lines {
         if line_idx >= scroll && line_idx < scroll.saturating_add(viewport) {
             let y = inner.y.saturating_add((line_idx - scroll) as u16);
+            let field_rect = Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            };
             if field_idx == inspector.field_idx {
                 selected_field_y = Some(y);
+                if focus == Focus::InspectorFieldEdit {
+                    inspector.active_field_rect = Some(field_rect);
+                }
             }
-            regions.push(
-                Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: 1,
-                },
-                HitTarget::InspectorField { idx: field_idx },
-            );
+            regions.push(field_rect, HitTarget::InspectorField { idx: field_idx });
         }
     }
 
@@ -347,6 +351,7 @@ pub fn render_inspector_dropdown(
         height: popup_h,
     };
     frame.render_widget(Clear, popup);
+    regions.push(popup, HitTarget::Pane(Focus::InspectorDropdown));
 
     let block = Block::default()
         .title(Line::from(Span::styled(
@@ -483,34 +488,116 @@ fn wrap_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
     if max_width == 0 || line.width() <= max_width {
         return vec![line];
     }
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w: usize = 0;
 
+    enum Token {
+        Word(Vec<(char, usize, Style)>),
+        Space(Vec<(char, usize, Style)>),
+    }
+
+    let mut tokens: Vec<Token> = Vec::new();
     for span in line.spans {
         let style = span.style;
-        let text = span.content.into_owned();
-        let mut buf = String::new();
-        for ch in text.chars() {
+        for ch in span.content.chars() {
             let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cur_w + cw > max_width && (cur_w > 0 || !buf.is_empty()) {
-                if !buf.is_empty() {
-                    cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
+            let is_ws = ch.is_whitespace();
+            match tokens.last_mut() {
+                Some(Token::Space(v)) if is_ws => v.push((ch, cw, style)),
+                Some(Token::Word(v)) if !is_ws => v.push((ch, cw, style)),
+                _ => {
+                    if is_ws {
+                        tokens.push(Token::Space(vec![(ch, cw, style)]));
+                    } else {
+                        tokens.push(Token::Word(vec![(ch, cw, style)]));
+                    }
                 }
-                if !cur_spans.is_empty() {
-                    out.push(Line::from(std::mem::take(&mut cur_spans)));
-                }
-                cur_w = 0;
             }
-            buf.push(ch);
-            cur_w += cw;
-        }
-        if !buf.is_empty() {
-            cur_spans.push(Span::styled(buf, style));
         }
     }
-    if !cur_spans.is_empty() || out.is_empty() {
-        out.push(Line::from(cur_spans));
+
+    let flush_chars = |buf: &mut Vec<(char, usize, Style)>| -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut run = String::new();
+        let mut cur_style: Option<Style> = None;
+        for (ch, _, st) in buf.drain(..) {
+            if cur_style == Some(st) {
+                run.push(ch);
+            } else {
+                if let Some(prev) = cur_style.take() {
+                    if !run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut run), prev));
+                    }
+                }
+                run.push(ch);
+                cur_style = Some(st);
+            }
+        }
+        if let Some(prev) = cur_style {
+            if !run.is_empty() {
+                spans.push(Span::styled(run, prev));
+            }
+        }
+        Line::from(spans)
+    };
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<(char, usize, Style)> = Vec::new();
+    let mut cur_w: usize = 0;
+
+    for tok in tokens {
+        match tok {
+            Token::Space(chars) => {
+                // Preserve leading indentation on the first line; trim whitespace at wrap breaks.
+                if cur.is_empty() && !out.is_empty() {
+                    continue;
+                }
+                let tw: usize = chars.iter().map(|(_, w, _)| *w).sum();
+                if cur_w + tw <= max_width {
+                    cur.extend(chars);
+                    cur_w += tw;
+                } else if !cur.is_empty() {
+                    out.push(flush_chars(&mut cur));
+                    cur_w = 0;
+                }
+            }
+            Token::Word(chars) => {
+                let tw: usize = chars.iter().map(|(_, w, _)| *w).sum();
+                if cur_w + tw <= max_width {
+                    cur.extend(chars);
+                    cur_w += tw;
+                } else if tw <= max_width {
+                    while cur.last().is_some_and(|(c, _, _)| c.is_whitespace()) {
+                        cur.pop();
+                    }
+                    if !cur.is_empty() {
+                        out.push(flush_chars(&mut cur));
+                    }
+                    cur = chars;
+                    cur_w = tw;
+                } else {
+                    if !cur.is_empty() {
+                        while cur.last().is_some_and(|(c, _, _)| c.is_whitespace()) {
+                            cur.pop();
+                        }
+                        if !cur.is_empty() {
+                            out.push(flush_chars(&mut cur));
+                            cur_w = 0;
+                        }
+                    }
+                    for (ch, cw, st) in chars {
+                        if cur_w + cw > max_width && !cur.is_empty() {
+                            out.push(flush_chars(&mut cur));
+                            cur_w = 0;
+                        }
+                        cur.push((ch, cw, st));
+                        cur_w += cw;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cur.is_empty() || out.is_empty() {
+        out.push(flush_chars(&mut cur));
     }
     out
 }
@@ -1149,7 +1236,7 @@ pub fn render_kb_meta_card(
     area: Rect,
     entry: &KbEntry,
     has_extracted: bool,
-    inspector: &InspectorState,
+    inspector: &mut InspectorState,
     focus: Focus,
     theme: &Theme,
     regions: &mut LayoutRegions,
@@ -1217,15 +1304,16 @@ pub fn render_kb_meta_card(
 
         for (line_idx, field_idx) in field_lines {
             if line_idx < area.height as usize {
-                regions.push(
-                    Rect {
-                        x: area.x,
-                        y: area.y.saturating_add(line_idx as u16),
-                        width: area.width,
-                        height: 1,
-                    },
-                    HitTarget::InspectorField { idx: field_idx },
-                );
+                let field_rect = Rect {
+                    x: area.x,
+                    y: area.y.saturating_add(line_idx as u16),
+                    width: area.width,
+                    height: 1,
+                };
+                if focus == Focus::InspectorFieldEdit && field_idx == inspector.field_idx {
+                    inspector.active_field_rect = Some(field_rect);
+                }
+                regions.push(field_rect, HitTarget::InspectorField { idx: field_idx });
             }
         }
 
@@ -1832,5 +1920,20 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn wrap_styled_line_breaks_on_word_boundaries() {
+        let line = Line::from(vec![
+            Span::raw("alpha beta "),
+            Span::styled("gamma", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" delta"),
+        ]);
+        let wrapped = wrap_styled_line(line, 12);
+        let texts: Vec<String> = wrapped
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(texts, vec!["alpha beta", "gamma delta"]);
     }
 }
